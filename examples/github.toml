@@ -1,0 +1,76 @@
+schema = 1
+
+[target]
+origin = "https://api.github.com"
+traffic = "github"
+identity_path = "/user"
+identity_pointer = "/id"
+
+[target.auth]
+credential_file = "credential"
+
+[target.headers]
+Accept = "application/vnd.github+json"
+User-Agent = "spent"
+X-GitHub-Api-Version = "2022-11-28"
+
+[routes.get_issue]
+kind = "read"
+safe_read = true
+method = "GET"
+path = "/repos/OWNER/REPO/issues/{number}"
+path_params = { number = "positive_integer" }
+success_statuses = [200]
+response = "json"
+example = '{"number":42}'
+
+[routes.create_issue]
+kind = "mutation"
+method = "POST"
+path = "/repos/OWNER/REPO/issues"
+body_required = ["title"]
+body_allowed = ["title", "body"]
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+work_key_guidance = "Authority-wide stable ticket key, e.g. gh:repo-123:issue:ticket-481"
+example = '{"title":"Release checklist","body":"Created via spent"}'
+
+[routes.post_comment]
+kind = "mutation"
+method = "POST"
+path = "/repos/OWNER/REPO/issues/{number}/comments"
+path_params = { number = "positive_integer" }
+body_required = ["body"]
+body_allowed = ["body"]
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+work_key_guidance = "Authority-wide repo + PR + review event key, e.g. gh:repo-123:pr-42:review-7:verdict"
+example = '{"number":42,"body":"Verified local build."}'
+
+[routes.merge_pr]
+kind = "mutation"
+method = "PUT"
+path = "/repos/OWNER/REPO/pulls/{number}/merge"
+path_params = { number = "positive_integer" }
+body_required = ["sha"]
+body_allowed = ["sha", "merge_method"]
+success_statuses = [200]
+response = "json"
+assert_json = { "/merged" = true }
+receipt_pointer = "/sha"
+work_key_guidance = "Authority-wide repo + PR + expected head SHA, e.g. gh:repo-123:merge:42:<expected-sha>"
+example = '{"number":12,"sha":"0123456789abcdef0123456789abcdef01234567","merge_method":"squash"}'
+
+[routes.dispatch_workflow]
+kind = "mutation"
+method = "POST"
+path = "/repos/OWNER/REPO/actions/workflows/{workflow_id}/dispatches"
+path_params = { workflow_id = "positive_integer" }
+body_required = ["ref"]
+body_allowed = ["ref", "inputs"]
+success_statuses = [204]
+response = "empty"
+work_key_guidance = "Authority-wide repo + workflow + deployment event, e.g. gh:repo-123:workflow-17:deployment-481"
+example = '{"workflow_id":123456,"ref":"main"}'

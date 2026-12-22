@@ -1,0 +1,62 @@
+schema = 1
+
+[target]
+origin = "https://api.stripe.com"
+identity_path = "/v1/account"
+identity_pointer = "/id"
+
+[target.auth]
+scheme = "basic"
+credential_file = "credential"
+rotation_mode = "pause"
+
+[target.headers]
+Accept = "application/json"
+User-Agent = "spent"
+
+[routes.create_payment_intent]
+kind = "mutation"
+method = "POST"
+path = "/v1/payment_intents"
+body_encoding = "form_urlencoded"
+body_required = ["amount", "currency"]
+body_allowed = [
+    "amount",
+    "currency",
+    "customer",
+    "description",
+    "metadata[order_id]",
+]
+idempotency_key_header = "Idempotency-Key"
+success_statuses = [200]
+response = "json"
+assert_json = { "/object" = "payment_intent" }
+receipt_pointer = "/id"
+work_key_guidance = "Authority-wide account + mode + order + payment generation, e.g. stripe:acct-example:test:payment:order-42:g1"
+example = '{"amount":2500,"currency":"usd","metadata[order_id]":"order-42"}'
+
+[routes.get_payment_intent]
+kind = "read"
+safe_read = true
+method = "GET"
+path = "/v1/payment_intents/{payment_intent}"
+path_params = { payment_intent = "safe_segment" }
+success_statuses = [200]
+response = "json"
+assert_json = { "/object" = "payment_intent" }
+example = '{"payment_intent":"pi_example"}'
+
+[routes.list_payment_intents]
+kind = "read"
+safe_read = true
+method = "GET"
+path = "/v1/payment_intents"
+success_statuses = [200]
+response = "json"
+assert_json = { "/object" = "list" }
+example = '{"limit":10}'
+
+[routes.list_payment_intents.query_params]
+limit = "positive_integer"
+customer = "safe_segment"
+starting_after = "safe_segment"

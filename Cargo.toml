@@ -1,0 +1,54 @@
+[package]
+name = "spent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "API write deduplication for agents"
+homepage = "https://spent.sh"
+repository = "https://github.com/tomismeta/spent"
+license = "MIT"
+publish = ["crates-io"]
+readme = "README.md"
+categories = ["command-line-utilities"]
+keywords = ["idempotency", "agent", "http", "cli", "sqlite"]
+include = [
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/README.md",
+    "/SECURITY.md",
+    "/src/**/*.rs",
+    "/src/storage/schema.sql",
+    "/examples/github.toml",
+    "/examples/stripe.toml",
+    "/tests/local_fixture.rs",
+    "/tests/crash_corpus.rs",
+    "/tests/security_hardening.rs",
+    "/tests/stateful_sim.rs",
+]
+
+[dependencies]
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+base64 = { version = "=0.23.1", default-features = false }
+bytes = "1"
+libc = "0.2"
+percent-encoding = "=2.3.2"
+rusqlite = { version = "0.41", default-features = false, features = ["bundled", "fallible_uint"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+zeroize = "1"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

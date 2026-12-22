@@ -1,0 +1,182 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 11 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  AWS_LC_SYS_USE_SYSTEM: '0'
+
+jobs:
+  rust-linux:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.96.0'
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-linux
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Check forbidden crates absent from normal tree
+        run: |
+          tree="$(cargo tree --locked -e normal)"
+          for bad in "ring " "sha2 " "tokio " "clap "; do
+            if grep -Fq "$bad" <<<"$tree"; then
+              echo "ERROR: forbidden crate '$bad' found in normal dependency tree" >&2
+              exit 1
+            fi
+          done
+
+      - name: Run full Rust test suite
+        run: cargo test --locked
+
+  kani-linux:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.96.0'
+
+      - name: Cache Kani 0.68.0 toolchain
+        id: kani-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.rustup/toolchains/nightly-*
+          key: kani-0.68.0-x86_64-unknown-linux-gnu-v2
+
+      - name: Install SHA-verified Kani 0.68.0
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o /tmp/kani.tar.gz \
+            https://github.com/model-checking/kani/releases/download/kani-0.68.0/kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz
+          echo "32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3  /tmp/kani.tar.gz" | sha256sum -c -
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup --use-local-bundle /tmp/kani.tar.gz
+          rm -f /tmp/kani.tar.gz
+
+      - name: Verify exact 17 Kani harnesses
+        run: |
+          set -o pipefail
+          cargo kani --manifest-path formal/kani/Cargo.toml --jobs 4 --output-format terse | tee /tmp/kani.log
+          grep -Fq "Complete - 17 successfully verified harnesses, 0 failures, 17 total." /tmp/kani.log
+          if grep -Fq "UNSATISFIABLE" /tmp/kani.log; then
+            echo "ERROR: unsatisfiable kani::cover! property detected" >&2
+            exit 1
+          fi
+
+  rustsec:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run SHA-verified cargo-audit 0.22.2
+        run: |
+          mkdir -p /tmp/rustsec-bin
+          curl -fsSL -o /tmp/rustsec-bin/cargo-audit.tgz \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.2/cargo-audit-x86_64-unknown-linux-gnu-v0.22.2.tgz
+          echo "ab28a1bdb54db4d5d8ad5981cf1f959410370b3d28250dbd35f6a44248620e39  /tmp/rustsec-bin/cargo-audit.tgz" | sha256sum -c -
+          tar -xzf /tmp/rustsec-bin/cargo-audit.tgz -C /tmp/rustsec-bin
+          AUDIT_BIN="$(find /tmp/rustsec-bin -type f -name cargo-audit | head -n 1)"
+          "$AUDIT_BIN" audit --deny warnings
+
+  rust-macos:
+    if: github.event_name != 'schedule'
+    runs-on: macos-26
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.96.0'
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-macos
+
+      - name: Check clippy and tests on macOS
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+  package-verify:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.96.0'
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-package
+
+      - name: Verify crate package contents and standalone build
+        run: |
+          list="$(cargo package --locked --list)"
+          for must_have in CHANGELOG.md README.md SECURITY.md LICENSE examples/github.toml examples/stripe.toml tests/stateful_sim.rs; do
+            grep -Fxq "$must_have" <<<"$list"
+          done
+          for must_omit in .local/ .github/ formal/; do
+            if grep -Fq "$must_omit" <<<"$list"; then
+              echo "ERROR: unexpected path '$must_omit' in package list" >&2
+              exit 1
+            fi
+          done
+          cargo package --locked
+          mkdir -p /tmp/pkg-verify
+          tar -xzf target/package/spent-*.crate -C /tmp/pkg-verify
+          cd /tmp/pkg-verify/spent-*
+          cargo test --locked
+          cargo build --release --locked

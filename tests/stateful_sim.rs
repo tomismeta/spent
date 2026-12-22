@@ -1,0 +1,813 @@
+#![forbid(unsafe_code)]
+
+use serde_json::Value;
+use spent::daemon::TargetDaemon;
+use spent::ipc::{AdminRequest, AgentRequest};
+use spent::os::{canonicalize_root_and_check_sockets, euid, random_uuid_v4};
+use spent::storage::AuthorityStore;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+}
+
+enum SimUpstreamAction {
+    CommitRespond201,
+    CommitAndDrop,
+    Reject500,
+    RejectAndDrop,
+    BlindHoldLookup {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    },
+}
+
+struct BlindWireOracle {
+    addr: SocketAddr,
+    actions: Arc<Mutex<VecDeque<SimUpstreamAction>>>,
+    writes_by_idem_key: Arc<Mutex<HashMap<String, usize>>>,
+    writes_by_wire_item: Arc<Mutex<HashMap<String, usize>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl BlindWireOracle {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let actions: Arc<Mutex<VecDeque<SimUpstreamAction>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let writes_by_idem_key: Arc<Mutex<HashMap<String, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let writes_by_wire_item: Arc<Mutex<HashMap<String, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let committed_by_corr: Arc<Mutex<HashMap<String, (String, u64)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let next_id = Arc::new(AtomicU64::new(1000));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let act_c = Arc::clone(&actions);
+        let wbi_c = Arc::clone(&writes_by_idem_key);
+        let wbp_c = Arc::clone(&writes_by_wire_item);
+        let cbc_c = Arc::clone(&committed_by_corr);
+        let nid_c = Arc::clone(&next_id);
+        let st_c = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let respond_blind_lookup = |sock: &mut std::net::TcpStream, first_line: &str| {
+                let req_path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let token = req_path.strip_prefix("/lookup/").unwrap_or("");
+                let hit = cbc_c.lock().unwrap().get(token).cloned();
+                let (status, body) = match hit {
+                    Some((acc_id, rec_id)) => (
+                        200,
+                        format!(
+                            r#"{{"attempt_ref":"{token}","acceptance_id":"{acc_id}","receipt":{rec_id}}}"#
+                        ),
+                    ),
+                    None => (404, r#"{"error":"not_found"}"#.to_owned()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            };
+
+            while !st_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let hdr_end = loop {
+                            match sock.read(&mut buf) {
+                                Ok(0) | Err(_) => break None,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&buf[..n]);
+                                    if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        break Some(p + 4);
+                                    }
+                                }
+                            }
+                        };
+                        let Some(hdr_end) = hdr_end else { continue };
+                        let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                        let cl: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while raw.len() < hdr_end + cl {
+                            match sock.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        let body_bytes = &raw[hdr_end..raw.len().min(hdr_end + cl)];
+                        let first = head.lines().next().unwrap_or("").to_owned();
+                        if first.starts_with("GET /user ") {
+                            let body = r#"{"id":42}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        if first.starts_with("GET /lookup/") {
+                            let next_act = {
+                                let mut q = act_c.lock().unwrap();
+                                if matches!(
+                                    q.front(),
+                                    Some(SimUpstreamAction::BlindHoldLookup { .. })
+                                ) {
+                                    q.pop_front()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(SimUpstreamAction::BlindHoldLookup { entered, release }) =
+                                next_act
+                            {
+                                let _ = entered.send(());
+                                let _ = release.recv_timeout(Duration::from_secs(5));
+                            }
+                            respond_blind_lookup(&mut sock, &first);
+                            continue;
+                        }
+
+                        let header_val = |name: &str| {
+                            head.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+                            })
+                        };
+                        let idem = header_val("idempotency-key")
+                            .unwrap_or_else(|| "missing-idempotency-key".to_owned());
+                        let corr = header_val("x-spent-attempt-ref");
+                        *wbi_c.lock().unwrap().entry(idem).or_insert(0) += 1;
+
+                        let wire_item = if first.starts_with("POST /fire_none?") {
+                            first
+                                .split("tag=")
+                                .nth(1)
+                                .and_then(|s| s.split(&['&', ' '][..]).next())
+                                .unwrap_or("unparseable-none")
+                                .to_owned()
+                        } else if first.starts_with("POST /fire_form ") {
+                            String::from_utf8_lossy(body_bytes)
+                                .split('&')
+                                .find_map(|kv| kv.strip_prefix("item="))
+                                .unwrap_or("unparseable-form")
+                                .replace("%3A", ":")
+                        } else {
+                            serde_json::from_slice::<Value>(body_bytes)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("item").and_then(Value::as_str).map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| "unparseable-body".to_owned())
+                        };
+                        *wbp_c.lock().unwrap().entry(wire_item).or_insert(0) += 1;
+
+                        let action = act_c
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or(SimUpstreamAction::CommitRespond201);
+                        match action {
+                            SimUpstreamAction::CommitRespond201 => {
+                                let id = nid_c.fetch_add(1, Ordering::AcqRel);
+                                if let Some(tok) = corr {
+                                    cbc_c.lock().unwrap().insert(tok, (format!("acc-{id}"), id));
+                                }
+                                let body = format!(r#"{{"id":{id}}}"#);
+                                let resp = format!(
+                                    "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(resp.as_bytes());
+                            }
+                            SimUpstreamAction::CommitAndDrop => {
+                                let id = nid_c.fetch_add(1, Ordering::AcqRel);
+                                if let Some(tok) = corr {
+                                    cbc_c.lock().unwrap().insert(tok, (format!("acc-{id}"), id));
+                                }
+                            }
+                            SimUpstreamAction::Reject500 => {
+                                let body = r#"{"error":"transient"}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(resp.as_bytes());
+                            }
+                            SimUpstreamAction::RejectAndDrop => {}
+                            SimUpstreamAction::BlindHoldLookup { .. } => {}
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(4));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            actions,
+            writes_by_idem_key,
+            writes_by_wire_item,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn set_step_action(&self, a: SimUpstreamAction) {
+        let mut q = self.actions.lock().unwrap();
+        q.clear();
+        q.push_back(a);
+    }
+
+    fn clear_pending_actions(&self) {
+        self.actions.lock().unwrap().clear();
+    }
+
+    fn assert_at_most_once_per_revision(&self, seed: u64, trace: &[String]) {
+        let idem_map = self.writes_by_idem_key.lock().unwrap();
+        for (idem_key, &count) in idem_map.iter() {
+            assert!(
+                count <= 1,
+                "VIOLATION seed={seed}: Idempotency-Key '{idem_key}' dispatched {count} times! trace={trace:?}"
+            );
+        }
+        let item_map = self.writes_by_wire_item.lock().unwrap();
+        for (wire_item, &count) in item_map.iter() {
+            assert!(
+                count <= 1,
+                "VIOLATION seed={seed}: logical revision wire payload '{wire_item}' dispatched {count} times! trace={trace:?}"
+            );
+        }
+    }
+
+    fn total_physical_writes(&self) -> usize {
+        self.writes_by_wire_item.lock().unwrap().values().sum()
+    }
+}
+
+impl Drop for BlindWireOracle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_seed(seed: u64, steps: usize) -> usize {
+    let mut rng = XorShift64::new(seed);
+    let oracle = BlindWireOracle::start();
+
+    let id = random_uuid_v4().unwrap();
+    let base = PathBuf::from(format!("/tmp/spent-sim-{seed}-{}", &id[..8]));
+    let root = base.join("r");
+    let anchor = base.join("a");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let toml = format!(
+        r#"schema = 1
+[target]
+origin = "https://api.example.com"
+identity_path = "/user"
+identity_pointer = "/id"
+loopback_relay = "http://{addr}"
+
+[target.limits]
+max_unresolved_attempts = 5
+max_attempts_per_work = 8
+max_revisions_per_work = 4
+max_local_aborts_per_revision = 3
+
+[routes.fire]
+kind = "mutation"
+method = "POST"
+path = "/fire"
+body_required = ["item"]
+body_allowed = ["item"]
+idempotency_key_header = "Idempotency-Key"
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+
+[routes.fire.lookup]
+path = "/lookup/{{attempt_ref}}"
+correlation_header = "X-Spent-Attempt-Ref"
+match_attempt_ref_pointer = "/attempt_ref"
+acceptance_id_pointer = "/acceptance_id"
+receipt_pointer = "/receipt"
+max_lookups = 4
+
+[routes.fire_none]
+kind = "mutation"
+method = "POST"
+path = "/fire_none"
+body_encoding = "none"
+query_required = ["tag"]
+query_params = {{ tag = "safe_segment" }}
+idempotency_key_header = "Idempotency-Key"
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+
+[routes.fire_form]
+kind = "mutation"
+method = "POST"
+path = "/fire_form"
+body_encoding = "form_urlencoded"
+body_required = ["item"]
+body_allowed = ["item"]
+idempotency_key_header = "Idempotency-Key"
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+"#,
+        addr = oracle.addr
+    );
+    std::fs::write(root.join("target.toml"), toml).unwrap();
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    drop(
+        AuthorityStore::init(
+            &canon.path,
+            "https://api.example.com",
+            "unbound",
+            Some(&anchor),
+        )
+        .unwrap(),
+    );
+
+    let mut daemon = TargetDaemon::open(canon.clone(), Some(&anchor)).unwrap();
+    assert_eq!(
+        daemon
+            .handle_admin_request(euid(), AdminRequest::Resume)
+            .exit_code,
+        0
+    );
+
+    let keys = ["sim-k0", "sim-k1", "sim-k2"];
+    let mut payload_for_key: HashMap<&str, String> = keys
+        .iter()
+        .map(|&k| (k, format!(r#"{{"item":"{k}:rev0"}}"#)))
+        .collect();
+    let mut latest_attempt_for_key: HashMap<&str, String> = HashMap::new();
+    let mut settled_positive_keys: HashMap<&str, bool> = HashMap::new();
+    let mut unknown_keys: HashMap<&str, bool> = HashMap::new();
+    let mut rev_counter = 1u64;
+    let mut lookup_races_executed = 0usize;
+    let mut trace = Vec::with_capacity(steps);
+
+    for step in 0..steps {
+        let wk = keys[rng.range(keys.len())];
+        let op = rng.range(9);
+        match op {
+            0 | 1 => {
+                let wire_outcome = rng.range(4);
+                let act_name = match wire_outcome {
+                    0 => {
+                        oracle.set_step_action(SimUpstreamAction::CommitRespond201);
+                        "201"
+                    }
+                    1 => {
+                        oracle.set_step_action(SimUpstreamAction::CommitAndDrop);
+                        "commit_drop"
+                    }
+                    2 => {
+                        oracle.set_step_action(SimUpstreamAction::Reject500);
+                        "500"
+                    }
+                    _ => {
+                        oracle.set_step_action(SimUpstreamAction::RejectAndDrop);
+                        "reject_drop"
+                    }
+                };
+                let writes_before = oracle.total_physical_writes();
+                let resp = daemon.handle_agent_request(
+                    euid(),
+                    AgentRequest::Call {
+                        route: "fire".into(),
+                        work_key: Some(wk.into()),
+                        params_json: payload_for_key[wk].clone(),
+                        wait_secs: 5,
+                    },
+                );
+                oracle.clear_pending_actions();
+                let sent = oracle.total_physical_writes() > writes_before;
+                trace.push(format!(
+                    "{step}:call_same({wk},{act_name},sent={sent},exit={})",
+                    resp.exit_code
+                ));
+                if let Some(aref) = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("attempt_ref"))
+                    .and_then(|v| v.as_str())
+                {
+                    latest_attempt_for_key.insert(wk, aref.to_owned());
+                }
+                if settled_positive_keys.get(wk).copied().unwrap_or(false) {
+                    assert_eq!(
+                        oracle.total_physical_writes(),
+                        writes_before,
+                        "settled work {wk} sent extra write! seed={seed} trace={trace:?}"
+                    );
+                }
+                if resp.exit_code == 0 {
+                    settled_positive_keys.insert(wk, true);
+                    unknown_keys.insert(wk, false);
+                } else if resp.exit_code == 4 {
+                    unknown_keys.insert(wk, true);
+                }
+            }
+            2 => {
+                trace.push(format!("{step}:call_conflict({wk})"));
+                let writes_before = oracle.total_physical_writes();
+                let resp = daemon.handle_agent_request(
+                    euid(),
+                    AgentRequest::Call {
+                        route: "fire".into(),
+                        work_key: Some(wk.into()),
+                        params_json: format!(r#"{{"item":"{wk}:CONFLICT-{step}"}}"#),
+                        wait_secs: 5,
+                    },
+                );
+                if latest_attempt_for_key.contains_key(wk) {
+                    assert_eq!(
+                        resp.exit_code, 3,
+                        "conflicting payload must refuse! seed={seed} trace={trace:?}"
+                    );
+                    assert_eq!(oracle.total_physical_writes(), writes_before);
+                }
+            }
+            3 => {
+                trace.push(format!("{step}:restart"));
+                drop(daemon);
+                daemon = TargetDaemon::open(canon.clone(), Some(&anchor)).unwrap();
+                let _ = daemon.handle_admin_request(euid(), AdminRequest::Resume);
+            }
+            4 => {
+                if let Some(aref) = latest_attempt_for_key.get(wk).cloned() {
+                    let r = daemon.handle_admin_request(
+                        euid(),
+                        AdminRequest::ResolveLookup {
+                            attempt_ref: aref.clone(),
+                        },
+                    );
+                    trace.push(format!(
+                        "{step}:blind_lookup({wk},{aref},exit={})",
+                        r.exit_code
+                    ));
+                    if r.exit_code == 0 && r.status == "accepted" {
+                        settled_positive_keys.insert(wk, true);
+                        unknown_keys.insert(wk, false);
+                    }
+                }
+            }
+            5 => {
+                let target_wk = keys
+                    .iter()
+                    .copied()
+                    .find(|k| unknown_keys.get(k).copied().unwrap_or(false));
+                if let Some(target_wk) = target_wk
+                    && let Some(aref) = latest_attempt_for_key.get(target_wk).cloned()
+                {
+                    let (tx_in, rx_in) = mpsc::channel();
+                    let (tx_rel, rx_rel) = mpsc::channel();
+                    oracle.set_step_action(SimUpstreamAction::BlindHoldLookup {
+                        entered: tx_in,
+                        release: rx_rel,
+                    });
+                    let d_lk = Arc::clone(&daemon);
+                    let aref_lk = aref.clone();
+                    let h = thread::spawn(move || {
+                        d_lk.handle_admin_request(
+                            euid(),
+                            AdminRequest::ResolveLookup {
+                                attempt_ref: aref_lk,
+                            },
+                        )
+                    });
+                    let raced = if rx_in.recv_timeout(Duration::from_millis(500)).is_ok() {
+                        lookup_races_executed += 1;
+                        let race = daemon.handle_admin_request(
+                            euid(),
+                            AdminRequest::ResolveNotExecuted {
+                                attempt_ref: aref.clone(),
+                                reason: "sim-race".into(),
+                                confirm: true,
+                            },
+                        );
+                        assert_eq!(
+                            race.exit_code, 3,
+                            "racing resolve must refuse! seed={seed} trace={trace:?}"
+                        );
+                        assert_eq!(race.status, "reconciliation_in_progress");
+                        let _ = tx_rel.send(());
+                        true
+                    } else {
+                        let _ = tx_rel.send(());
+                        false
+                    };
+                    let lk_res = h.join().unwrap();
+                    oracle.clear_pending_actions();
+                    trace.push(format!(
+                        "{step}:concurrent_lookup_race({target_wk},{aref},raced={raced},exit={})",
+                        lk_res.exit_code
+                    ));
+                    if lk_res.exit_code == 0 && lk_res.status == "accepted" {
+                        settled_positive_keys.insert(target_wk, true);
+                        unknown_keys.insert(target_wk, false);
+                    }
+                } else {
+                    trace.push(format!("{step}:concurrent_lookup_race(skipped_no_unknown)"));
+                }
+            }
+            6 => {
+                if let Some(aref) = latest_attempt_for_key.get(wk).cloned() {
+                    let r = daemon.handle_admin_request(
+                        euid(),
+                        AdminRequest::ResolveAccepted {
+                            attempt_ref: aref.clone(),
+                            reason: "sim-op-acc".into(),
+                            acceptance_id: None,
+                            confirm: true,
+                        },
+                    );
+                    trace.push(format!(
+                        "{step}:op_accepted({wk},{aref},exit={})",
+                        r.exit_code
+                    ));
+                    if r.exit_code == 0 && r.status == "accepted" {
+                        settled_positive_keys.insert(wk, true);
+                        unknown_keys.insert(wk, false);
+                    }
+                }
+            }
+            7 => {
+                if let Some(aref) = latest_attempt_for_key.get(wk).cloned() {
+                    let r = daemon.handle_admin_request(
+                        euid(),
+                        AdminRequest::ResolveNotExecuted {
+                            attempt_ref: aref.clone(),
+                            reason: "sim-op-ne".into(),
+                            confirm: true,
+                        },
+                    );
+                    trace.push(format!(
+                        "{step}:op_not_executed({wk},{aref},exit={})",
+                        r.exit_code
+                    ));
+                    if r.exit_code == 0 {
+                        unknown_keys.insert(wk, false);
+                    }
+                }
+            }
+            _ => {
+                if let Some(aref) = latest_attempt_for_key.get(wk).cloned() {
+                    if rng.range(4) == 0 {
+                        trace.push(format!("{step}:witness_fault_call({wk})"));
+                        let writes_before = oracle.total_physical_writes();
+                        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o500))
+                            .unwrap();
+                        let _ = daemon.handle_agent_request(
+                            euid(),
+                            AgentRequest::Call {
+                                route: "fire".into(),
+                                work_key: Some(format!("wf-{step}")),
+                                params_json: format!(r#"{{"item":"wf-{step}"}}"#),
+                                wait_secs: 5,
+                            },
+                        );
+                        assert_eq!(oracle.total_physical_writes(), writes_before);
+                        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700))
+                            .unwrap();
+                        drop(daemon);
+                        daemon = TargetDaemon::open(canon.clone(), Some(&anchor)).unwrap();
+                        let _ = daemon.handle_admin_request(euid(), AdminRequest::Resume);
+                    } else {
+                        rev_counter += 1;
+                        let new_payload = format!(r#"{{"item":"{wk}:rev{rev_counter}"}}"#);
+                        oracle.set_step_action(SimUpstreamAction::CommitRespond201);
+                        let r = daemon.handle_admin_request(
+                            euid(),
+                            AdminRequest::ResolveReplace {
+                                attempt_ref: aref.clone(),
+                                params_json: new_payload.clone(),
+                                confirm: true,
+                                wait_secs: 5,
+                            },
+                        );
+                        oracle.clear_pending_actions();
+                        trace.push(format!(
+                            "{step}:op_replace({wk},{aref},exit={})",
+                            r.exit_code
+                        ));
+                        if r.exit_code == 0 {
+                            payload_for_key.insert(wk, new_payload);
+                            settled_positive_keys.insert(wk, true);
+                            unknown_keys.insert(wk, false);
+                            if let Some(new_ref) = r
+                                .data
+                                .as_ref()
+                                .and_then(|d| d.get("attempt_ref"))
+                                .and_then(|v| v.as_str())
+                            {
+                                latest_attempt_for_key.insert(wk, new_ref.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        oracle.assert_at_most_once_per_revision(seed, &trace);
+    }
+
+    drop(daemon);
+    let d_drain = TargetDaemon::open(canon.clone(), Some(&anchor)).unwrap();
+    d_drain.request_shutdown();
+    let writes_before_drain = oracle.total_physical_writes();
+    let drained_rej = d_drain.handle_agent_request(
+        euid(),
+        AgentRequest::Call {
+            route: "fire".into(),
+            work_key: Some("sim-post-drain".into()),
+            params_json: r#"{"item":"post-drain"}"#.into(),
+            wait_secs: 5,
+        },
+    );
+    assert_eq!(drained_rej.exit_code, 2);
+    assert_eq!(drained_rej.status, "shutting_down");
+    assert_eq!(oracle.total_physical_writes(), writes_before_drain);
+    oracle.assert_at_most_once_per_revision(seed, &trace);
+    drop(d_drain);
+    drop(oracle);
+    let _ = std::fs::remove_dir_all(&base);
+    lookup_races_executed
+}
+
+#[test]
+fn seeded_blind_oracle_stateful_fault_simulation() {
+    let mut total_races = 0usize;
+    for seed in 1..=12u64 {
+        total_races += run_seed(seed * 0x9e37_79b9 + 7, 24);
+    }
+    assert!(
+        total_races > 0,
+        "simulator must execute at least one barrier-held concurrent lookup race"
+    );
+
+    // Exercise bodyless (none) and form_urlencoded routes under the blind wire oracle across restart & drain.
+    let oracle = BlindWireOracle::start();
+    let id = random_uuid_v4().unwrap();
+    let base = PathBuf::from(format!("/tmp/spent-sim-enc-{}", &id[..8]));
+    let root = base.join("r");
+    let anchor = base.join("a");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        root.join("target.toml"),
+        format!(
+            r#"schema = 1
+[target]
+origin = "https://api.example.com"
+identity_path = "/user"
+identity_pointer = "/id"
+loopback_relay = "http://{addr}"
+
+[routes.fire_none]
+kind = "mutation"
+method = "POST"
+path = "/fire_none"
+body_encoding = "none"
+query_required = ["tag"]
+query_params = {{ tag = "safe_segment" }}
+idempotency_key_header = "Idempotency-Key"
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+
+[routes.fire_form]
+kind = "mutation"
+method = "POST"
+path = "/fire_form"
+body_encoding = "form_urlencoded"
+body_required = ["item"]
+body_allowed = ["item"]
+idempotency_key_header = "Idempotency-Key"
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+"#,
+            addr = oracle.addr
+        ),
+    )
+    .unwrap();
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    drop(
+        AuthorityStore::init(
+            &canon.path,
+            "https://api.example.com",
+            "unbound",
+            Some(&anchor),
+        )
+        .unwrap(),
+    );
+    let d1 = TargetDaemon::open(canon.clone(), Some(&anchor)).unwrap();
+    assert_eq!(
+        d1.handle_admin_request(euid(), AdminRequest::Resume)
+            .exit_code,
+        0
+    );
+    for (route, wk, params) in [
+        ("fire_none", "enc-none-1", r#"{"tag":"none_rev0"}"#),
+        ("fire_form", "enc-form-1", r#"{"item":"form:rev0"}"#),
+    ] {
+        oracle.set_step_action(SimUpstreamAction::CommitRespond201);
+        let r1 = d1.handle_agent_request(
+            euid(),
+            AgentRequest::Call {
+                route: route.into(),
+                work_key: Some(wk.into()),
+                params_json: params.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r1.exit_code, 0);
+        let r2 = d1.handle_agent_request(
+            euid(),
+            AgentRequest::Call {
+                route: route.into(),
+                work_key: Some(wk.into()),
+                params_json: params.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r2.exit_code, 0);
+        assert_eq!(r2.replayed, Some(true));
+    }
+    drop(d1);
+    let d2 = TargetDaemon::open(canon, Some(&anchor)).unwrap();
+    for (route, wk, params) in [
+        ("fire_none", "enc-none-1", r#"{"tag":"none_rev0"}"#),
+        ("fire_form", "enc-form-1", r#"{"item":"form:rev0"}"#),
+    ] {
+        let r3 = d2.handle_agent_request(
+            euid(),
+            AgentRequest::Call {
+                route: route.into(),
+                work_key: Some(wk.into()),
+                params_json: params.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r3.exit_code, 0);
+        assert_eq!(r3.replayed, Some(true));
+    }
+    assert_eq!(oracle.total_physical_writes(), 2);
+    oracle.assert_at_most_once_per_revision(0, &[]);
+    drop(d2);
+    drop(oracle);
+    let _ = std::fs::remove_dir_all(&base);
+}
