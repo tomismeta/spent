@@ -5,12 +5,14 @@
 [![Rust: 1.96+](https://img.shields.io/badge/Rust-1.96%2B-b7410e)](./Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6f42c1)](./LICENSE)
 
-`spent` is a local **HTTP write boundary for agents**. Within one surviving local authority, each authorized `(work_key, revision)` dispatches **at most one physical HTTP write**; an **uncertain outcome consumes the attempt** and blocks re-dispatch.
+Local **API write boundary for agents**. Each write carries a `work_key` from your **tool harness** and goes out **at most once**, even on APIs with no native idempotency support. If the outcome is uncertain, the **attempt is spent** and blocked from retrying until resolved.
 
-- **Retry without repeating a write:** Mutations commit to SQLite and an external witness before dispatch. Settled successes replay without another HTTP write; reusing a key with altered intent is refused (`exit 3`, `work_binding_conflict`).
-- **Recover without guessing:** Post-admission crashes, post-dispatch drops, and invalid or truncated responses settle as `unknown` (`exit 4`) across restarts until resolved by positive lookup, attestation, or confirmed non-execution plus a replacement revision (`disputed` is permanent).
-- **Grant routes, not credentials:** Agents call only declared routes on one pinned HTTPS origin (private IPs blocked) with typed parameters, rate limits, and circuit breakers; two-UID mode (not default single-UID) isolates credentials, SQLite, and `admin.sock`.
-- **Automate the next decision:** Operational commands emit compact JSON with exit codes `0`–`4` and a closed `next` action (`done`, `inspect`, `retry_same_request`, `fix_input`, `operator_required`). At-most-once local dispatch on Linux/macOS — not exactly-once or upstream deduplication.
+- **Retry without repeating a write:** Mutations commit to SQLite and a witness file before dispatch, even on APIs with no idempotency keys. Settled successes replay locally; altered intent under the same `work_key` is refused. Your tool harness owns and reuses the `work_key` (a fresh key is treated as new work).
+- **Stop on uncertainty:** Crashes, dropped connections, and invalid or truncated responses settle as `unknown` across restarts. Re-dispatch stays blocked until lookup or an operator confirms the outcome, or confirms non-execution and authorizes a replacement.
+- **Grant routes, not credentials:** Agents call only declared routes on one pinned HTTPS origin with typed parameters, rate limits, and circuit breakers. Two-UID mode isolates API keys and state from agents; single-UID mode is for local testing and enforces the write fence only.
+- **Automate the next decision:** Operational commands return compact JSON with exit codes `0`–`4` and a closed `next` action: `done`, `inspect`, `retry_same_request`, `fix_input`, `operator_required`.
+
+*Scope:* At most one physical HTTP write dispatch per authorized `(work_key, revision)` within one surviving local authority. Not exactly-once execution or upstream deduplication. Direct outbound HTTPS with WebPKI (no ambient HTTP proxy or TLS-MITM interception).
 
 ## Quick start
 
@@ -24,9 +26,9 @@ From a local source checkout, run `cargo install --locked --path .`, or extract 
 
 ### 1. Operator setup (Stripe test mode)
 
-This single-account walkthrough uses [examples/stripe.toml](examples/stripe.toml) with zero placeholder edits. Single-UID mode is for local testing and enforces the write fence only; see [SECURITY.md](SECURITY.md) for two-UID credential isolation.
+This Stripe test-mode walkthrough uses [examples/stripe.toml](examples/stripe.toml) with zero placeholder edits: it creates one unconfirmed PaymentIntent, replays the same request locally, and refuses a changed amount. Single-UID mode is for local testing and enforces the write fence only; see [SECURITY.md](SECURITY.md) for two-UID credential isolation.
 
-Run from a source checkout or extracted release archive directory (if installed via `crates.io`, download the config first: `curl -fsSLo stripe.toml https://raw.githubusercontent.com/tomismeta/spent/v0.1.0/examples/stripe.toml` and pass `stripe.toml` below):
+Run from a source checkout or extracted release archive directory (if installed via `crates.io`, download the config first: `curl -fsSLo stripe.toml https://raw.githubusercontent.com/tomismeta/spent/v0.2.0/examples/stripe.toml` and pass `stripe.toml` below):
 
 ```sh
 export SPENT_ROOT="$HOME/spent-stripe-test"
@@ -34,7 +36,7 @@ mkdir -m 0700 "$SPENT_ROOT"
 install -m 0600 examples/stripe.toml "$SPENT_ROOT/target.toml"
 ```
 
-Store a standard Stripe **test-mode** secret key (`sk_test_...`, required for `GET /v1/account`) with a trailing colon for HTTP Basic auth (a single trailing newline is also accepted). Keep separate target roots for test and live modes — `/v1/account` binds the account ID, not the mode:
+Store a standard Stripe **test-mode** secret key (`sk_test_...`, required for `GET /v1/account`) with a trailing colon for HTTP Basic auth (a single trailing newline is also accepted). Keep separate target roots for test and live modes (`/v1/account` binds the account ID, not the mode):
 
 ```sh
 (umask 077 && read -rs K && printf '%s:' "$K" > "$SPENT_ROOT/credential" && unset K)
@@ -71,7 +73,7 @@ Call a read route (no `--work-key`; returns the full validated JSON response in 
 spent call list_payment_intents --json '{"limit":5}'
 ```
 
-Call a mutation route (requires a durable `--work-key`; `2500` is `$25.00` USD in smallest currency unit and creates a PaymentIntent without charging or confirming; bracketed keys like `metadata[order_id]` must stay flat — nested objects are refused with `fix_input`):
+Call a mutation route (requires a durable `--work-key`; `2500` is `$25.00` USD in smallest currency unit and creates a PaymentIntent without charging or confirming; on `form_urlencoded` routes, bracketed keys like `metadata[order_id]` must stay scalar and nested objects are refused with `fix_input`):
 
 ```sh
 spent call create_payment_intent \
@@ -95,15 +97,16 @@ Re-sending the same `--work-key` with different parameters (such as a different 
 
 ## Calls and work keys
 
-- Choose one durable `work_key` per separately authorized business operation, unique across the entire target authority (not scoped per route, process, or agent): e.g. `stripe:acct-example:test:payment:order-42:g1` or `gh:repo-123:issue:ticket-481`.
-- Persist the key outside the agent or workflow run and reuse the exact same route, key, and parameters across retries, restarts, and replacement agents.
+- The trusted **tool harness** atomically persists one durable operation ID, target authority, route, and approved parameters **before first submission**, then passes that ID as `--work-key` (authority-wide, not scoped per UID, route, process, or agent): e.g. `stripe:acct-example:test:payment:order-42:g1` or `gh:repo-123:issue:ticket-481`.
+- Reuse the exact same authority, route, `work_key`, and parameters across timeouts, restarts, retries, and replacement workers. Do not derive identity from LLM output, tool-call IDs, worker IDs, timestamps, or payload hashes.
+- **Lost original identity? Stop.** Do not submit anything or invent a replacement key. Harness enforcement holds only if agents cannot bypass it via direct `agent.sock` or provider access.
 - Mutations require `--work-key` (1–256 UTF-8 bytes containing non-whitespace characters); reads do not accept `--work-key`. Never mint a new key after exit `4`, and never embed secrets in keys.
-- Pass parameters as a flat JSON object via `--json` or `--stdin`. `--wait SECS` defaults to `30` (`0..=120`); for newly admitted mutations, `--wait 0` (or wait expiry) returns exit `2`, `status: "in_flight"`, `next: "inspect"`. Re-calling an `in_flight` key attaches to the existing attempt without sending again.
-- `--root DIR` (before or after the subcommand) overrides `SPENT_ROOT`; omitting both exits `1` with JSON. Use `spent capabilities` for route schemas and `spent <command> --help` for flags.
+- Pass one JSON object containing the declared path, query, and body parameters via `--json` or `--stdin`. `--wait SECS` defaults to `30` (`0..=120`); for newly admitted mutations, `--wait 0` (or wait expiry) returns exit `2`, `status: "in_flight"`, `next: "inspect"`. Re-calling an `in_flight` key attaches to the existing attempt without sending again.
+- `--root DIR` (before or after the subcommand) overrides `SPENT_ROOT`; omitting both exits `1` with JSON. Use `spent capabilities` for live route schemas, `spent preview <route>` for offline request projection, and `spent <command> --help` for flags.
 
 ## Exit status and next
 
-Operational commands — including exit-`1` argument and config errors — write one compact JSON object to stdout. `--help`, `--version`, and `service` templates write plain text; `spent run` writes `spent event=...` lifecycle lines to stderr.
+Operational commands (including exit-`1` argument and config errors) write one compact JSON object to stdout. `--help`, `--version`, and `service` templates write plain text; `spent run` writes `spent event=...` lifecycle lines to stderr.
 
 Exit codes:
 
@@ -111,21 +114,23 @@ Exit codes:
 - `1` — local configuration, argument, root custody, or input error (nothing submitted).
 - `2` — pending or deferred; follow `next`.
 - `3` — refused; inspect `status` and `error`.
-- `4` — uncertain or disputed; execution may have occurred — do not resend the write.
+- `4` — uncertain or disputed; execution may have occurred (do not resend the write).
 
-Agent decision loop — follow the closed `next` field:
+Agent decision loop (follow the closed `next` field):
 
-- `done` — no further action.
-- `inspect` — check settlement (`spent inspect -- "$key"` as the originating caller UID, or have an operator run `spent inspect --admin -- "$key"` / `spent health` over `admin.sock`).
-- `retry_same_request` — wait `retry_after` seconds if present, then retry the unchanged request with the exact same `work_key` and payload (`spent` never sleeps or auto-retries for you).
-- `fix_input` — fix arguments, route, parameters, root permissions, or binding conflict.
-- `operator_required` — stop automation and hand off to an operator.
+- `done` — return the recorded result; no further action.
+- `inspect` — inspect the original key (`spent inspect -- "$key"` as the originating caller UID, or `spent inspect --admin -- "$key"` / `spent health` over `admin.sock`); do not resubmit merely because the caller timed out.
+- `retry_same_request` — wait `retry_after` seconds if present, apply bounded backoff, and retry with the exact same authority, route, `work_key`, and parameters (`spent` never sleeps or auto-retries for you).
+- `fix_input` — fix invalid arguments or restore the approved request; never escape a binding conflict by changing keys.
+- `operator_required` — halt automation and escalate to an operator.
+
+Framework retries and MCP cancellation (`notifications/cancelled`) are not evidence of non-execution.
 
 Notes on interpreting responses:
 
 - `retry_after`, when present, is a delay in seconds; it does not authorize retrying operator-gated states. `unbound`, `paused`, `max_unresolved_attempts_reached`, `max_work_keys_reached`, `insufficient_free_disk_reserve`, and `circuit_breaker_open` on a mutation-only target return `next: "operator_required"` without `retry_after` (transient limits such as `sender_limit`, `connection_limit`, and cooldowns on targets with safe read probes return `retry_same_request` with `retry_after`).
-- `dispatched_unverified` means the HTTP response passed route validation; `accepted` requires a positive lookup or operator attestation; `replayed: true` means no new HTTP write was sent.
-- Replies are bounded (`1.5 MiB`). Check `data.receipt_omitted`, `data.fields_omitted`, and `data.data_omitted` before assuming returned evidence is complete.
+- `dispatched_unverified` means the HTTP response passed route validation; `accepted` requires a positive lookup or operator attestation; neither proves downstream business settlement; `replayed: true` means no new HTTP write was sent.
+- IPC replies are bounded (`1.5 MiB`). Check `data.receipt_omitted`, `data.fields_omitted`, and `data.data_omitted` before assuming returned evidence is complete.
 
 ## Health
 
@@ -146,11 +151,11 @@ As the operator, inspect the target (using the affected `work_key` as `$key`):
 ```sh
 key="stripe:acct-example:test:payment:order-42:g1"
 spent health
-spent list --unresolved --limit 200
+spent list --admin --unresolved --limit 200
 spent inspect --admin -- "$key"
 ```
 
-`list --unresolved` returns `unknown` and `disputed` works newest first (at most `200` per call, no cursor; narrow with `--route` or `--since <unix_seconds>`, or inspect known keys directly). Branch on `data.work.disposition`:
+`list --admin --unresolved` queries `admin.sock` and returns `unknown` and `disputed` works newest first (at most `200` per call, no cursor; narrow with `--route` or `--since <unix_seconds>`, or inspect known keys directly). Branch on `data.work.disposition`:
 
 - **`dispatched_unverified` or `accepted`:** already settled; stop.
 - **`in_flight`:** attempt is still active; wait and inspect again.
@@ -158,11 +163,11 @@ spent inspect --admin -- "$key"
 - **`blocked_capacity` or `local_abort_limit`:** ordinary admission is refused; inspect `spent health` and resolve capacity or local failures before retrying.
 - **`disputed`:** permanent contradiction; stop and reconcile externally.
 - **`unknown`:** take the affected `attempt_ref` from `data.work.attempts[]` as `$ref` and record a short operator `$reason`:
-  - **Positive lookup configured:** check `lookup_remaining`, then run `spent resolve "$ref" --lookup`. Neither bundled example configures lookup.
+  - **Positive lookup configured:** check `lookup_remaining`, run `spent resolve "$ref" --lookup`, then re-run `spent inspect --admin -- "$key"`. The frozen route snapshot must configure lookup (neither bundled example does); a positive match requires a 2xx GET with exact `attempt_ref` correlation, valid acceptance ID, and a non-null receipt when `lookup.receipt_pointer` is set. A 404, missing correlation, unreachable provider, or exhausted `lookup_remaining` never establishes non-execution.
   - **Execution confirmed externally:** `spent resolve "$ref" --accepted --reason "$reason" --confirm` (add `--acceptance-id ID` when available).
   - **Non-execution independently confirmed:** `spent resolve "$ref" --not-executed --reason "$reason" --confirm`. An HTTP error, inconclusive lookup, or eventually consistent search API (such as Stripe Search) does not establish non-execution.
 
-After confirmed non-execution, inspect the work again. Only when its disposition is `replacement_required` may an operator authorize and immediately dispatch a new revision (`revision + 1`, with a new `Idempotency-Key`) by passing the complete flat parameter JSON in `replacement.json`:
+After confirmed non-execution, inspect the work again. Only when its disposition is `replacement_required` may an operator authorize and immediately dispatch a new revision (`revision + 1`, with a new derived `Idempotency-Key` if `idempotency_key_header` is configured) by passing the complete parameter JSON object in `replacement.json`:
 
 ```sh
 spent resolve "$ref" --replace --stdin --confirm < replacement.json
@@ -174,9 +179,16 @@ For storage faults, missing witnesses, or backup restoration, see [Authority rec
 
 Bundled examples: [examples/stripe.toml](examples/stripe.toml) (optionally pin a tested `Stripe-Version` under `[target.headers]`) and [examples/github.toml](examples/github.toml) (replace `OWNER/REPO`, trim unused routes, and store the raw GitHub token without `Bearer `). Both are validated locally against schema and fixture contracts; local validation does not guarantee live third-party API compatibility.
 
-- **Routes:** `GET`/`HEAD` reads (`body_encoding` defaults to `none`) and `POST`/`PUT`/`PATCH`/`DELETE` mutations (`body_encoding` defaults to `json`, also supports `form_urlencoded` and `none`). `path_params` supports `positive_integer` and `safe_segment`; `query_params` supports `positive_integer`, `safe_segment`, `boolean`, and `enum`.
+- **Routes:** `GET`/`HEAD` reads (`body_encoding` defaults to `none`) and `POST`/`PUT`/`PATCH`/`DELETE` mutations (`body_encoding` defaults to `json`, also supports `form_urlencoded` and `none`). `path_params` supports `positive_integer`, `safe_segment`, and `workflow_filename`; `query_params` supports `positive_integer`, `safe_segment`, `boolean`, and `enum`.
 - **Authentication:** `credential_file` or `systemd_credential` under `[target.auth]`, with `scheme` set to `header` (default, adds `Authorization: Bearer `), `basic` (for Stripe, store `sk_test_...:` with a trailing colon), or opt-in `query_param` (requires both `allow_query_secret = true` and `query_param_name`). `rotation_mode` defaults to `pause` (opt-in `verify_on_change` supports externally refreshed OAuth 2.0 Bearer tokens for the same pinned principal).
-- **Service templates:** `spent service --systemd` and `spent service --launchd` require an existing root (`--root` / `SPENT_ROOT`) and print hardened templates to stdout; they do not create accounts, install services, configure permissions, or start the daemon.
+- **Mapping a new REST API:**
+  - Set `target.origin` to the HTTPS origin only; put endpoint paths on individual routes.
+  - Configure `[target.auth]` (for a raw API-key header, set `header` and `prefix = ""`; keep secrets out of TOML) and pair `identity_path` with `identity_pointer` when a safe identity GET exists.
+  - Declare URL placeholders in `path_params`, caller query fields in `query_params`, and fixed query params in `static_query`.
+  - Declare allowed body keys in `body_allowed` (`body_required` is a subset of `body_allowed`) and reserve fixed fields in `static_body` (disjoint from caller-controlled fields).
+  - Choose `body_encoding`: `json` allows nested values under allowed keys; `form_urlencoded` accepts strings, numbers, and booleans only; `none` forbids body fields.
+  - Declare `success_statuses`, `response`, optional `assert_json`, `receipt_pointer`, and `idempotency_key_header` (only when supported upstream). Add an `example`, run `spent check`, and inspect projected requests offline with `spent preview <route> --json '{...}'` (reads `target.toml` only, never loads credentials; only credential-derived values become placeholders while static headers, prefixes, parameters, and bodies print verbatim, and transport framing and admission are excluded).
+- **Service templates:** `spent service --systemd` (hardened two-UID system unit), `spent service --systemd-user` (single-UID user unit, duplicate-write fence only; use `loginctl enable-linger` if persistence past logout is needed), and `spent service --launchd` require an existing root and print templates to stdout without installing or starting them. Systemd units use `Type=notify` (requires systemd `>= 242`) to signal socket readiness; check `spent health` (`status == "ok"` and remaining capacity) and handle admission-time responses for write availability.
 
 See [SECURITY.md](SECURITY.md) for trust boundaries, two-UID isolation, service prerequisites, backup/recovery, and verification.
 

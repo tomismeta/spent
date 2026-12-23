@@ -6,6 +6,7 @@ mod query;
 mod reconcile;
 mod server;
 
+pub(crate) use server::ReadyNotifier;
 pub use server::inspect_custody_mode;
 
 use crate::binding::{LoadedCredential, credential_generation, load_credential};
@@ -65,6 +66,7 @@ pub struct TargetDaemon {
     active_admin_connections: AtomicUsize,
     drain_signal_name: OnceLock<&'static str>,
     drain_deadline: OnceLock<Instant>,
+    pub(super) notify_shutdown_lock: Mutex<()>,
     stderr_emit_lock: Mutex<bool>,
     state: Mutex<DaemonInner>,
     attempt_condvar: Condvar,
@@ -174,6 +176,7 @@ impl TargetDaemon {
             active_admin_connections: AtomicUsize::new(0),
             drain_signal_name: OnceLock::new(),
             drain_deadline: OnceLock::new(),
+            notify_shutdown_lock: Mutex::new(()),
             stderr_emit_lock: Mutex::new(false),
             state: Mutex::new(DaemonInner {
                 store,
@@ -244,6 +247,10 @@ impl TargetDaemon {
     }
 
     pub fn begin_shutdown_with_signal(&self, sig_name: &'static str) -> Instant {
+        let _guard = self
+            .notify_shutdown_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _ = self.drain_signal_name.set(sig_name);
         let grace = Duration::from_millis(self.config.target.limits.effective_shutdown_grace_ms());
         *self.drain_deadline.get_or_init(|| Instant::now() + grace)
@@ -635,6 +642,7 @@ mod tests {
             active_admin_connections: AtomicUsize::new(0),
             drain_signal_name: OnceLock::new(),
             drain_deadline: OnceLock::new(),
+            notify_shutdown_lock: Mutex::new(()),
             stderr_emit_lock: Mutex::new(false),
             state: Mutex::new(DaemonInner {
                 store,
@@ -954,6 +962,7 @@ mod tests {
             active_admin_connections: AtomicUsize::new(0),
             drain_signal_name: OnceLock::new(),
             drain_deadline: OnceLock::new(),
+            notify_shutdown_lock: Mutex::new(()),
             stderr_emit_lock: Mutex::new(false),
             state: Mutex::new(DaemonInner {
                 store,
@@ -1277,6 +1286,7 @@ mod tests {
             active_admin_connections: AtomicUsize::new(0),
             drain_signal_name: OnceLock::new(),
             drain_deadline: OnceLock::new(),
+            notify_shutdown_lock: Mutex::new(()),
             stderr_emit_lock: Mutex::new(false),
             state: Mutex::new(DaemonInner {
                 store: store1,
@@ -1584,6 +1594,7 @@ view = "compact"
             active_admin_connections: AtomicUsize::new(0),
             drain_signal_name: OnceLock::new(),
             drain_deadline: OnceLock::new(),
+            notify_shutdown_lock: Mutex::new(()),
             stderr_emit_lock: Mutex::new(false),
             state: Mutex::new(DaemonInner {
                 store: store2,
@@ -2071,6 +2082,7 @@ receipt_pointer = "/id"
                 active_admin_connections: AtomicUsize::new(0),
                 drain_signal_name: OnceLock::new(),
                 drain_deadline: OnceLock::new(),
+                notify_shutdown_lock: Mutex::new(()),
                 stderr_emit_lock: Mutex::new(false),
                 state: Mutex::new(DaemonInner {
                     store,
@@ -2642,6 +2654,7 @@ receipt_pointer = "/id"
                 active_admin_connections: AtomicUsize::new(0),
                 drain_signal_name: OnceLock::new(),
                 drain_deadline: OnceLock::new(),
+                notify_shutdown_lock: Mutex::new(()),
                 stderr_emit_lock: Mutex::new(false),
                 state: Mutex::new(DaemonInner {
                     store,

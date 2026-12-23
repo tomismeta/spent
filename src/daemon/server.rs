@@ -17,13 +17,78 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsFd;
+#[cfg(target_os = "linux")]
+use std::os::linux::net::SocketAddrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixDatagram};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReadyNotifier {
+    #[cfg(target_os = "linux")]
+    target: Option<UnixSocketAddr>,
+}
+
+impl ReadyNotifier {
+    pub(crate) fn from_env() -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        return Self::parse(std::env::var_os("NOTIFY_SOCKET").as_deref());
+        #[cfg(not(target_os = "linux"))]
+        Ok(Self {})
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse(raw: Option<&OsStr>) -> Result<Self, String> {
+        let Some(raw) = raw else {
+            return Ok(Self { target: None });
+        };
+        let bytes = raw.as_bytes();
+        let addr = match bytes {
+            [] => return Err("invalid NOTIFY_SOCKET: empty".into()),
+            _ if bytes.contains(&0) => return Err("invalid NOTIFY_SOCKET: contains NUL".into()),
+            [b'/', ..] => UnixSocketAddr::from_pathname(Path::new(raw))
+                .map_err(|e| format!("invalid NOTIFY_SOCKET path: {e}"))?,
+            [b'@'] => return Err("invalid NOTIFY_SOCKET: empty abstract socket name".into()),
+            [b'@', rest @ ..] => UnixSocketAddr::from_abstract_name(rest)
+                .map_err(|e| format!("invalid NOTIFY_SOCKET abstract address: {e}"))?,
+            _ => return Err("invalid NOTIFY_SOCKET: must start with '/' or '@'".into()),
+        };
+        Ok(Self { target: Some(addr) })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_dgram(&self, msg: &[u8]) -> Result<bool, String> {
+        let Some(ref addr) = self.target else {
+            return Ok(false);
+        };
+        let sock = UnixDatagram::unbound().map_err(|e| format!("notify socket: {e}"))?;
+        sock.set_nonblocking(true)
+            .map_err(|e| format!("notify nonblocking: {e}"))?;
+        sock.send_to_addr(msg, addr)
+            .map_err(|e| format!("notify send failed: {e}"))?;
+        Ok(true)
+    }
+
+    fn notify_ready(&self) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        return self.send_dgram(b"READY=1\n");
+        #[cfg(not(target_os = "linux"))]
+        Ok(false)
+    }
+
+    fn notify_stopping(&self) {
+        #[cfg(target_os = "linux")]
+        let _ = self.send_dgram(b"STOPPING=1\n");
+    }
+}
 
 struct ConnSlotGuard {
     daemon: Arc<TargetDaemon>,
@@ -197,6 +262,13 @@ impl TargetDaemon {
     }
 
     pub fn serve(self: Arc<Self>) -> Result<(), String> {
+        self.serve_with_notifier(ReadyNotifier::default())
+    }
+
+    pub(crate) fn serve_with_notifier(
+        self: Arc<Self>,
+        notifier: ReadyNotifier,
+    ) -> Result<(), String> {
         harden_process().map_err(|e| format!("process hardening failed: {e}"))?;
 
         let (agent_dir_mode, agent_sock_mode, two_uid_gid) = match self.custody {
@@ -291,24 +363,67 @@ impl TargetDaemon {
             .set_nonblocking(true)
             .map_err(|e| format!("admin listener nonblocking: {e}"))?;
 
+        let gate = Arc::new((Mutex::new(0u8), Condvar::new()));
+        let set_gate = |v: u8| {
+            *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = v;
+            gate.1.notify_all();
+        };
         let d_agent = Arc::clone(&self);
+        let gate_agent = Arc::clone(&gate);
         let t_agent = thread::Builder::new()
             .name("spent-agent-accept".into())
-            .spawn(move || d_agent.accept_loop(agent_listener, false))
+            .spawn(move || {
+                let mut state = gate_agent.0.lock().unwrap_or_else(|e| e.into_inner());
+                while *state == 0 {
+                    state = gate_agent.1.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                if *state == 1 {
+                    drop(state);
+                    d_agent.accept_loop(agent_listener, false);
+                }
+            })
             .map_err(|e| format!("spawn agent accept thread: {e}"))?;
 
-        self.announce_listening();
-        self.accept_loop(admin_listener, true);
+        let ready_outcome = {
+            let _guard = self
+                .notify_shutdown_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.is_draining() {
+                None
+            } else {
+                Some(notifier.notify_ready())
+            }
+        };
+        let mut startup_err = None;
+        match ready_outcome {
+            None => set_gate(2),
+            Some(Ok(sent)) => {
+                set_gate(1);
+                self.announce_listening();
+                self.accept_loop(admin_listener, true);
+                if sent {
+                    notifier.notify_stopping();
+                }
+            }
+            Some(Err(e)) => {
+                set_gate(2);
+                self.begin_shutdown_with_signal("NOTIFY_FAILED");
+                self.complete_shutdown_barrier();
+                startup_err = Some(e);
+            }
+        }
         let _ = t_agent.join();
 
         let _ = unlink_in_dir(&agent_dir_fd, OsStr::new("agent.sock"));
         let _ = unlink_in_dir(&admin_dir_fd, OsStr::new("admin.sock"));
 
-        let drain_outcome = if let Some(deadline) = self.drain_deadline() {
-            self.wait_for_drain(deadline)
-        } else {
-            DrainOutcome::Complete
-        };
+        let drain_outcome = self
+            .drain_deadline()
+            .map_or(DrainOutcome::Complete, |d| self.wait_for_drain(d));
+        if let Some(err) = startup_err {
+            return Err(err);
+        }
         let drain_label = match drain_outcome {
             DrainOutcome::Complete => "complete",
             DrainOutcome::GraceExpired => "grace_expired",
@@ -504,6 +619,18 @@ impl TargetDaemon {
         match req {
             AdminRequest::Health => self.op_health(),
             AdminRequest::Inspect { work_key } => self.op_admin_inspect(&work_key),
+            AdminRequest::List {
+                route,
+                since_unix,
+                limit,
+                unresolved,
+            } => self.op_list(
+                peer_uid,
+                route.as_deref(),
+                since_unix,
+                limit.unwrap_or(50),
+                unresolved,
+            ),
             AdminRequest::Pause { reason } => {
                 let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let why = reason.as_deref().unwrap_or("operator_paused");
@@ -556,5 +683,33 @@ impl TargetDaemon {
                 wait_secs,
             } => self.op_resolve_replace(peer_uid, &attempt_ref, &params_json, confirm, wait_secs),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod notify_tests {
+    use super::ReadyNotifier;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn parse_notify_socket_validates_paths_and_abstract_addresses() {
+        assert!(ReadyNotifier::parse(None).unwrap().target.is_none());
+        assert!(
+            ReadyNotifier::parse(Some(OsStr::new("/run/systemd/notify")))
+                .unwrap()
+                .target
+                .is_some()
+        );
+        assert!(
+            ReadyNotifier::parse(Some(OsStr::new("@spent-notify-test")))
+                .unwrap()
+                .target
+                .is_some()
+        );
+        for bad in ["", "relative/notify", "@", "/a\0b"] {
+            assert!(ReadyNotifier::parse(Some(OsStr::new(bad))).is_err());
+        }
+        let too_long = format!("/{}", "a".repeat(200));
+        assert!(ReadyNotifier::parse(Some(OsStr::new(&too_long))).is_err());
     }
 }

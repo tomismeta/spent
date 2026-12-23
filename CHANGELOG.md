@@ -2,6 +2,38 @@
 
 All notable changes to `spent` are documented in this file.
 
+## [v0.2.0] - 2026-12-22
+
+Deployment, operator recovery, and custom-API onboarding improvements with zero new dependencies, zero SQLite/config schema changes, and IPC protocol schema v2 preserved.
+
+### Action Required
+- **Rust library callers (`spent::ipc`):** `AgentRequest` and `AdminRequest` are now `#[non_exhaustive]` and `AdminRequest::List` was added; downstream exhaustive `match` expressions require a wildcard arm. Existing variant construction and IPC wire schema v2 remain compatible (older daemons fail closed with exit `3` / `invalid_request` on `list --admin`).
+- **Systemd service units:** Generated `--systemd` and `--systemd-user` units now use `Type=notify` with `ExecStart=":<bin>"` (requires systemd `>= 242`).
+
+### For Operators
+- **Admin-socket listing (`spent list --admin`):** Query unresolved and historical works over `admin.sock` even when `agent.sock` is saturated or isolated from a delegated `operator_uid`; health and capacity directives now point to `spent list --admin --unresolved`.
+- **Offline dry-run request preview (`spent preview <route>`):** Project effective destination URL, spent-managed application headers, and encoded JSON/form/empty body from `target.toml` without opening credentials, SQLite, witnesses, sockets, or the network (only credential-derived values become placeholders; static headers, prefixes, parameters, and bodies print verbatim, excluding transport framing and admission checks).
+- **Linux `Type=notify` readiness (`NOTIFY_SOCKET`):** Signals `READY=1` behind a zero-admission-window startup gate once both sockets are listening (including `unbound` and `paused` states) and `STOPPING=1` on graceful drain.
+- **Single-UID user service template (`spent service --systemd-user`) & path escaping:** Generates an unprivileged `systemd --user` template alongside hardened `--systemd`, with strict path validation (`%` specifier escaping, `:` command prefix preventing `$VAR` expansion, and control/quote/non-UTF-8 rejection).
+
+### Documentation & Verification
+- **Docs & onboarding:** Synced `README.md` with `spent.sh`, consolidated tool-harness `work_key` ownership, `next`-action rules, positive lookup semantics, direct-HTTPS/WebPKI scope, and an inline custom REST API mapping checklist.
+- **CI, release lanes & crash regression:** Decoupled Linux, macOS, and crates.io release lanes on immutable resolved commit SHAs, added overlapping-caller `in_flight` to settled replay coverage in `tests/crash_corpus.rs`, and added Linux `NOTIFY_SOCKET` and `spent preview` hardening tests.
+
+### Install
+- Source (Rust 1.96+): `cargo install spent --locked`
+- Prebuilt archives attached below: `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-musl` (static), and `aarch64-apple-darwin`.
+
+### Verify
+- Linux archives and SPDX SBOM: `sha256sum -c SHA256SUMS`
+- macOS archive: `shasum -a 256 -c spent-v0.2.0-aarch64-apple-darwin.tar.gz.sha256`
+- Build provenance (run once per artifact):
+  - `gh attestation verify spent-v0.2.0-x86_64-unknown-linux-musl.tar.gz -R tomismeta/spent`
+  - `gh attestation verify spent-v0.2.0-aarch64-unknown-linux-musl.tar.gz -R tomismeta/spent`
+  - `gh attestation verify spent-v0.2.0-aarch64-apple-darwin.tar.gz -R tomismeta/spent`
+
+[README](https://github.com/tomismeta/spent/blob/v0.2.0/README.md) · [SECURITY](https://github.com/tomismeta/spent/blob/v0.2.0/SECURITY.md) · [Changelog](https://github.com/tomismeta/spent/blob/v0.2.0/CHANGELOG.md)
+
 ## [v0.1.0] - 2026-12-22
 
 Initial public release of `spent` — a local at-most-once HTTP write boundary for agents.

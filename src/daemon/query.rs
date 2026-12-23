@@ -194,11 +194,12 @@ impl TargetDaemon {
             )
         } else if unknowns > 0 || !inner.failed_evidence_attempts.is_empty() {
             let msg = if unknowns == 1 {
-                "1 unresolved attempt; run `spent list --unresolved`.".to_owned()
+                "1 unresolved attempt; run `spent list --admin --unresolved`.".to_owned()
             } else if unknowns > 1 {
-                format!("{unknowns} unresolved attempts; run `spent list --unresolved`.")
+                format!("{unknowns} unresolved attempts; run `spent list --admin --unresolved`.")
             } else {
-                "Failed evidence persistence detected; run `spent list --unresolved`.".to_owned()
+                "Failed evidence persistence detected; run `spent list --admin --unresolved`."
+                    .to_owned()
             };
             (
                 "needs_operator",

@@ -163,7 +163,7 @@ impl TargetDaemon {
                 status,
                 NextAction::OperatorRequired,
                 None,
-                "Unresolved attempt limit reached; inspect `spent list --unresolved` and reconcile before admitting new work.",
+                "Unresolved attempt limit reached; inspect `spent list --admin --unresolved` and reconcile before admitting new work.",
                 data_opt,
             ),
             "max_work_keys_reached" => IpcResponse::deferred(

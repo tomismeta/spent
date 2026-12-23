@@ -121,8 +121,7 @@ jobs:
           "$AUDIT_BIN" audit --deny warnings
 
   rust-macos:
-    if: github.event_name != 'schedule'
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'push' && 'macos-26-intel' || 'macos-26' }}
     permissions:
       contents: read
     steps:

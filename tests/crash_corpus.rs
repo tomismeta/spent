@@ -449,6 +449,7 @@ fn make_child_target_with_limits(
 fn spawn_child_daemon(root: &Path) -> Child {
     let bin = env!("CARGO_BIN_EXE_spent");
     let mut child = Command::new(bin)
+        .env_remove("NOTIFY_SOCKET")
         .args(["--root", root.to_str().unwrap(), "run"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3077,7 +3078,32 @@ fn group_24_real_stale_db_restore_and_killed_caller_process() {
         "expected caller terminated by SIGKILL, got {caller_status:?}"
     );
 
-    let _ = tx_release.send(Some((201, r#"{"id":2401}"#.into())));
+    let (rc_inflight, v_inflight) = run_spent_cli_json(
+        &root,
+        &[
+            "call",
+            "create_issue",
+            "--work-key",
+            "g24-caller-kill",
+            "--json",
+            r#"{"title":"caller-killed"}"#,
+            "--wait",
+            "1",
+        ],
+    );
+    assert_eq!(rc_inflight, 2);
+    assert_eq!(v_inflight["status"], "in_flight");
+    assert_eq!(v_inflight["next"], "inspect");
+    let inflight_ref = v_inflight["data"]["attempt_ref"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .expect("missing nonempty attempt_ref while in_flight")
+        .to_owned();
+    assert_eq!(mock.physical(), 1);
+
+    tx_release
+        .send(Some((201, r#"{"id":2401}"#.into())))
+        .expect("provider release channel closed");
 
     let settle_dl = Instant::now() + Duration::from_secs(5);
     loop {
@@ -3107,6 +3133,7 @@ fn group_24_real_stale_db_restore_and_killed_caller_process() {
     );
     assert_eq!(rc_replay, 0);
     assert_eq!(v_replay["replayed"], true);
+    assert_eq!(v_replay["data"]["attempt_ref"], inflight_ref);
     assert_eq!(mock.physical(), 1);
 
     let child = guard.child.as_mut().unwrap();
@@ -3156,6 +3183,7 @@ fn group_24_real_stale_db_restore_and_killed_caller_process() {
     std::fs::copy(&stale_backup, root.join("effects.sqlite3")).unwrap();
 
     let mut stale_child = Command::new(bin)
+        .env_remove("NOTIFY_SOCKET")
         .args(["--root", root.to_str().unwrap(), "run"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

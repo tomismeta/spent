@@ -832,6 +832,7 @@ fn per_work_reconcile_lock_blocks_concurrent_ops_and_crash_preserves_lookup_budg
 
     let spawn_ready = || {
         let mut ch = Command::new(bin)
+            .env_remove("NOTIFY_SOCKET")
             .args(["--root", ccanon.path.to_str().unwrap(), "run"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1500,6 +1501,7 @@ fn systemd_credential_init_check_hides_fingerprint_and_operator_uid_admin_socket
 
     {
         let mut child = Command::new(bin)
+            .env_remove("NOTIFY_SOCKET")
             .env("CREDENTIALS_DIRECTORY", &cred_dir)
             .args(["--root", canon.path.to_str().unwrap(), "run"])
             .stdout(Stdio::null())
@@ -1840,12 +1842,19 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
     assert_eq!(bad_list.status, "invalid_request");
 
     // Fill agent.sock to max_connections (1): agent.sock returns connection_limit,
-    // while admin.sock STILL serves operator health immediately (zero starvation).
-    let _held_agent = UnixStream::connect(&canon.agent_socket).unwrap();
-    thread::sleep(Duration::from_millis(60));
+    // while admin.sock STILL serves operator health and list --admin immediately (zero starvation).
+    let mut _held_agent = UnixStream::connect(&canon.agent_socket).unwrap();
+    let held_preface = read_preface(&mut _held_agent, Instant::now() + Duration::from_secs(2))
+        .expect("held agent socket never received ready preface");
+    assert!(matches!(held_preface, ServerPreface::Ready { .. }));
     let agent_full = send_ipc_request(
         &canon.agent_socket,
-        &AgentRequest::Capabilities,
+        &AgentRequest::List {
+            route: None,
+            since_unix: None,
+            limit: Some(50),
+            unresolved: false,
+        },
         4096,
         Duration::from_secs(2),
         IpcCallKind::ReadOnly,
@@ -1864,7 +1873,45 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
     .unwrap();
     assert_eq!(admin_ok.exit_code, 0);
     assert_eq!(admin_ok.status, "ok");
+
+    let admin_list = send_ipc_request(
+        &canon.admin_socket,
+        &AdminRequest::List {
+            route: None,
+            since_unix: None,
+            limit: Some(50),
+            unresolved: false,
+        },
+        4096,
+        Duration::from_secs(2),
+        IpcCallKind::ReadOnly,
+    )
+    .unwrap();
+    assert_eq!(admin_list.exit_code, 0);
+    assert!(
+        !admin_list.data.unwrap()["works"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     drop(_held_agent);
+
+    let other_agent_list = daemon.handle_agent_request(
+        euid().wrapping_add(1),
+        AgentRequest::List {
+            route: None,
+            since_unix: None,
+            limit: Some(50),
+            unresolved: false,
+        },
+    );
+    assert_eq!(other_agent_list.exit_code, 0);
+    assert!(
+        other_agent_list.data.unwrap()["works"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Independent active sender bound: 1 held sender blocks a new mutation with sender_limit (exit 2),
     // while replaying the already-settled work still returns exit 0 replayed: true!
@@ -1984,6 +2031,7 @@ fn cli_binary_credential_sentinel_never_leaks_to_stdout_stderr_or_storage() {
     assert_clean("check stderr", &check_out.stderr);
 
     let mut child = Command::new(bin)
+        .env_remove("NOTIFY_SOCKET")
         .args(["run", "--root", canon.path.to_str().unwrap()])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2377,6 +2425,34 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
     assert_eq!(svc_out.status.code(), Some(0));
     let svc_str = String::from_utf8_lossy(&svc_out.stdout);
     assert!(svc_str.contains("/var/lib/spent/.spent-targets"));
+    assert!(svc_str.contains("Type=notify"));
+
+    let svc_user = Command::new(bin)
+        .args([
+            "service",
+            "--systemd-user",
+            "--root",
+            canon.path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(svc_user.status.code(), Some(0));
+    let svc_user_str = String::from_utf8_lossy(&svc_user.stdout);
+    assert!(svc_user_str.contains("Type=notify"));
+    assert!(svc_user_str.contains("WantedBy=default.target"));
+    assert!(!svc_user_str.contains("User=spent"));
+
+    let svc_both = Command::new(bin)
+        .args([
+            "service",
+            "--systemd",
+            "--systemd-user",
+            "--root",
+            canon.path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(svc_both.status.code(), Some(1));
 
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&base7);
@@ -3066,6 +3142,7 @@ response = "json"
 
     let canon = spent::os::canonicalize_root_and_check_sockets(&root).unwrap();
     let child = Command::new(bin)
+        .env_remove("NOTIFY_SOCKET")
         .args(["--root", root.to_str().unwrap(), "run"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3199,8 +3276,11 @@ response = "json"
         jh_unk["directive"]
             .as_str()
             .unwrap()
-            .contains("1 unresolved attempt")
+            .contains("1 unresolved attempt; run `spent list --admin --unresolved`.")
     );
+    let (cl_unk, jl_unk) = run_cli(&["list", "--admin", "--unresolved"]);
+    assert_eq!(cl_unk, 0);
+    assert_eq!(jl_unk["data"]["works"][0]["work_key"], json!("wk-unk-500"));
 
     let (c_ne, j_ne) = run_cli(&[
         "resolve",
@@ -3321,6 +3401,7 @@ response = "json"
     drop(db);
 
     let child2 = Command::new(bin)
+        .env_remove("NOTIFY_SOCKET")
         .args(["--root", root.to_str().unwrap(), "run"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3362,4 +3443,497 @@ response = "json"
     let _ = std::fs::remove_file(anchor_dir.join(format!("{prefix}.lock")));
     let _ = std::fs::remove_file(anchor_dir.join(format!("{prefix}.witness")));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn wait_child_bounded(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::process::ExitStatus {
+    let dl = Instant::now() + timeout;
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            return st;
+        }
+        assert!(
+            Instant::now() < dl,
+            "child process did not exit within {timeout:?}"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+struct ChildDropGuard(Option<std::process::Child>);
+
+impl Drop for ChildDropGuard {
+    fn drop(&mut self) {
+        if let Some(mut ch) = self.0.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+}
+
+#[test]
+fn preview_offline_parity_config_guards_and_error_contracts() {
+    let bin = env!("CARGO_BIN_EXE_spent");
+    let id = random_uuid_v4().unwrap();
+    let base = PathBuf::from(format!("/tmp/spent-prev-{}", &id[..8]));
+    std::fs::create_dir_all(&base).unwrap();
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _base_guard = DirGuard(base.clone());
+
+    let run_prev =
+        |root: &std::path::Path, args: &[&str], stdin_bytes: Option<&[u8]>| -> (i32, Value) {
+            let mut cmd = Command::new(bin);
+            cmd.env_remove("SPENT_ROOT")
+                .env_remove("CREDENTIALS_DIRECTORY")
+                .arg("--root")
+                .arg(root)
+                .arg("preview")
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .stdin(if stdin_bytes.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                });
+            let mut child = ChildDropGuard(Some(cmd.spawn().unwrap()));
+            if let Some(bytes) = stdin_bytes {
+                let mut stdin = child.0.as_mut().unwrap().stdin.take().unwrap();
+                let owned = bytes.to_vec();
+                thread::spawn(move || {
+                    let _ = stdin.write_all(&owned);
+                });
+            }
+            let st = wait_child_bounded(child.0.as_mut().unwrap(), Duration::from_secs(5));
+            let mut stdout = Vec::new();
+            child
+                .0
+                .as_mut()
+                .unwrap()
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_end(&mut stdout)
+                .unwrap();
+            let _ = child.0.take();
+            let v: Value = serde_json::from_slice(&stdout).unwrap_or_else(|e| {
+                panic!(
+                    "non-JSON preview output ({e}): {:?}",
+                    String::from_utf8_lossy(&stdout)
+                )
+            });
+            (st.code().unwrap_or(-1), v)
+        };
+    let write_root = |name: &str, toml: &str| -> PathBuf {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("target.toml"), toml).unwrap();
+        dir
+    };
+
+    let gh_root = write_root("gh", include_str!("../examples/github.toml"));
+    std::fs::write(gh_root.join("credential"), "ghp_never_read_secret\n").unwrap();
+    std::fs::set_permissions(
+        gh_root.join("credential"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+
+    let (rc, v) = run_prev(
+        &gh_root,
+        &["post_comment", "--json", r#"{"number":42,"body":"ok"}"#],
+        None,
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(v["data"]["dry_run"], true);
+    assert_eq!(v["data"]["method"], "POST");
+    assert_eq!(
+        v["data"]["url"],
+        "https://api.github.com/repos/OWNER/REPO/issues/42/comments"
+    );
+    assert_eq!(v["data"]["headers"]["Authorization"], "Bearer <redacted>");
+    assert_eq!(v["data"]["headers"]["Content-Type"], "application/json");
+    assert_eq!(v["data"]["body_encoding"], "json");
+    assert_eq!(v["data"]["body"], r#"{"body":"ok"}"#);
+    assert!(v["data"].get("guarantee").is_none() && v["data"].get("receipt_pointer").is_none());
+    assert!(!v.to_string().contains("ghp_never_read_secret"));
+
+    let (rc_r, v_r) = run_prev(&gh_root, &["get_issue", "--json", r#"{"number":7}"#], None);
+    assert_eq!(rc_r, 0);
+    assert_eq!(v_r["data"]["body"], Value::Null);
+    assert!(v_r["data"]["headers"].get("Content-Type").is_none());
+
+    let (rc_dw, v_dw) = run_prev(
+        &gh_root,
+        &[
+            "dispatch_workflow",
+            "--json",
+            r#"{"workflow_id":9,"ref":"main","inputs":{"env":"prod"}}"#,
+        ],
+        None,
+    );
+    assert_eq!(rc_dw, 0);
+    assert_eq!(
+        v_dw["data"]["body"],
+        r#"{"inputs":{"env":"prod"},"ref":"main"}"#
+    );
+
+    let (rc_unk, v_unk) = run_prev(&gh_root, &["missing_route"], None);
+    assert_eq!(
+        (rc_unk, v_unk["status"].as_str()),
+        (1, Some("unknown_route"))
+    );
+    let (rc_badp, v_badp) = run_prev(
+        &gh_root,
+        &["get_issue", "--json", r#"{"number":1,"extra":2}"#],
+        None,
+    );
+    assert_eq!(
+        (rc_badp, v_badp["status"].as_str()),
+        (1, Some("invalid_request"))
+    );
+    let err_txt = v_badp["error"].as_str().unwrap();
+    assert!(err_txt.contains("target.toml") && !err_txt.contains("spent capabilities"));
+    assert_eq!(
+        run_prev(&gh_root, &["post_comment", "--work-key", "k1"], None).0,
+        1
+    );
+    assert_eq!(run_prev(&gh_root, &["post_comment", "--wait=0"], None).0, 1);
+
+    let st_root = write_root("stripe", include_str!("../examples/stripe.toml"));
+    let (rc_st, v_st) = run_prev(
+        &st_root,
+        &["create_payment_intent", "--stdin"],
+        Some(br#"{"amount":2500,"currency":"usd","metadata[order_id]":"order-42"}"#),
+    );
+    assert_eq!(rc_st, 0);
+    assert_eq!(v_st["data"]["headers"]["Authorization"], "Basic <redacted>");
+    assert_eq!(
+        v_st["data"]["headers"]["Content-Type"],
+        "application/x-www-form-urlencoded"
+    );
+    assert_eq!(
+        v_st["data"]["headers"]["Idempotency-Key"],
+        "<derived-at-dispatch>"
+    );
+    assert_eq!(
+        v_st["data"]["body"],
+        "amount=2500&currency=usd&metadata%5Border_id%5D=order-42"
+    );
+
+    let mut exact_1m = b"{\"limit\":5}".to_vec();
+    exact_1m.resize(1024 * 1024, b' ');
+    let (rc_1m, v_1m) = run_prev(
+        &st_root,
+        &["list_payment_intents", "--stdin"],
+        Some(&exact_1m),
+    );
+    assert_eq!(rc_1m, 0);
+    assert_eq!(
+        v_1m["data"]["url"],
+        "https://api.stripe.com/v1/payment_intents?limit=5"
+    );
+    let too_big = vec![b' '; 1024 * 1024 + 1];
+    assert_eq!(
+        run_prev(
+            &st_root,
+            &["list_payment_intents", "--stdin"],
+            Some(&too_big)
+        )
+        .1["status"],
+        "invalid_input"
+    );
+    assert_eq!(
+        run_prev(
+            &st_root,
+            &["list_payment_intents", "--stdin"],
+            Some(&[0xff, 0xfe])
+        )
+        .1["status"],
+        "invalid_input"
+    );
+
+    let qp_root = write_root(
+        "qp",
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\nsystemd_credential = \"tok\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.del]\nkind = \"mutation\"\nmethod = \"DELETE\"\npath = \"/items/{id}\"\npath_params = { id = \"positive_integer\" }\nbody_encoding = \"none\"\nsuccess_statuses = [204]\nresponse = \"empty\"\n[routes.del.query_params]\nforce = \"boolean\"\n[routes.del.lookup]\npath = \"/events\"\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
+    );
+    let (rc_qp1, v_qp1) = run_prev(&qp_root, &["del", "--json", r#"{"id":5}"#], None);
+    assert_eq!(rc_qp1, 0);
+    assert_eq!(
+        v_qp1["data"]["url"],
+        "https://api.example.com/items/5?api_key=<redacted>"
+    );
+    assert_eq!(
+        v_qp1["data"]["headers"]["X-Corr"],
+        "<attempt-ref-at-dispatch>"
+    );
+    assert!(
+        v_qp1["data"]["headers"].get("Content-Type").is_none()
+            && v_qp1["data"]["headers"].get("Authorization").is_none()
+    );
+    assert!(
+        v_qp1["data"]["credential_transport_note"]
+            .as_str()
+            .is_some()
+    );
+    assert_eq!(
+        run_prev(
+            &qp_root,
+            &["del", "--json", r#"{"id":5,"force":true}"#],
+            None
+        )
+        .1["data"]["url"],
+        "https://api.example.com/items/5?force=true&api_key=<redacted>"
+    );
+
+    let relay_name = "a".repeat(95);
+    let relay_root = write_root(
+        &relay_name,
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:18080\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+    );
+    let (rc_rel, v_rel) = run_prev(&relay_root, &["ping"], None);
+    assert_eq!(rc_rel, 0);
+    assert_eq!(v_rel["data"]["url"], "http://127.0.0.1:18080/ping");
+    assert!(v_rel["data"]["headers"].get("Authorization").is_none());
+
+    let hdr_root = write_root(
+        "hdr",
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"header\"\nheader = \"X-Api-Key\"\nprefix = \"\"\ncredential_file = \"credential\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+    );
+    assert_eq!(
+        run_prev(&hdr_root, &["ping"], None).1["data"]["headers"]["X-Api-Key"],
+        "<redacted>"
+    );
+
+    let sym_root = base.join("sym");
+    std::fs::create_dir_all(&sym_root).unwrap();
+    symlink(hdr_root.join("target.toml"), sym_root.join("target.toml")).unwrap();
+    assert_eq!(
+        run_prev(&sym_root, &["ping"], None).1["status"],
+        "config_error"
+    );
+
+    let fifo_root = base.join("fifo");
+    std::fs::create_dir_all(&fifo_root).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(fifo_root.join("target.toml"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        run_prev(&fifo_root, &["ping"], None).1["status"],
+        "config_error"
+    );
+
+    let big_root = base.join("big");
+    std::fs::create_dir_all(&big_root).unwrap();
+    std::fs::write(big_root.join("target.toml"), vec![b'#'; 1024 * 1024 + 10]).unwrap();
+    assert_eq!(
+        run_prev(&big_root, &["ping"], None).1["status"],
+        "config_error"
+    );
+
+    let empty_root = base.join("empty");
+    std::fs::create_dir_all(&empty_root).unwrap();
+    assert_eq!(
+        run_prev(&empty_root, &["ping"], None).1["status"],
+        "config_error"
+    );
+    let _ = std::fs::set_permissions(
+        gh_root.join("credential"),
+        std::fs::Permissions::from_mode(0o600),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_notify_socket_readiness_stopping_and_failure_cleanup() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixDatagram};
+
+    let bin = env!("CARGO_BIN_EXE_spent");
+    let id = random_uuid_v4().unwrap();
+    let base = PathBuf::from(format!("/tmp/spent-ntf-{}", &id[..8]));
+    let root = base.join("r");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        root.join("target.toml"),
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:1\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        root.join("target.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    let home = account_home_for_uid(euid()).unwrap();
+    let anchor_dir = home.join(".spent-targets");
+    let prefix = sha256_hex(canon.path.to_string_lossy().as_bytes())[..32].to_owned();
+    struct NotifyCleanup(PathBuf, PathBuf, String);
+    impl Drop for NotifyCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.1.join(format!("{}.lock", self.2)));
+            let _ = std::fs::remove_file(self.1.join(format!("{}.witness", self.2)));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = NotifyCleanup(base.clone(), anchor_dir, prefix);
+
+    assert_eq!(
+        Command::new(bin)
+            .args(["--root", root.to_str().unwrap(), "init"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+
+    let check_unbound_health = |deadline: Instant| -> bool {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let mut hguard = ChildDropGuard(Some(
+            Command::new(bin)
+                .args(["--root", root.to_str().unwrap(), "health"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        let st = wait_child_bounded(hguard.0.as_mut().unwrap(), rem);
+        let mut stdout = Vec::new();
+        hguard
+            .0
+            .as_mut()
+            .unwrap()
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut stdout)
+            .unwrap();
+        let _ = hguard.0.take();
+        if st.code() != Some(0) {
+            return false;
+        }
+        let hv: Value = serde_json::from_slice(&stdout).unwrap();
+        hv["status"] == "needs_operator" && hv["data"]["lifecycle"] == "unbound"
+    };
+
+    let check_notify_cycle = |sock: &UnixDatagram, notify_val: &str| {
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut guard = ChildDropGuard(Some(
+            Command::new(bin)
+                .env("NOTIFY_SOCKET", notify_val)
+                .args(["--root", root.to_str().unwrap(), "run"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        let mut buf = [0u8; 64];
+        let n = sock
+            .recv(&mut buf)
+            .expect("did not receive READY=1 datagram");
+        assert_eq!(&buf[..n], b"READY=1\n");
+        assert!(
+            check_unbound_health(Instant::now() + Duration::from_secs(5)),
+            "immediate zero-sleep health failed after READY=1"
+        );
+
+        let pid = guard.0.as_ref().unwrap().id().to_string();
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let n2 = sock
+            .recv(&mut buf)
+            .expect("did not receive STOPPING=1 datagram");
+        assert_eq!(&buf[..n2], b"STOPPING=1\n");
+        assert_eq!(
+            wait_child_bounded(guard.0.as_mut().unwrap(), Duration::from_secs(5)).code(),
+            Some(0)
+        );
+        let _ = guard.0.take();
+    };
+
+    let fs_notify = base.join("notify.sock");
+    let fs_sock = UnixDatagram::bind(&fs_notify).unwrap();
+    check_notify_cycle(&fs_sock, fs_notify.to_str().unwrap());
+    drop(fs_sock);
+
+    let abs_name = format!("spent-notify-{}-{}", std::process::id(), &id[..8]);
+    let abs_addr = UnixSocketAddr::from_abstract_name(abs_name.as_bytes()).unwrap();
+    let abs_sock = UnixDatagram::bind_addr(&abs_addr).unwrap();
+    check_notify_cycle(&abs_sock, &format!("@{abs_name}"));
+    drop(abs_sock);
+
+    let missing = base.join("missing-notify.sock");
+    for bad in ["", "relative/sock", "@", missing.to_str().unwrap()] {
+        let mut g = ChildDropGuard(Some(
+            Command::new(bin)
+                .env("NOTIFY_SOCKET", bad)
+                .args(["--root", root.to_str().unwrap(), "run"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        assert_eq!(
+            wait_child_bounded(g.0.as_mut().unwrap(), Duration::from_secs(5)).code(),
+            Some(1)
+        );
+        let _ = g.0.take();
+        assert!(!canon.agent_socket.exists() && !canon.admin_socket.exists());
+    }
+
+    let mut ok_guard = ChildDropGuard(Some(
+        Command::new(bin)
+            .env_remove("NOTIFY_SOCKET")
+            .args(["--root", root.to_str().unwrap(), "run"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+    let dl = Instant::now() + Duration::from_secs(5);
+    let mut recovered = false;
+    while Instant::now() < dl {
+        if check_unbound_health(dl) {
+            recovered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        recovered,
+        "restarted daemon did not serve healthy unbound status"
+    );
+    let pid = ok_guard.0.as_ref().unwrap().id().to_string();
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        wait_child_bounded(ok_guard.0.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    let _ = ok_guard.0.take();
 }

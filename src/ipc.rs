@@ -129,6 +129,7 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+#[non_exhaustive]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentRequest {
@@ -151,12 +152,20 @@ pub enum AgentRequest {
     },
 }
 
+#[non_exhaustive]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AdminRequest {
     Health,
     Inspect {
         work_key: String,
+    },
+    List {
+        route: Option<String>,
+        since_unix: Option<i64>,
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unresolved: bool,
     },
     Pause {
         reason: Option<String>,
@@ -843,6 +852,7 @@ pub fn decode_admin_request(raw: &[u8]) -> Result<AdminRequest, String> {
     match op {
         "health" | "resume" => check_exact_keys(obj, &[])?,
         "inspect" => check_exact_keys(obj, &["work_key"])?,
+        "list" => check_exact_keys(obj, &["route", "since_unix", "limit", "unresolved"])?,
         "pause" => check_exact_keys(obj, &["reason"])?,
         "resolve_lookup" => check_exact_keys(obj, &["attempt_ref"])?,
         "resolve_accepted" => {
@@ -1262,5 +1272,37 @@ mod tests {
 
         assert!(decode_agent_request(br#"{"op":"list","unresolved":"true"}"#).is_err());
         assert!(decode_agent_request(br#"{"op":"list","unresolved":true,"extra":1}"#).is_err());
+
+        let admin_list = AdminRequest::List {
+            route: Some("create_issue".into()),
+            since_unix: Some(200),
+            limit: Some(50),
+            unresolved: true,
+        };
+        let admin_bytes = serde_json::to_vec(&admin_list).unwrap();
+        let admin_val: Value = serde_json::from_slice(&admin_bytes).unwrap();
+        assert_eq!(admin_val["op"], json!("list"));
+        assert!(admin_val.get("admin").is_none());
+        assert!(matches!(
+            decode_admin_request(&admin_bytes).unwrap(),
+            AdminRequest::List {
+                route: Some(ref r),
+                since_unix: Some(200),
+                limit: Some(50),
+                unresolved: true,
+            } if r == "create_issue"
+        ));
+        assert!(matches!(
+            decode_admin_request(br#"{"op":"list","route":null,"since_unix":null,"limit":20}"#)
+                .unwrap(),
+            AdminRequest::List {
+                unresolved: false,
+                limit: Some(20),
+                ..
+            }
+        ));
+        assert!(decode_admin_request(br#"{"op":"list","unresolved":"true"}"#).is_err());
+        assert!(decode_admin_request(br#"{"op":"list","admin":true}"#).is_err());
+        assert!(decode_admin_request(br#"{"op":"list","extra":1}"#).is_err());
     }
 }

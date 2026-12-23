@@ -49,7 +49,7 @@ Access and filesystem rules:
 ## Running the service
 
 - **File descriptors (`RLIMIT_NOFILE`):** Size open-file limits for both independent IPC pools (`max_connections` on `agent.sock`, `max(max_connections, 8)` on `admin.sock`), outbound sockets, SQLite WAL files, the witness, and listeners. Descriptor exhaustion during continuity checks latches `storage_fault` without dispatching writes; raise the limit, restart, and inspect `spent health` before resuming.
-- **systemd template:** Assumes `spent`, `spent-ops`, and `spent-clients` accounts/groups and a writable `/var/lib/spent/.spent-targets` matching the `spent` user's home. `ProtectHome=yes` makes a home-directory target unsuitable for the unmodified unit.
+- **systemd templates (requires systemd `>= 242`):** Both `--systemd` and `--systemd-user` use `Type=notify` (`NotifyAccess=main`), signaling `READY=1` only after `agent.sock` and `admin.sock` are bound and listening (including when `unbound` or `paused`) and `STOPPING=1` on graceful drain; unusually high `request_timeout_ms` values may require a matching `TimeoutStartSec`. `--systemd` assumes `spent`, `spent-ops`, and `spent-clients` accounts/groups and a writable `/var/lib/spent/.spent-targets` matching the `spent` user's home (`ProtectHome=yes` makes a home-directory target unsuitable for the unmodified unit). `--systemd-user` targets unprivileged single-UID user services (duplicate-write fence only, no credential or operator isolation from same-UID processes; filesystem ownership and permissions determine custody, and persistence across logout depends on `loginctl enable-linger`).
 - **launchd template:** Uses `KeepAlive` and documents multi-UID account settings in comments; it does not set `UserName`/`GroupName` or a persistent stderr log path automatically.
 - **Shutdown:** `SIGTERM`/`SIGINT` stop new admissions, unlink sockets, and drain active senders and IPC handlers up to `shutdown_grace_ms` (`1..=25000`; templates set `35s` stop timeout). Interrupted `admitted` attempts recover as `unknown` on restart. Forced `SIGKILL` does not emit a final lifecycle record.
 
@@ -68,7 +68,7 @@ Access and filesystem rules:
 - Never run the original authority and a restored copy concurrently, and keep callers isolated until recovery completes.
 - Preserve any surviving newer external witness; never delete or fabricate a witness to bypass a continuity error (`witness.dispatch_seq > db.dispatch_seq` or UUID mismatch).
 - Restore the target directory at its original canonical path with controller ownership and `0700`/`0710` permissions (`target.toml` and `effects.sqlite3` `0600`).
-- After startup, run `spent health` and `spent list --unresolved`, reconcile any uncertain or unverified recent operations against the upstream provider, and run `spent resume` only after reconciliation.
+- After startup, run `spent health` and `spent list --admin --unresolved`, reconcile any uncertain or unverified recent operations against the upstream provider, and run `spent resume` only after reconciliation.
 
 ## Verification
 

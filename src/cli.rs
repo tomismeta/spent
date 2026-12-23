@@ -1,25 +1,33 @@
 #![forbid(unsafe_code)]
 
 use crate::binding::load_credential;
-use crate::daemon::{TargetDaemon, inspect_custody_mode};
+use crate::daemon::{ReadyNotifier, TargetDaemon, inspect_custody_mode};
 use crate::ipc::{
     AdminRequest, AgentRequest, ClientCallError, DEFAULT_IPC_TIMEOUT_SECS, DEFAULT_WAIT_SECS,
     IpcCallKind, IpcResponse, MAX_LIST_LIMIT, MAX_PROTOCOL_FRAME_BYTES, MAX_WAIT_SECS,
     MIN_LIST_LIMIT, NextAction, send_ipc_request,
 };
+use crate::json_strict::canonical_json;
 use crate::os::{
-    StopSignals, canonicalize_root_and_check_sockets, euid, open_dir_nofollow, signal_name,
-    write_stderr_event_nonblocking,
+    StopSignals, canonicalize_root_and_check_sockets, euid, open_dir_nofollow,
+    openat_nofollow_rdonly_nonblock, signal_name, write_stderr_event_nonblocking,
 };
-use crate::route::TargetConfig;
-use crate::service::{DEFAULT_SYSTEMD_WITNESS_DIR, render_launchd_plist, render_systemd_unit};
+use crate::policy_core::plan_mutation_entity;
+use crate::route::{AuthScheme, BodyEncoding, RouteKind, TargetConfig};
+use crate::service::{
+    DEFAULT_SYSTEMD_WITNESS_DIR, render_launchd_plist, render_systemd_unit,
+    render_systemd_user_unit,
+};
 use crate::storage::AuthorityStore;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const MAX_PREVIEW_CONFIG_BYTES: usize = 1024 * 1024;
 
 fn emit_json(resp: &IpcResponse) -> u8 {
     println!("{}", serde_json::to_string(resp).unwrap_or_default());
@@ -213,6 +221,7 @@ pub fn run_cli(args: &[String]) -> u8 {
                     }
                     cmd_check(&root_path)
                 }
+                "preview" => cmd_preview(&root_path, &args),
                 "run" => {
                     if let Err(e) = expect_no_args(&args, "run") {
                         return emit_local_error("invalid_arguments", e);
@@ -519,6 +528,13 @@ enum RunShutdownSlot {
 }
 
 fn cmd_run(root: &Path) -> u8 {
+    let notifier = match ReadyNotifier::from_env() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
     let signals = match StopSignals::block_for_run() {
         Ok(s) => s,
         Err(e) => {
@@ -598,65 +614,77 @@ fn cmd_run(root: &Path) -> u8 {
         write_stderr_event_nonblocking("spent event=stopped drain=complete\n");
         return 0;
     }
-    if let Err(e) = daemon.serve() {
+    if let Err(e) = daemon.serve_with_notifier(notifier) {
         eprintln!("error: daemon exited with error: {e}");
         return 1;
     }
     0
 }
 
-fn cmd_service(root: &Path, args: &[String]) -> u8 {
-    let mut systemd = false;
-    let mut launchd = false;
-    let mut i = 0;
+fn parse_service_mode(args: &[String]) -> Result<&'static str, String> {
+    let (mut systemd, mut systemd_user, mut launchd, mut i) = (false, false, false, 0);
     while i < args.len() {
-        match take_bool_flag(args, &mut i, "--systemd", &mut systemd) {
-            Ok(true) => continue,
-            Err(e) => return emit_local_error("invalid_arguments", e),
-            Ok(false) => {}
+        if take_bool_flag(args, &mut i, "--systemd", &mut systemd)?
+            || take_bool_flag(args, &mut i, "--systemd-user", &mut systemd_user)?
+            || take_bool_flag(args, &mut i, "--launchd", &mut launchd)?
+        {
+            continue;
         }
-        match take_bool_flag(args, &mut i, "--launchd", &mut launchd) {
-            Ok(true) => continue,
-            Err(e) => return emit_local_error("invalid_arguments", e),
-            Ok(false) => {}
-        }
-        return emit_local_error(
-            "invalid_arguments",
-            format!("unexpected argument '{}' for 'service'", args[i]),
-        );
+        return Err(format!("unexpected argument '{}' for 'service'", args[i]));
     }
-    if systemd == launchd {
-        return emit_local_error(
-            "invalid_arguments",
-            "specify exactly one of --systemd or --launchd",
-        );
+    match (systemd, systemd_user, launchd) {
+        (true, false, false) => Ok("systemd"),
+        (false, true, false) => Ok("systemd-user"),
+        (false, false, true) => Ok("launchd"),
+        _ => Err("specify exactly one of --systemd, --systemd-user, or --launchd".into()),
     }
+}
+
+fn cmd_service(root: &Path, args: &[String]) -> u8 {
+    let mode = match parse_service_mode(args) {
+        Ok(m) => m,
+        Err(e) => return emit_local_error("invalid_arguments", e),
+    };
     let canonical = match canonicalize_root_and_check_sockets(root) {
         Ok(c) => c,
         Err(e) => return emit_local_error("invalid_root", e.to_string()),
     };
-    let bin = env::current_exe().unwrap_or_else(|_| PathBuf::from("spent"));
-    if systemd {
+    if mode == "launchd" {
+        let bin = env::current_exe().unwrap_or_else(|_| PathBuf::from("spent"));
+        let name = canonical
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("target");
         print!(
             "{}",
-            render_systemd_unit(
+            render_launchd_plist(
+                &format!("com.tomismeta.spent.{name}"),
                 &bin,
-                &canonical.path,
-                Path::new(DEFAULT_SYSTEMD_WITNESS_DIR),
+                &canonical.path
             )
         );
-        0
-    } else {
-        let label = format!(
-            "com.tomismeta.spent.{}",
-            canonical
-                .path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("target")
-        );
-        print!("{}", render_launchd_plist(&label, &bin, &canonical.path));
-        0
+        return 0;
+    }
+    let rendered = env::current_exe()
+        .map_err(|e| format!("cannot resolve spent executable path: {e}"))
+        .and_then(|bin| {
+            if mode == "systemd" {
+                render_systemd_unit(
+                    &bin,
+                    &canonical.path,
+                    Path::new(DEFAULT_SYSTEMD_WITNESS_DIR),
+                )
+            } else {
+                render_systemd_user_unit(&bin, &canonical.path)
+            }
+        });
+    match rendered {
+        Ok(unit) => {
+            print!("{unit}");
+            0
+        }
+        Err(e) => emit_local_error("invalid_root", e),
     }
 }
 
@@ -692,6 +720,11 @@ struct ParsedCall {
 }
 
 fn parse_call_args(args: &[String]) -> Result<ParsedCall, String> {
+    parse_call_args_mode(args, true)
+}
+
+fn parse_call_args_mode(args: &[String], allow_call_only: bool) -> Result<ParsedCall, String> {
+    let cmd = if allow_call_only { "call" } else { "preview" };
     let mut route: Option<String> = None;
     let mut work_key: Option<String> = None;
     let mut wait_raw: Option<String> = None;
@@ -707,8 +740,9 @@ fn parse_call_args(args: &[String]) -> Result<ParsedCall, String> {
             continue;
         }
         if !after_double_dash
-            && (take_flag_value(args, &mut i, "--work-key", &mut work_key)?
-                || take_flag_value(args, &mut i, "--wait", &mut wait_raw)?
+            && ((allow_call_only
+                && (take_flag_value(args, &mut i, "--work-key", &mut work_key)?
+                    || take_flag_value(args, &mut i, "--wait", &mut wait_raw)?))
                 || take_flag_value(args, &mut i, "--json", &mut json_arg)?
                 || take_bool_flag(args, &mut i, "--stdin", &mut use_stdin)?)
         {
@@ -716,25 +750,31 @@ fn parse_call_args(args: &[String]) -> Result<ParsedCall, String> {
         }
         let a = args[i].as_str();
         if !after_double_dash && a.starts_with('-') {
-            return Err(format!("unknown option '{a}'; run `spent call --help`"));
+            return Err(format!("unknown option '{a}'; run `spent {cmd} --help`"));
         }
         if route.is_some() {
-            return Err(format!("unexpected positional argument '{a}' for 'call'"));
+            return Err(format!("unexpected positional argument '{a}' for '{cmd}'"));
         }
         route = Some(a.to_owned());
         i += 1;
     }
 
     let Some(route) = route else {
-        return Err(
+        let usage = if allow_call_only {
             "missing <route>; usage: spent call <route> [--work-key KEY] [--json '{...}' | --stdin] [--wait N]"
-                .into(),
-        );
+        } else {
+            "missing <route>; usage: spent preview <route> [--json '{...}' | --stdin]"
+        };
+        return Err(usage.into());
     };
     if json_arg.is_some() && use_stdin {
         return Err("pass either --json or --stdin, not both".into());
     }
-    let wait_secs = parse_wait_secs(wait_raw)?;
+    let wait_secs = if allow_call_only {
+        parse_wait_secs(wait_raw)?
+    } else {
+        0
+    };
     Ok(ParsedCall {
         route,
         work_key,
@@ -744,20 +784,152 @@ fn parse_call_args(args: &[String]) -> Result<ParsedCall, String> {
     })
 }
 
+fn read_params_json(json_arg: Option<String>, use_stdin: bool) -> Result<String, String> {
+    if let Some(j) = json_arg {
+        Ok(j)
+    } else if use_stdin {
+        read_bounded_stdin()
+    } else {
+        Ok("{}".to_owned())
+    }
+}
+
+fn load_preview_config(root: &Path) -> Result<TargetConfig, (&'static str, String)> {
+    let canonical = fs::canonicalize(root)
+        .map_err(|e| ("invalid_root", format!("cannot resolve root: {e}")))?;
+    let dir = open_dir_nofollow(&canonical)
+        .map_err(|e| ("invalid_root", format!("cannot open root dir: {e}")))?;
+    let file = openat_nofollow_rdonly_nonblock(&dir, OsStr::new("target.toml"))
+        .map_err(|e| ("config_error", format!("cannot open target.toml: {e}")))?;
+    if !file
+        .metadata()
+        .map_err(|e| ("config_error", format!("cannot stat target.toml: {e}")))?
+        .is_file()
+    {
+        return Err(("config_error", "target.toml must be a regular file".into()));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_PREVIEW_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| ("config_error", format!("cannot read target.toml: {e}")))?;
+    if buf.len() > MAX_PREVIEW_CONFIG_BYTES {
+        return Err((
+            "config_error",
+            format!("target.toml exceeds {MAX_PREVIEW_CONFIG_BYTES} bytes"),
+        ));
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|_| ("config_error", "target.toml must be valid UTF-8".to_owned()))?;
+    TargetConfig::parse_str(&raw).map_err(|e| ("config_error", e))
+}
+
+fn cmd_preview(root: &Path, args: &[String]) -> u8 {
+    let parsed = match parse_call_args_mode(args, false) {
+        Ok(p) => p,
+        Err(e) => return emit_local_error("invalid_arguments", e),
+    };
+    let params_json = match read_params_json(parsed.json_arg, parsed.use_stdin) {
+        Ok(s) => s,
+        Err(e) => return emit_local_error("invalid_input", e),
+    };
+    let cfg = match load_preview_config(root) {
+        Ok(c) => c,
+        Err((status, msg)) => return emit_local_error(status, msg),
+    };
+    let Some(route) = cfg.routes.get(&parsed.route) else {
+        return emit_local_error(
+            "unknown_route",
+            format!(
+                "unknown route '{}'; check routes in target.toml",
+                parsed.route
+            ),
+        );
+    };
+    let resolved = match route.resolve_request(params_json.as_bytes()) {
+        Ok(r) => r,
+        Err(e) => {
+            return emit_local_error(
+                "invalid_request",
+                e.replace("`spent capabilities`", "target.toml"),
+            );
+        }
+    };
+    let mut url = format!("{}{}", cfg.effective_base_url(), resolved.resolved_path);
+    let mut headers = cfg.target.headers.clone();
+    if cfg.target.auth.has_credential_source() {
+        match cfg.target.auth.scheme {
+            AuthScheme::Header => {
+                if let Some(h) = cfg.target.auth.effective_header() {
+                    headers.insert(
+                        h.to_owned(),
+                        format!("{}<redacted>", cfg.target.auth.effective_prefix()),
+                    );
+                }
+            }
+            AuthScheme::Basic => {
+                headers.insert("Authorization".into(), "Basic <redacted>".into());
+            }
+            AuthScheme::QueryParam => {
+                if let Some(ref qn) = cfg.target.auth.query_param_name {
+                    url.push(if resolved.resolved_path.contains('?') {
+                        '&'
+                    } else {
+                        '?'
+                    });
+                    url.push_str(&format!("{qn}=<redacted>"));
+                }
+            }
+        }
+    }
+    if route.kind == RouteKind::Mutation
+        && let Some(ct) = plan_mutation_entity(resolved.encoding.to_core()).content_type()
+    {
+        headers.insert("Content-Type".into(), ct.to_owned());
+    }
+    if let Some(ref idem) = route.idempotency_key_header {
+        headers.insert(idem.clone(), "<derived-at-dispatch>".into());
+    }
+    if let Some(ref lk) = route.lookup {
+        headers.insert(
+            lk.correlation_header.clone(),
+            "<attempt-ref-at-dispatch>".into(),
+        );
+    }
+    let body = match resolved.encoding {
+        BodyEncoding::None => Value::Null,
+        BodyEncoding::Json => Value::String(canonical_json(
+            resolved.body.as_ref().unwrap_or(&Value::Null),
+        )),
+        BodyEncoding::FormUrlencoded => Value::String(
+            String::from_utf8(resolved.wire_body.unwrap_or_default()).unwrap_or_default(),
+        ),
+    };
+    let mut data = json!({
+        "dry_run": true,
+        "route": parsed.route,
+        "method": resolved.method,
+        "url": url,
+        "headers": headers,
+        "body_encoding": resolved.encoding,
+        "body": body,
+    });
+    if let Some(note) = cfg
+        .credential_transport_projection(None)
+        .credential_transport_note
+    {
+        data["credential_transport_note"] = json!(note);
+    }
+    emit_json(&IpcResponse::ok("ok", data))
+}
+
 fn cmd_call(root: &Path, args: &[String]) -> u8 {
     let parsed = match parse_call_args(args) {
         Ok(p) => p,
         Err(e) => return emit_local_error("invalid_arguments", e),
     };
-    let params_json = if let Some(j) = parsed.json_arg {
-        j
-    } else if parsed.use_stdin {
-        match read_bounded_stdin() {
-            Ok(s) => s,
-            Err(e) => return emit_local_error("invalid_input", e),
-        }
-    } else {
-        "{}".to_owned()
+    let params_json = match read_params_json(parsed.json_arg, parsed.use_stdin) {
+        Ok(s) => s,
+        Err(e) => return emit_local_error("invalid_input", e),
     };
 
     let call_kind = if parsed.work_key.is_some() {
@@ -839,6 +1011,7 @@ struct ParsedListArgs {
     since_unix: Option<i64>,
     limit: Option<usize>,
     unresolved: bool,
+    admin: bool,
 }
 
 fn parse_list_args(args: &[String]) -> Result<ParsedListArgs, String> {
@@ -846,9 +1019,11 @@ fn parse_list_args(args: &[String]) -> Result<ParsedListArgs, String> {
     let mut since_raw: Option<String> = None;
     let mut limit_raw: Option<String> = None;
     let mut unresolved = false;
+    let mut admin = false;
     let mut i = 0;
     while i < args.len() {
         if take_bool_flag(args, &mut i, "--unresolved", &mut unresolved)?
+            || take_bool_flag(args, &mut i, "--admin", &mut admin)?
             || take_flag_value(args, &mut i, "--route", &mut route)?
             || take_flag_value(args, &mut i, "--since", &mut since_raw)?
             || take_flag_value(args, &mut i, "--limit", &mut limit_raw)?
@@ -881,6 +1056,7 @@ fn parse_list_args(args: &[String]) -> Result<ParsedListArgs, String> {
         since_unix,
         limit,
         unresolved,
+        admin,
     })
 }
 
@@ -889,17 +1065,31 @@ fn cmd_list(root: &Path, args: &[String]) -> u8 {
         Ok(p) => p,
         Err(e) => return emit_local_error("invalid_arguments", e),
     };
-    cmd_agent_simple(
-        root,
-        AgentRequest::List {
-            route: parsed.route,
-            since_unix: parsed.since_unix,
-            limit: parsed.limit,
-            unresolved: parsed.unresolved,
-        },
-        IpcCallKind::ReadOnly,
-        DEFAULT_IPC_TIMEOUT_SECS,
-    )
+    if parsed.admin {
+        cmd_admin_request(
+            root,
+            AdminRequest::List {
+                route: parsed.route,
+                since_unix: parsed.since_unix,
+                limit: parsed.limit,
+                unresolved: parsed.unresolved,
+            },
+            IpcCallKind::ReadOnly,
+            DEFAULT_IPC_TIMEOUT_SECS,
+        )
+    } else {
+        cmd_agent_simple(
+            root,
+            AgentRequest::List {
+                route: parsed.route,
+                since_unix: parsed.since_unix,
+                limit: parsed.limit,
+                unresolved: parsed.unresolved,
+            },
+            IpcCallKind::ReadOnly,
+            DEFAULT_IPC_TIMEOUT_SECS,
+        )
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1231,7 +1421,7 @@ Invoke a declared read or mutation route.\n\
 Options:\n\
   --work-key KEY    Required for mutation routes (1..=256 non-blank UTF-8 bytes);\n\
                     persist and reuse the exact same key across retries\n\
-  --json JSON       Flat JSON object of path, query, and body parameters (default '{}')\n\
+  --json JSON       JSON object of declared path, query, and body parameters (default '{}')\n\
   --stdin           Read JSON parameters from stdin (bounded to max frame size)\n\
   --wait SECS       Seconds to wait for settlement (0..=120, default 30;\n\
                     0 returns immediately after admission as in_flight)\n",
@@ -1244,13 +1434,23 @@ Options:\n\
                     (subject to IPC reply size bounds)\n",
         ),
         "list" => Some(
-            "Usage: spent [--root DIR] list [--unresolved] [--route NAME] [--since UNIX] [--limit N]\n\n\
+            "Usage: spent [--root DIR] list [--admin] [--unresolved] [--route NAME] [--since UNIX] [--limit N]\n\n\
 List works newest first (caller-scoped for agents; authority-wide for authorized admins).\n\
 Options:\n\
+  --admin           Query via admin.sock\n\
   --unresolved      Only list works in unknown or disputed state\n\
   --route NAME      Filter by route name\n\
   --since UNIX      Filter works updated at or after unix timestamp\n\
   --limit N         Number of works to return (1..=200, default 50)\n",
+        ),
+        "preview" => Some(
+            "Usage: spent [--root DIR] preview <route> [--json JSON | --stdin]\n\n\
+Offline dry-run: project effective destination, spent-managed application headers, and encoded body from target.toml.\n\
+Only credential-derived values are replaced with placeholders; static headers, prefixes, parameters, and bodies print verbatim (treat output as sensitive).\n\
+Does not read credentials, check credential echoes, inspect transport framing/admission, or touch SQLite, witnesses, sockets, or the network.\n\
+Options:\n\
+  --json JSON       JSON object of declared path, query, and body parameters (default '{}')\n\
+  --stdin           Read JSON parameters from stdin (bounded to max frame size)\n",
         ),
         "init" => Some(
             "Usage: spent [--root DIR] init\n\n\
@@ -1294,7 +1494,7 @@ An HTTP error or inconclusive lookup does not establish non-execution.\n\
 Contradictory evidence settles as disputed and is permanent.\n",
         ),
         "service" => Some(
-            "Usage: spent [--root DIR] service (--systemd | --launchd)\n\nPrint a hardened systemd unit or launchd plist template to stdout (does not install or start it).\n",
+            "Usage: spent [--root DIR] service (--systemd | --systemd-user | --launchd)\n\nPrint a systemd system unit, single-UID systemd user unit, or launchd plist template to stdout (does not install or start it).\n",
         ),
         _ => None,
     }
@@ -1312,16 +1512,17 @@ AGENT COMMANDS (via agent.sock):\n\
   capabilities                          List configured routes, limits, and exit codes\n\
   call <route> [--work-key K] [--json J | --stdin] [--wait 0..=120]\n\
   inspect <work_key> [--admin]          Inspect work disposition and attempts\n\
-  list [--unresolved] [--route R] [--since UNIX] [--limit 1..=200]\n\n\
+  list [--admin] [--unresolved] [--route R] [--since UNIX] [--limit 1..=200]\n\n\
 OPERATOR COMMANDS:\n\
   init                                  Initialize unbound target authority\n\
   check                                 Offline preflight for config, socket bounds, and custody\n\
+  preview <route> [--json J | --stdin]  Offline dry-run of resolved destination, headers, and body\n\
   run                                   Run foreground target daemon (SIGTERM/SIGINT drain)\n\
   health                                Report ok | waiting | needs_operator (inspect status)\n\
   pause [--reason R]                    Durably pause mutation admission\n\
   resume                                Verify binding and resume admission\n\
   resolve <attempt_ref> --lookup | --accepted | --not-executed | --replace\n\
-  service --systemd | --launchd         Print native service template (does not install)\n\n\
+  service --systemd | --systemd-user | --launchd  Print native service template (does not install)\n\n\
 OUTPUT:\n\
   Operational commands emit one compact JSON object on stdout.\n\
   Follow \"next\" for caller action.\n\n\
@@ -1498,10 +1699,46 @@ mod tests {
                 since_unix: Some(100),
                 limit: Some(25),
                 unresolved: true,
+                admin: false,
             }
         );
+        let list_admin = parse_list_args(&s(&[
+            "--admin",
+            "--unresolved",
+            "--route",
+            "create_issue",
+            "--limit",
+            "10",
+        ]))
+        .unwrap();
+        assert_eq!(
+            list_admin,
+            ParsedListArgs {
+                route: Some("create_issue".into()),
+                since_unix: None,
+                limit: Some(10),
+                unresolved: true,
+                admin: true,
+            }
+        );
+        assert!(parse_list_args(&s(&["--admin", "--admin"])).is_err());
         assert!(parse_list_args(&s(&["--unresolved", "--unresolved"])).is_err());
         assert!(parse_list_args(&s(&["--bogus"])).is_err());
+
+        let prev = parse_call_args_mode(&s(&["--json", "{}", "--", "-route"]), false).unwrap();
+        assert_eq!(prev.route, "-route");
+        assert_eq!(prev.json_arg.as_deref(), Some("{}"));
+        assert!(parse_call_args_mode(&s(&["r", "--json={}"]), false).is_ok());
+        assert!(parse_call_args_mode(&s(&["r", "--json", "{}", "--json", "{}"]), false).is_err());
+        assert!(parse_call_args_mode(&s(&["r", "--stdin", "--stdin"]), false).is_err());
+        assert!(parse_call_args_mode(&s(&["r", "--wait", "30"]), false).is_err());
+        assert!(parse_call_args_mode(&s(&["r", "--wait=0"]), false).is_err());
+        assert!(parse_call_args_mode(&s(&["r", "--work-key=k1"]), false).is_err());
+        assert!(parse_call_args_mode(&s(&["r", "extra"]), false).is_err());
+        assert_eq!(
+            parse_top_level(&s(&["preview", "r", "--root", "/tmp/x"])).unwrap(),
+            parse_top_level(&s(&["--root", "/tmp/x", "preview", "r"])).unwrap()
+        );
 
         let slot = std::sync::OnceLock::<RunShutdownSlot>::new();
         assert!(slot.set(RunShutdownSlot::EarlyStop).is_ok());
