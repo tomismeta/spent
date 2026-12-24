@@ -3742,6 +3742,23 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
         "config_error"
     );
 
+    for bad_root in [&sym_root, &fifo_root, &big_root] {
+        for sub in ["init", "check"] {
+            let out = Command::new(bin)
+                .args(["--root", bad_root.to_str().unwrap(), sub])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{sub} on {bad_root:?}");
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["status"], "config_error", "{sub} on {bad_root:?}");
+        }
+        let canon = canonicalize_root_and_check_sockets(bad_root).unwrap();
+        assert!(
+            spent::daemon::TargetDaemon::open_local(canon, None).is_err(),
+            "open_local must reject {bad_root:?}"
+        );
+    }
+
     let empty_root = base.join("empty");
     std::fs::create_dir_all(&empty_root).unwrap();
     assert_eq!(

@@ -785,6 +785,7 @@ impl TargetDaemon {
 
         inner.credential = candidate;
         inner.binding_verified_this_boot = true;
+        let _ = self.pinned_binding_fp.set(binding_fp.clone());
         inner.binding_epoch = inner.binding_epoch.wrapping_add(1);
         let epoch = inner.binding_epoch;
         if self.config.target.identity_path.is_some() {
@@ -1527,12 +1528,18 @@ impl TargetDaemon {
 
         drop(_guard);
 
+        let route_arc = self
+            .runtime_cache
+            .routes
+            .get(&prepared.route_name)
+            .map(|c| Arc::clone(&c.config))
+            .unwrap_or_else(|| Arc::new(route));
         match admission {
             AdmissionDecision::Admitted { permit, .. } => {
                 let att_ref = permit.attempt().attempt_ref.clone();
                 let wkey = permit.attempt().work_key.clone();
                 let revision = permit.attempt().intent_revision;
-                self.spawn_mutation_sender(permit, route, admitted_cred, prepared.wire_body);
+                self.spawn_mutation_sender(permit, route_arc, admitted_cred, prepared.wire_body);
                 if wait_secs > 0 {
                     self.wait_for_attempt_settlement(&wkey, &att_ref, wait_secs)
                 } else {

@@ -1,9 +1,9 @@
 [package]
 name = "spent"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.96"
-description = "API write deduplication for agents"
+description = "Local API write boundary for agents"
 homepage = "https://spent.sh"
 repository = "https://github.com/tomismeta/spent"
 license = "MIT"

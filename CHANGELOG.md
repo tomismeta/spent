@@ -2,6 +2,41 @@
 
 All notable changes to `spent` are documented in this file.
 
+## [v0.2.1] - 2026-12-24
+
+Higher read, replay, and concurrent-IPC throughput with tighter memory bounds and local file/transport hardening — zero new dependencies, zero SQLite/config schema changes, and IPC protocol schema v2 preserved.
+
+### Action Required
+None for standard deployments. If an existing `target.toml` explicitly sets `Connection` or `Accept-Encoding` headers, is a symlink, or exceeds `1 MiB`, remove those headers and replace `target.toml` with a regular file before upgrading.
+
+### For Agents
+- **~3x faster live reads:** Safe read routes reuse outbound HTTP/TLS configuration and skip redundant SQLite writes on clean unchanged responses (`~9k–16k` req/s in local 2-vCPU loopback benchmarks) while keeping single-shot `Connection: close`, zero redirects, zero retries, and IP guards intact.
+- **~2x faster replays and inspections under concurrency:** Settled write replays (`~16k–25k` req/s) and `spent inspect` lookups (`~25k` req/s at 1,500 works) scale cleanly under concurrent agent bursts without spawning a fresh OS thread per connection.
+- **Fail-closed response encoding:** Outbound requests explicitly send `Accept-Encoding: identity` and reject compressed or non-UTF-8 `Content-Encoding` responses without reading the body or reflecting header values (`unsupported_content_encoding` exit `3` on reads; `unknown` exit `4` on mutations).
+
+### For Operators
+- **Tight memory and thread bounds under load:** Separate, bounded idle-expiring agent and admin worker pools reclaim burst threads and SQLite memory back to idle baseline (`~6 MB` idle / `~10–11 MB` post-burst RSS, `3` idle threads) while preserving immediate `connection_limit` rejection and sub-millisecond `admin.sock` non-starvation under agent flood.
+- **Uniform local file-custody guards:** `target.toml` (across `run`, `init`, `check`, and `preview`), `effects.sqlite3` pre-checks, and external witnesses all open non-blocking without following symlinks and enforce regular-file and `1 MiB` config bounds, preventing symlink redirection or planted-FIFO hangs.
+- **Clean authority lock release & shutdown teardown:** Authority lock files explicitly unlock after SQLite closes, and settlement/drain waits for background sender threads to release daemon handles before returning.
+
+### Security & Verification
+- **Minimal footprint:** Zero new dependencies, zeroized auto-growing transport buffers, `#![forbid(unsafe_code)]` everywhere outside `src/os.rs`, and `Cargo.toml` package metadata aligned with `README.md`.
+- **Verified release gates:** 112+ Rust tests (real-process crash corpus, seeded fault simulation, security hardening), 17/17 Kani formal harnesses, clean RustSec audit, live GitHub API qualification, and `rust-macos` CI pinned to `macos-26-intel` across push, dispatch, and scheduled runs.
+
+### Install
+- Source (Rust 1.96+): `cargo install spent --locked`
+- Prebuilt archives attached below: `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-musl` (static), and `aarch64-apple-darwin`.
+
+### Verify
+- Linux archives and SPDX SBOM: `sha256sum -c SHA256SUMS`
+- macOS archive: `shasum -a 256 -c spent-v0.2.1-aarch64-apple-darwin.tar.gz.sha256`
+- Build provenance (run once per artifact):
+  - `gh attestation verify spent-v0.2.1-x86_64-unknown-linux-musl.tar.gz -R tomismeta/spent`
+  - `gh attestation verify spent-v0.2.1-aarch64-unknown-linux-musl.tar.gz -R tomismeta/spent`
+  - `gh attestation verify spent-v0.2.1-aarch64-apple-darwin.tar.gz -R tomismeta/spent`
+
+[README](https://github.com/tomismeta/spent/blob/v0.2.1/README.md) · [SECURITY](https://github.com/tomismeta/spent/blob/v0.2.1/SECURITY.md) · [Changelog](https://github.com/tomismeta/spent/blob/v0.2.1/CHANGELOG.md)
+
 ## [v0.2.0] - 2026-12-22
 
 Deployment, operator recovery, and custom-API onboarding improvements with zero new dependencies, zero SQLite/config schema changes, and IPC protocol schema v2 preserved.

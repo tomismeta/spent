@@ -107,6 +107,14 @@ impl TargetDaemon {
     pub(super) fn op_health(&self) -> IpcResponse {
         let now_unix = now_unix_secs();
         let now_mono = self.mono_ms();
+        let limits = &self.config.target.limits;
+        let free_disk_bytes = available_bytes(&self.canonical.path).ok();
+        let disk_reserve_ok = free_disk_bytes.is_some_and(|b| b >= limits.min_free_disk_bytes);
+        let custody = inspect_custody_mode(
+            &self.canonical.path,
+            self.config.target.operator_uid,
+            self.config.target.auth.credential_file.as_deref(),
+        );
         let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (auth, continuity_verified, continuity_error) = match inner.store.verify_continuity() {
             Ok(a) => (a, true, None),
@@ -137,15 +145,7 @@ impl TargetDaemon {
             Ok(n) => n,
             Err(e) => return IpcResponse::uncertain("storage_error", e, None),
         };
-        let limits = &self.config.target.limits;
-        let free_disk_bytes = available_bytes(inner.store.root_path()).ok();
-        let disk_reserve_ok = free_disk_bytes.is_some_and(|b| b >= limits.min_free_disk_bytes);
         let activity = inner.activity.summary(now_unix, &inner.traffic);
-        let custody = inspect_custody_mode(
-            &self.canonical.path,
-            self.config.target.operator_uid,
-            self.config.target.auth.credential_file.as_deref(),
-        );
         let restriction_remaining_secs = crate::traffic::effective_restriction_remaining_secs(
             inner.traffic.server_not_before_unix,
             now_unix,

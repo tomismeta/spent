@@ -6,22 +6,24 @@ use crate::route::RFC3986_UNRESERVED_ENCODE_SET;
 use crate::traffic::TrafficResponseHeaders;
 use bytes::Bytes;
 use percent_encoding::percent_encode;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io::{Read, Write};
+use std::mem;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use ureq::config::Config;
-use ureq::http::header::{HeaderName, HeaderValue};
+use ureq::http::header::{CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HeaderName, HeaderValue};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::time::Duration as UreqDuration;
 use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, RustlsConnector,
-    ShutdownHandle, Transport,
+    Buffers, ConnectionDetails, Connector, Either, NextTimeout, RustlsConnector, ShutdownHandle,
+    Transport,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 pub const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
@@ -29,6 +31,234 @@ pub const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const STAGE_PRE_HTTP: u8 = 0;
 const STAGE_HTTP_DISPATCH: u8 = 1;
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 32;
+const TRANSPORT_INITIAL_INPUT_BYTES: usize = 4 * 1024;
+const TRANSPORT_INITIAL_OUTPUT_BYTES: usize = 4 * 1024;
+const TRANSPORT_INPUT_BUFFER_BYTES: usize = MAX_RESPONSE_HEADER_BYTES + 4096;
+const TRANSPORT_OUTPUT_BUFFER_BYTES: usize = 36 * 1024;
+const MAX_REQUEST_LINE_BYTES: usize = TRANSPORT_OUTPUT_BUFFER_BYTES - 256;
+const MAX_REUSABLE_BUF_BYTES: usize = 16 * 1024;
+const MIN_TMP_BUFFER_BYTES: usize = 10 * 1024;
+
+struct ActiveSendState {
+    stage: Cell<u8>,
+    deadline: Cell<Option<Instant>>,
+    min_output_bytes: Cell<usize>,
+}
+
+thread_local! {
+    static ACTIVE_SEND: ActiveSendState = const {
+        ActiveSendState {
+            stage: Cell::new(STAGE_PRE_HTTP),
+            deadline: Cell::new(None),
+            min_output_bytes: Cell::new(TRANSPORT_INITIAL_OUTPUT_BYTES),
+        }
+    };
+    static TRANSPORT_BUF_CACHE: RefCell<Option<(Vec<u8>, Vec<u8>)>> = const { RefCell::new(None) };
+}
+
+struct SendScopeGuard {
+    prev_stage: u8,
+    prev_deadline: Option<Instant>,
+    prev_min_output_bytes: usize,
+}
+
+impl SendScopeGuard {
+    fn enter(deadline: Instant, min_output_bytes: usize) -> Self {
+        ACTIVE_SEND.with(|s| {
+            let prev_stage = s.stage.replace(STAGE_PRE_HTTP);
+            let prev_deadline = s.deadline.replace(Some(deadline));
+            let prev_min_output_bytes = s.min_output_bytes.replace(min_output_bytes);
+            Self {
+                prev_stage,
+                prev_deadline,
+                prev_min_output_bytes,
+            }
+        })
+    }
+
+    fn stage(&self) -> u8 {
+        ACTIVE_SEND.with(|s| s.stage.get())
+    }
+}
+
+impl Drop for SendScopeGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_SEND.try_with(|s| {
+            s.stage.set(self.prev_stage);
+            s.deadline.set(self.prev_deadline);
+            s.min_output_bytes.set(self.prev_min_output_bytes);
+        });
+    }
+}
+
+fn current_send_deadline(fallback: Option<Instant>) -> Instant {
+    ACTIVE_SEND
+        .with(|s| s.deadline.get())
+        .or(fallback)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(10))
+}
+
+fn current_send_min_output_bytes() -> usize {
+    ACTIVE_SEND.with(|s| s.min_output_bytes.get())
+}
+
+struct ReusableBuffers {
+    input: Vec<u8>,
+    output: Vec<u8>,
+    max_input_size: usize,
+    filled: usize,
+    consumed: usize,
+    progress: bool,
+    input_dirty: usize,
+    input_append_pending: bool,
+    output_dirty: bool,
+    tmp_dirty: bool,
+}
+
+impl ReusableBuffers {
+    fn checkout(max_input_size: usize, output_size: usize) -> Self {
+        let init_input = max_input_size.clamp(1, TRANSPORT_INITIAL_INPUT_BYTES);
+        let output_size = output_size.max(TRANSPORT_INITIAL_OUTPUT_BYTES);
+        let (mut input, mut output) = TRANSPORT_BUF_CACHE
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if input.len() < init_input {
+            input.resize(init_input, 0);
+        }
+        if output.len() < output_size {
+            output = vec![0u8; output_size];
+        }
+        Self {
+            input,
+            output,
+            max_input_size: max_input_size.max(init_input),
+            filled: 0,
+            consumed: 0,
+            progress: false,
+            input_dirty: 0,
+            input_append_pending: false,
+            output_dirty: false,
+            tmp_dirty: false,
+        }
+    }
+
+    fn maybe_shift(&mut self) {
+        if self.consumed == 0 {
+            return;
+        }
+        if self.consumed == self.filled {
+            self.consumed = 0;
+            self.filled = 0;
+        } else if self.filled > self.input.len() / 2 {
+            self.input.copy_within(self.consumed..self.filled, 0);
+            self.filled -= self.consumed;
+            self.consumed = 0;
+        }
+    }
+
+    fn grow_input_zeroizing(&mut self, new_len: usize) {
+        let live = self.filled.saturating_sub(self.consumed);
+        let mut next = vec![0u8; new_len];
+        next[..live].copy_from_slice(&self.input[self.consumed..self.filled]);
+        if self.tmp_dirty || self.input_append_pending {
+            self.input.zeroize();
+        } else if self.input_dirty > 0 {
+            let end = self.input_dirty.min(self.input.len());
+            self.input[..end].zeroize();
+        }
+        self.input = next;
+        self.consumed = 0;
+        self.filled = live;
+        self.input_dirty = live;
+        self.tmp_dirty = false;
+        self.input_append_pending = false;
+    }
+}
+
+impl Drop for ReusableBuffers {
+    fn drop(&mut self) {
+        if self.output_dirty {
+            self.output.zeroize();
+        }
+        if self.tmp_dirty || self.input_append_pending {
+            self.input.zeroize();
+        } else if self.input_dirty > 0 {
+            let end = self.input_dirty.min(self.input.len());
+            self.input[..end].zeroize();
+        }
+        if self.input.capacity() <= MAX_REUSABLE_BUF_BYTES
+            && self.output.capacity() <= MAX_REUSABLE_BUF_BYTES
+        {
+            let input = mem::take(&mut self.input);
+            let output = mem::take(&mut self.output);
+            let _ = TRANSPORT_BUF_CACHE.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && slot.is_none()
+                {
+                    *slot = Some((input, output));
+                }
+            });
+        }
+    }
+}
+
+impl Buffers for ReusableBuffers {
+    fn output(&mut self) -> &mut [u8] {
+        self.output_dirty = true;
+        &mut self.output
+    }
+
+    fn input(&self) -> &[u8] {
+        &self.input[self.consumed..self.filled]
+    }
+
+    fn input_append_buf(&mut self) -> &mut [u8] {
+        self.maybe_shift();
+        if self.filled == self.input.len() && self.input.len() < self.max_input_size {
+            let next_len = self
+                .input
+                .len()
+                .saturating_mul(2)
+                .clamp(TRANSPORT_INITIAL_INPUT_BYTES, self.max_input_size);
+            self.grow_input_zeroizing(next_len);
+        }
+        self.input_append_pending = true;
+        &mut self.input[self.filled..]
+    }
+
+    fn input_appended(&mut self, amount: usize) {
+        self.filled += amount;
+        assert!(self.filled <= self.input.len());
+        self.input_dirty = self.input_dirty.max(self.filled);
+        self.input_append_pending = false;
+    }
+
+    fn input_consume(&mut self, amount: usize) {
+        self.progress = amount > 0;
+        self.consumed += amount;
+        assert!(self.consumed <= self.filled);
+    }
+
+    fn tmp_and_output(&mut self) -> (&mut [u8], &mut [u8]) {
+        self.maybe_shift();
+        let avail = self.input.len().saturating_sub(self.filled);
+        if avail < MIN_TMP_BUFFER_BYTES {
+            let needed = MIN_TMP_BUFFER_BYTES - avail;
+            let new_len = self.input.len().saturating_add(needed);
+            assert!(new_len <= 100 * 1024 * 1024);
+            self.grow_input_zeroizing(new_len);
+        }
+        self.tmp_dirty = true;
+        self.output_dirty = true;
+        (&mut self.input[self.filled..], &mut self.output)
+    }
+
+    fn can_use_input(&self) -> bool {
+        self.consumed < self.filled && self.progress
+    }
+}
 
 static ACTIVE_DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
@@ -58,7 +288,7 @@ impl Drop for DnsSlotGuard {
 #[derive(Clone, Debug)]
 struct GuardedResolver {
     policy: DestinationPolicy,
-    deadline: Instant,
+    fallback_deadline: Option<Instant>,
 }
 
 impl GuardedResolver {
@@ -94,7 +324,8 @@ impl GuardedResolver {
     where
         F: FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
     {
-        let rem = self.deadline.saturating_duration_since(Instant::now());
+        let deadline = current_send_deadline(self.fallback_deadline);
+        let rem = deadline.saturating_duration_since(Instant::now());
         let rem = match cap {
             Some(t) => rem.min(t),
             None => rem,
@@ -119,10 +350,11 @@ impl GuardedResolver {
                 .spawn(move || {
                     let _permit = permit;
                     let res = lookup_fn(host_owned.as_str(), port);
+                    drop(_permit);
                     let _ = tx.send(res);
                 })
                 .map_err(ureq::Error::Io)?;
-            let recv_rem = self.deadline.saturating_duration_since(Instant::now());
+            let recv_rem = deadline.saturating_duration_since(Instant::now());
             let recv_rem = match cap {
                 Some(t) => recv_rem.min(t),
                 None => recv_rem,
@@ -181,7 +413,6 @@ impl Resolver for GuardedResolver {
 
 struct GuardedTcpConnector {
     policy: DestinationPolicy,
-    deadline: Instant,
 }
 
 impl fmt::Debug for GuardedTcpConnector {
@@ -202,7 +433,7 @@ impl ShutdownHandle for StreamShutdown {
 
 struct GuardedTcpTransport {
     stream: Arc<TcpStream>,
-    buffers: LazyBuffers,
+    buffers: ReusableBuffers,
     _shutdown: Arc<StreamShutdown>,
 }
 
@@ -284,9 +515,10 @@ impl<In: Transport> Connector<In> for GuardedTcpConnector {
         if let Some(t) = chained {
             return Ok(Some(Either::A(t)));
         }
+        let deadline = current_send_deadline(None);
         let mut last_err = None;
         for &addr in details.addrs.iter() {
-            let rem = self.deadline.saturating_duration_since(Instant::now());
+            let rem = deadline.saturating_duration_since(Instant::now());
             let connect_timeout = match details.timeout.after {
                 UreqDuration::Exact(d) => rem.min(d),
                 UreqDuration::NotHappening => rem.min(Duration::from_secs(10)),
@@ -314,9 +546,9 @@ impl<In: Transport> Connector<In> for GuardedTcpConnector {
                     let shutdown = Arc::new(StreamShutdown(Arc::clone(&stream)));
                     let weak: std::sync::Weak<dyn ShutdownHandle> = Arc::downgrade(&shutdown) as _;
                     (details.register_shutdown)(weak)?;
-                    let buffers = LazyBuffers::new(
+                    let buffers = ReusableBuffers::checkout(
                         details.config.input_buffer_size(),
-                        details.config.output_buffer_size(),
+                        current_send_min_output_bytes().min(details.config.output_buffer_size()),
                     );
                     return Ok(Some(Either::B(GuardedTcpTransport {
                         stream,
@@ -333,9 +565,7 @@ impl<In: Transport> Connector<In> for GuardedTcpConnector {
     }
 }
 
-struct StageMarkConnector {
-    stage: Arc<AtomicU8>,
-}
+struct StageMarkConnector;
 
 impl fmt::Debug for StageMarkConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -352,7 +582,7 @@ impl<In: Transport> Connector<In> for StageMarkConnector {
         chained: Option<In>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
         if let Some(t) = chained {
-            self.stage.store(STAGE_HTTP_DISPATCH, Ordering::Release);
+            ACTIVE_SEND.with(|s| s.stage.set(STAGE_HTTP_DISPATCH));
             Ok(Some(t))
         } else {
             Ok(None)
@@ -371,6 +601,7 @@ pub enum TransportFault {
     PreDispatchIo,
     ResponseInterrupted,
     ResponseTooLarge,
+    UnsupportedContentEncoding,
     ConnectionLost,
 }
 
@@ -386,6 +617,7 @@ impl TransportFault {
             Self::PreDispatchIo => "pre_dispatch_io",
             Self::ResponseInterrupted => "response_interrupted",
             Self::ResponseTooLarge => "response_too_large",
+            Self::UnsupportedContentEncoding => "unsupported_content_encoding",
             Self::ConnectionLost => "connection_lost",
         }
     }
@@ -520,6 +752,18 @@ fn extract_traffic_headers(headers: &ureq::http::HeaderMap) -> TrafficResponseHe
     }
 }
 
+fn has_unsupported_content_encoding(headers: &ureq::http::HeaderMap) -> bool {
+    headers.get_all(CONTENT_ENCODING).iter().any(|val| {
+        let Ok(raw) = val.to_str() else {
+            return true;
+        };
+        raw.split(',').any(|part| {
+            let token = part.trim();
+            !token.is_empty() && !token.eq_ignore_ascii_case("identity")
+        })
+    })
+}
+
 fn classify_ureq_fault(err: &ureq::Error, pre_dispatch: bool) -> TransportFault {
     match err {
         ureq::Error::HostNotFound => TransportFault::DnsFailure,
@@ -558,177 +802,265 @@ fn classify_ureq_fault(err: &ureq::Error, pre_dispatch: bool) -> TransportFault 
     }
 }
 
+pub(crate) struct SharedHttpTransport {
+    agent: ureq::Agent,
+    default_timeout_ms: u64,
+}
+
+fn apply_request_options<B>(
+    mut builder: ureq::RequestBuilder<B>,
+    headers: &[(HeaderName, HeaderValue)],
+    auth_header: Option<(HeaderName, HeaderValue)>,
+    custom_timeout: Option<Duration>,
+) -> ureq::RequestBuilder<B> {
+    if let Some(timeout) = custom_timeout {
+        builder = builder
+            .config()
+            .timeout_global(Some(timeout))
+            .timeout_connect(Some(timeout.min(Duration::from_secs(10))))
+            .timeout_send_request(Some(timeout))
+            .timeout_recv_response(Some(timeout))
+            .timeout_recv_body(Some(timeout))
+            .build();
+    }
+    let mut has_connection = false;
+    for (k, v) in headers {
+        if k == CONNECTION {
+            has_connection = true;
+        }
+        builder = builder.header(k.clone(), v.clone());
+    }
+    if !has_connection {
+        builder = builder.header(CONNECTION, HeaderValue::from_static("close"));
+    }
+    if let Some((k, v)) = auth_header {
+        builder = builder.header(k, v);
+    }
+    builder
+}
+
+impl SharedHttpTransport {
+    pub(crate) fn new(policy: &DestinationPolicy, default_timeout_ms: u64) -> Self {
+        let default_timeout_ms = default_timeout_ms.max(100);
+        let timeout = Duration::from_millis(default_timeout_ms);
+        let provider = shared_crypto_provider();
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .root_certs(RootCerts::WebPki)
+            .unversioned_rustls_crypto_provider(provider)
+            .build();
+
+        let config = Config::builder()
+            .https_only(matches!(policy, DestinationPolicy::DirectPublicHttps))
+            .http_status_as_error(false)
+            .accept_encoding("identity")
+            .proxy(None)
+            .max_redirects(0)
+            .max_response_header_size(MAX_RESPONSE_HEADER_BYTES)
+            .input_buffer_size(TRANSPORT_INPUT_BUFFER_BYTES)
+            .output_buffer_size(TRANSPORT_OUTPUT_BUFFER_BYTES)
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
+            .tls_config(tls)
+            .timeout_global(Some(timeout))
+            .timeout_connect(Some(timeout.min(Duration::from_secs(10))))
+            .timeout_send_request(Some(timeout))
+            .timeout_recv_response(Some(timeout))
+            .timeout_recv_body(Some(timeout))
+            .build();
+
+        let connector = GuardedTcpConnector {
+            policy: policy.clone(),
+        }
+        .chain(RustlsConnector::default())
+        .chain(StageMarkConnector);
+        let resolver = GuardedResolver {
+            policy: policy.clone(),
+            fallback_deadline: None,
+        };
+        let agent = ureq::Agent::with_parts(config, connector, resolver);
+        Self {
+            agent,
+            default_timeout_ms,
+        }
+    }
+
+    pub(crate) fn execute_single_send(&self, req: &HttpRequestSpec<'_>) -> TransportResult {
+        let wire_uri = match build_wire_uri(req) {
+            Ok(u) => u,
+            Err(fault) => return TransportResult::LocalAbort(fault),
+        };
+        let auth_header = req
+            .credential
+            .and_then(LoadedCredential::authentication_header);
+        let mut max_line_len = req
+            .method
+            .len()
+            .saturating_add(
+                wire_uri
+                    .0
+                    .path_and_query()
+                    .map_or(1, |pq| pq.as_str().len()),
+            )
+            .saturating_add(12);
+        for (k, v) in &req.headers {
+            max_line_len = max_line_len.max(
+                k.as_str()
+                    .len()
+                    .saturating_add(v.as_bytes().len())
+                    .saturating_add(4),
+            );
+        }
+        if let Some((k, v)) = &auth_header {
+            max_line_len = max_line_len.max(
+                k.as_str()
+                    .len()
+                    .saturating_add(v.as_bytes().len())
+                    .saturating_add(4),
+            );
+        }
+        if max_line_len > MAX_REQUEST_LINE_BYTES {
+            return TransportResult::LocalAbort(TransportFault::InvalidHeader);
+        }
+        let min_output_bytes = if max_line_len > TRANSPORT_INITIAL_OUTPUT_BYTES - 512 {
+            TRANSPORT_OUTPUT_BUFFER_BYTES
+        } else {
+            TRANSPORT_INITIAL_OUTPUT_BYTES
+        };
+
+        let timeout_ms = req.timeout_ms.max(100);
+        let timeout = Duration::from_millis(timeout_ms);
+        let custom_timeout = (timeout_ms != self.default_timeout_ms).then_some(timeout);
+        let scope = SendScopeGuard::enter(Instant::now() + timeout, min_output_bytes);
+
+        let result = match req.method {
+            "GET" => apply_request_options(
+                self.agent.get(wire_uri.0),
+                &req.headers,
+                auth_header,
+                custom_timeout,
+            )
+            .call(),
+            "HEAD" => apply_request_options(
+                self.agent.head(wire_uri.0),
+                &req.headers,
+                auth_header,
+                custom_timeout,
+            )
+            .call(),
+            "POST" => {
+                let r = apply_request_options(
+                    self.agent.post(wire_uri.0),
+                    &req.headers,
+                    auth_header,
+                    custom_timeout,
+                );
+                match req.body {
+                    Some(body) => r.send(body),
+                    None => r.send_empty(),
+                }
+            }
+            "PUT" => {
+                let r = apply_request_options(
+                    self.agent.put(wire_uri.0),
+                    &req.headers,
+                    auth_header,
+                    custom_timeout,
+                );
+                match req.body {
+                    Some(body) => r.send(body),
+                    None => r.send_empty(),
+                }
+            }
+            "PATCH" => {
+                let r = apply_request_options(
+                    self.agent.patch(wire_uri.0),
+                    &req.headers,
+                    auth_header,
+                    custom_timeout,
+                );
+                match req.body {
+                    Some(body) => r.send(body),
+                    None => r.send_empty(),
+                }
+            }
+            "DELETE" => {
+                let r = apply_request_options(
+                    self.agent.delete(wire_uri.0),
+                    &req.headers,
+                    auth_header,
+                    custom_timeout,
+                );
+                if let Some(body) = req.body.filter(|b| !b.is_empty()) {
+                    r.force_send_body().send(body)
+                } else {
+                    r.call()
+                }
+            }
+            _ => return TransportResult::LocalAbort(TransportFault::UnsupportedMethod),
+        };
+
+        match result {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let traffic_headers = extract_traffic_headers(resp.headers());
+                if has_unsupported_content_encoding(resp.headers()) {
+                    return TransportResult::PartialResponse {
+                        status,
+                        traffic_headers,
+                        fault: TransportFault::UnsupportedContentEncoding,
+                    };
+                }
+                let hint = resp
+                    .headers()
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .map_or(0, |n| n.min(64 * 1024));
+                let mut body = Vec::with_capacity(hint);
+                let mut reader = resp
+                    .into_body()
+                    .into_reader()
+                    .take((MAX_RESPONSE_BODY_BYTES + 1) as u64);
+                match reader.read_to_end(&mut body) {
+                    Ok(_) if body.len() > MAX_RESPONSE_BODY_BYTES => {
+                        TransportResult::PartialResponse {
+                            status,
+                            traffic_headers,
+                            fault: TransportFault::ResponseTooLarge,
+                        }
+                    }
+                    Ok(_) => TransportResult::Response(ObservedResponse {
+                        status,
+                        traffic_headers,
+                        body,
+                    }),
+                    Err(_) => TransportResult::PartialResponse {
+                        status,
+                        traffic_headers,
+                        fault: TransportFault::ResponseInterrupted,
+                    },
+                }
+            }
+            Err(err) => {
+                let pre_dispatch = scope.stage() == STAGE_PRE_HTTP;
+                let fault = classify_ureq_fault(&err, pre_dispatch);
+                if pre_dispatch {
+                    TransportResult::LocalAbort(fault)
+                } else {
+                    TransportResult::Uncertain(fault)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn execute_single_send(
     policy: &DestinationPolicy,
     req: &HttpRequestSpec<'_>,
 ) -> TransportResult {
-    let wire_uri = match build_wire_uri(req) {
-        Ok(u) => u,
-        Err(fault) => return TransportResult::LocalAbort(fault),
-    };
-    let auth_header = req
-        .credential
-        .and_then(LoadedCredential::authentication_header);
-
-    let stage = Arc::new(AtomicU8::new(STAGE_PRE_HTTP));
-    let timeout = Duration::from_millis(req.timeout_ms.max(100));
-    let deadline = Instant::now() + timeout;
-
-    let provider = shared_crypto_provider();
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::Rustls)
-        .root_certs(RootCerts::WebPki)
-        .unversioned_rustls_crypto_provider(provider)
-        .build();
-
-    let mut builder = Config::builder()
-        .https_only(matches!(policy, DestinationPolicy::DirectPublicHttps))
-        .http_status_as_error(false)
-        .proxy(None)
-        .max_redirects(0)
-        .max_response_header_size(MAX_RESPONSE_HEADER_BYTES)
-        .tls_config(tls)
-        .timeout_global(Some(timeout))
-        .timeout_connect(Some(timeout.min(Duration::from_secs(10))))
-        .timeout_send_request(Some(timeout))
-        .timeout_recv_response(Some(timeout))
-        .timeout_recv_body(Some(timeout));
-
-    if req.is_mutation {
-        builder = builder
-            .max_idle_connections(0)
-            .max_idle_connections_per_host(0);
-    }
-
-    let config = builder.build();
-    let connector = GuardedTcpConnector {
-        policy: policy.clone(),
-        deadline,
-    }
-    .chain(RustlsConnector::default())
-    .chain(StageMarkConnector {
-        stage: Arc::clone(&stage),
-    });
-    let resolver = GuardedResolver {
-        policy: policy.clone(),
-        deadline,
-    };
-    let agent = ureq::Agent::with_parts(config, connector, resolver);
-
-    let result = match req.method {
-        "GET" => {
-            let mut r = agent.get(wire_uri.0);
-            for (k, v) in &req.headers {
-                r = r.header(k.clone(), v.clone());
-            }
-            if let Some((k, v)) = auth_header {
-                r = r.header(k, v);
-            }
-            r.call()
-        }
-        "HEAD" => {
-            let mut r = agent.head(wire_uri.0);
-            for (k, v) in &req.headers {
-                r = r.header(k.clone(), v.clone());
-            }
-            if let Some((k, v)) = auth_header {
-                r = r.header(k, v);
-            }
-            r.call()
-        }
-        "POST" => {
-            let mut r = agent.post(wire_uri.0);
-            for (k, v) in &req.headers {
-                r = r.header(k.clone(), v.clone());
-            }
-            if let Some((k, v)) = auth_header {
-                r = r.header(k, v);
-            }
-            match req.body {
-                Some(body) => r.send(body),
-                None => r.send_empty(),
-            }
-        }
-        "PUT" => {
-            let mut r = agent.put(wire_uri.0);
-            for (k, v) in &req.headers {
-                r = r.header(k.clone(), v.clone());
-            }
-            if let Some((k, v)) = auth_header {
-                r = r.header(k, v);
-            }
-            match req.body {
-                Some(body) => r.send(body),
-                None => r.send_empty(),
-            }
-        }
-        "PATCH" => {
-            let mut r = agent.patch(wire_uri.0);
-            for (k, v) in &req.headers {
-                r = r.header(k.clone(), v.clone());
-            }
-            if let Some((k, v)) = auth_header {
-                r = r.header(k, v);
-            }
-            match req.body {
-                Some(body) => r.send(body),
-                None => r.send_empty(),
-            }
-        }
-        "DELETE" => {
-            let mut r = agent.delete(wire_uri.0);
-            for (k, v) in &req.headers {
-                r = r.header(k.clone(), v.clone());
-            }
-            if let Some((k, v)) = auth_header {
-                r = r.header(k, v);
-            }
-            if let Some(body) = req.body.filter(|b| !b.is_empty()) {
-                r.force_send_body().send(body)
-            } else {
-                r.call()
-            }
-        }
-        _ => return TransportResult::LocalAbort(TransportFault::UnsupportedMethod),
-    };
-
-    match result {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let traffic_headers = extract_traffic_headers(resp.headers());
-            let mut body = Vec::new();
-            let mut reader = resp
-                .into_body()
-                .into_reader()
-                .take((MAX_RESPONSE_BODY_BYTES + 1) as u64);
-            match reader.read_to_end(&mut body) {
-                Ok(_) if body.len() > MAX_RESPONSE_BODY_BYTES => TransportResult::PartialResponse {
-                    status,
-                    traffic_headers,
-                    fault: TransportFault::ResponseTooLarge,
-                },
-                Ok(_) => TransportResult::Response(ObservedResponse {
-                    status,
-                    traffic_headers,
-                    body,
-                }),
-                Err(_) => TransportResult::PartialResponse {
-                    status,
-                    traffic_headers,
-                    fault: TransportFault::ResponseInterrupted,
-                },
-            }
-        }
-        Err(err) => {
-            let pre_dispatch = stage.load(Ordering::Acquire) == STAGE_PRE_HTTP;
-            let fault = classify_ureq_fault(&err, pre_dispatch);
-            if pre_dispatch {
-                TransportResult::LocalAbort(fault)
-            } else {
-                TransportResult::Uncertain(fault)
-            }
-        }
-    }
+    SharedHttpTransport::new(policy, req.timeout_ms).execute_single_send(req)
 }
 
 #[cfg(test)]
@@ -921,7 +1253,7 @@ mod tests {
     fn resolver_and_connect_respect_shared_end_to_end_deadline() {
         let resolver = GuardedResolver {
             policy: DestinationPolicy::DirectPublicHttps,
-            deadline: Instant::now() - Duration::from_millis(10),
+            fallback_deadline: Some(Instant::now() - Duration::from_millis(10)),
         };
         let res = resolver.resolve_with_budget("api.example.com", 443, None);
         assert!(matches!(
@@ -931,7 +1263,7 @@ mod tests {
 
         let live_resolver = GuardedResolver {
             policy: DestinationPolicy::DirectPublicHttps,
-            deadline: Instant::now() + Duration::from_millis(200),
+            fallback_deadline: Some(Instant::now() + Duration::from_millis(200)),
         };
         let ip_addrs = live_resolver
             .resolve_with_budget("1.1.1.1", 443, Some(Duration::ZERO))
@@ -976,7 +1308,7 @@ mod tests {
 
         let r1 = GuardedResolver {
             policy: DestinationPolicy::DirectPublicHttps,
-            deadline: Instant::now() + Duration::from_millis(60),
+            fallback_deadline: Some(Instant::now() + Duration::from_millis(60)),
         };
         let err1 = r1
             .resolve_with_counter(
@@ -998,7 +1330,7 @@ mod tests {
 
         let r2 = GuardedResolver {
             policy: DestinationPolicy::DirectPublicHttps,
-            deadline: Instant::now() + Duration::from_millis(60),
+            fallback_deadline: Some(Instant::now() + Duration::from_millis(60)),
         };
         let err2 = r2
             .resolve_with_counter(
@@ -1020,7 +1352,7 @@ mod tests {
 
         let r3 = GuardedResolver {
             policy: DestinationPolicy::DirectPublicHttps,
-            deadline: Instant::now() + Duration::from_secs(2),
+            fallback_deadline: Some(Instant::now() + Duration::from_secs(2)),
         };
         let sat = r3
             .resolve_with_counter("slow3.invalid", 443, None, &TEST_DNS_ACTIVE, 2, |_, _| {
@@ -1056,5 +1388,320 @@ mod tests {
             .unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(TEST_DNS_ACTIVE.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn shared_transport_enforces_connection_close_stage_isolation_and_limits() {
+        use std::net::TcpListener;
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_c = Arc::clone(&accepted);
+        let saw_close = Arc::new(AtomicUsize::new(0));
+        let saw_close_c = Arc::clone(&saw_close);
+        let saw_identity = Arc::new(AtomicUsize::new(0));
+        let saw_identity_c = Arc::clone(&saw_identity);
+
+        let srv = thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        accepted_c.fetch_add(1, Ordering::AcqRel);
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let lower = req.to_ascii_lowercase();
+                        if lower.contains("connection: close") {
+                            saw_close_c.fetch_add(1, Ordering::AcqRel);
+                        }
+                        if lower.contains("accept-encoding: identity") {
+                            saw_identity_c.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let line = req.lines().next().unwrap_or("");
+                        if line.contains("/drop") {
+                            drop(s);
+                            continue;
+                        }
+                        if line.contains("/gzip-body") {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789";
+                            let _ = s.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        if line.contains("/multi-ce") {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Encoding: identity, BR\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                            let _ = s.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        if line.contains("/bad-ce") {
+                            let resp: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Encoding: \xff\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                            let _ = s.write_all(resp);
+                            continue;
+                        }
+                        if line.contains("/identity-ce") {
+                            let body = r#"{"ok":true}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Encoding: IDENTITY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        if line.contains("/big-header") {
+                            let mut resp = String::from("HTTP/1.1 200 OK\r\n");
+                            for i in 0..20 {
+                                resp.push_str(&format!("X-Pad-{i:02}: {}\r\n", "a".repeat(2000)));
+                            }
+                            resp.push_str("Content-Length: 2\r\nConnection: close\r\n\r\nok");
+                            let _ = s.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        if line.contains("/medium-body") {
+                            let body = vec![b'm'; 80 * 1024];
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(&body);
+                            continue;
+                        }
+                        if line.contains("/oversize-body") {
+                            let body = vec![b'x'; MAX_RESPONSE_BODY_BYTES + 128];
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(&body);
+                            continue;
+                        }
+                        let body = r#"{"ok":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let policy = DestinationPolicy::LoopbackRelay(addr);
+        let shared = Arc::new(SharedHttpTransport::new(&policy, 2_000));
+        let base_url = format!("http://{addr}");
+
+        for i in 0..6 {
+            let method = if i % 2 == 0 { "GET" } else { "POST" };
+            let req = HttpRequestSpec {
+                method,
+                base_url: &base_url,
+                resolved_path: "/ok",
+                headers: vec![],
+                body: (method == "POST").then_some(b"{}" as &[u8]),
+                credential: None,
+                is_mutation: method == "POST",
+                timeout_ms: 2_000,
+            };
+            match shared.execute_single_send(&req) {
+                TransportResult::Response(r) => {
+                    assert_eq!(r.status, 200);
+                    assert_eq!(r.body, br#"{"ok":true}"#);
+                }
+                other => panic!("expected ok response, got {other:?}"),
+            }
+        }
+        assert_eq!(accepted.load(Ordering::Acquire), 6);
+        assert_eq!(saw_close.load(Ordering::Acquire), 6);
+        assert_eq!(saw_identity.load(Ordering::Acquire), 6);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let s1 = Arc::clone(&shared);
+        let b1 = Arc::clone(&barrier);
+        let t_blocked = thread::spawn(move || {
+            b1.wait();
+            let req = HttpRequestSpec {
+                method: "GET",
+                base_url: "http://10.0.0.1:80",
+                resolved_path: "/blocked",
+                headers: vec![],
+                body: None,
+                credential: None,
+                is_mutation: false,
+                timeout_ms: 2_000,
+            };
+            s1.execute_single_send(&req)
+        });
+
+        let s2 = Arc::clone(&shared);
+        let b2 = Arc::clone(&barrier);
+        let base2 = base_url.clone();
+        let t_dropped = thread::spawn(move || {
+            b2.wait();
+            let req = HttpRequestSpec {
+                method: "POST",
+                base_url: &base2,
+                resolved_path: "/drop",
+                headers: vec![],
+                body: Some(b"{}"),
+                credential: None,
+                is_mutation: true,
+                timeout_ms: 2_000,
+            };
+            s2.execute_single_send(&req)
+        });
+
+        assert!(matches!(
+            t_blocked.join().unwrap(),
+            TransportResult::LocalAbort(TransportFault::DestinationBlocked)
+        ));
+        assert!(matches!(
+            t_dropped.join().unwrap(),
+            TransportResult::Uncertain(TransportFault::ConnectionLost)
+        ));
+
+        let big_hdr_req = HttpRequestSpec {
+            method: "GET",
+            base_url: &base_url,
+            resolved_path: "/big-header",
+            headers: vec![],
+            body: None,
+            credential: None,
+            is_mutation: false,
+            timeout_ms: 2_000,
+        };
+        assert!(matches!(
+            shared.execute_single_send(&big_hdr_req),
+            TransportResult::Uncertain(TransportFault::ResponseTooLarge)
+        ));
+
+        let med_req = HttpRequestSpec {
+            method: "GET",
+            base_url: &base_url,
+            resolved_path: "/medium-body",
+            headers: vec![],
+            body: None,
+            credential: None,
+            is_mutation: false,
+            timeout_ms: 2_000,
+        };
+        match shared.execute_single_send(&med_req) {
+            TransportResult::Response(r) => {
+                assert_eq!(r.status, 200);
+                assert_eq!(r.body.len(), 80 * 1024);
+                assert!(r.body.iter().all(|&b| b == b'm'));
+            }
+            other => panic!("expected 80 KiB response, got {other:?}"),
+        }
+
+        let over_req = HttpRequestSpec {
+            method: "GET",
+            base_url: &base_url,
+            resolved_path: "/oversize-body",
+            headers: vec![],
+            body: None,
+            credential: None,
+            is_mutation: false,
+            timeout_ms: 2_000,
+        };
+        assert!(matches!(
+            shared.execute_single_send(&over_req),
+            TransportResult::PartialResponse {
+                status: 200,
+                fault: TransportFault::ResponseTooLarge,
+                ..
+            }
+        ));
+
+        let large_hdr_val = HeaderValue::from_str(&"h".repeat(40 * 1024)).unwrap();
+        let accepted_before_oversize_hdr = accepted.load(Ordering::Acquire);
+        let oversize_hdr_req = HttpRequestSpec {
+            method: "POST",
+            base_url: &base_url,
+            resolved_path: "/ok",
+            headers: vec![(HeaderName::from_static("x-oversize"), large_hdr_val)],
+            body: Some(b"{}"),
+            credential: None,
+            is_mutation: true,
+            timeout_ms: 2_000,
+        };
+        assert!(matches!(
+            shared.execute_single_send(&oversize_hdr_req),
+            TransportResult::LocalAbort(TransportFault::InvalidHeader)
+        ));
+        assert_eq!(
+            accepted.load(Ordering::Acquire),
+            accepted_before_oversize_hdr
+        );
+
+        let large_query_path = format!("/ok?q={}", "%3D".repeat(7000));
+        let large_query_req = HttpRequestSpec {
+            method: "GET",
+            base_url: &base_url,
+            resolved_path: &large_query_path,
+            headers: vec![],
+            body: None,
+            credential: None,
+            is_mutation: false,
+            timeout_ms: 2_000,
+        };
+        assert!(matches!(
+            shared.execute_single_send(&large_query_req),
+            TransportResult::Response(r) if r.status == 200
+        ));
+
+        for ce_path in ["/gzip-body", "/multi-ce", "/bad-ce"] {
+            let ce_req = HttpRequestSpec {
+                method: "GET",
+                base_url: &base_url,
+                resolved_path: ce_path,
+                headers: vec![],
+                body: None,
+                credential: None,
+                is_mutation: false,
+                timeout_ms: 2_000,
+            };
+            assert!(
+                matches!(
+                    shared.execute_single_send(&ce_req),
+                    TransportResult::PartialResponse {
+                        status: 200,
+                        fault: TransportFault::UnsupportedContentEncoding,
+                        ..
+                    }
+                ),
+                "expected unsupported_content_encoding for {ce_path}"
+            );
+        }
+
+        let identity_req = HttpRequestSpec {
+            method: "GET",
+            base_url: &base_url,
+            resolved_path: "/identity-ce",
+            headers: vec![],
+            body: None,
+            credential: None,
+            is_mutation: false,
+            timeout_ms: 2_000,
+        };
+        assert!(matches!(
+            shared.execute_single_send(&identity_req),
+            TransportResult::Response(r) if r.status == 200 && r.body == br#"{"ok":true}"#
+        ));
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
     }
 }

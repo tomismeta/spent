@@ -9,6 +9,7 @@ pub use admission::DispatchPermit;
 pub use evidence::{
     normalize_acceptance_id_json, normalize_acceptance_id_str, operator_attestation_id,
 };
+pub(crate) use query::FastWorkCheck;
 pub use query::{
     AdminWorkView, AgentWorkView, AttemptView, EvidenceView, ExistingWorkCheck, WorkListItem,
 };
@@ -16,8 +17,8 @@ pub use witness::default_anchor_dir_path;
 
 use crate::json_strict::fingerprint_u64;
 use crate::os::{
-    euid, fchmod_fd, fstat_identity, open_dir_nofollow, openat_create_new, openat_nofollow_rdonly,
-    random_uuid_v4,
+    euid, fchmod_fd, fstat_identity, open_dir_nofollow, openat_create_new,
+    openat_nofollow_rdonly_nonblock, random_uuid_v4,
 };
 use crate::policy_core::LifecycleCore;
 use crate::route::RouteConfig;
@@ -31,8 +32,11 @@ use std::fs::File;
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use witness::{
-    acquire_lock_file, anchor_prefix, open_verified_anchor_dir, read_witness, write_witness_atomic,
+    AuthorityLockGuard, acquire_lock_file, anchor_prefix, open_verified_anchor_dir, read_witness,
+    write_witness_atomic,
 };
 
 pub const EFFECTS_SCHEMA_VERSION: u32 = 1;
@@ -85,6 +89,14 @@ pub struct WitnessRecord {
     pub schema: u32,
     pub authority_uuid: String,
     pub dispatch_seq: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AuthorityGateRow {
+    pub target_origin: String,
+    pub lifecycle: LifecycleState,
+    pub credential_fp: String,
+    pub binding_fp: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -229,12 +241,14 @@ pub enum AdmissionDecision {
 
 pub struct AuthorityStore {
     pub(super) root_path: PathBuf,
-    pub(super) root_dir: File,
+    pub(super) root_dir: Arc<File>,
     pub(super) root_dev_ino: (u64, u64),
     pub(super) anchor_dir: File,
-    _lock_file: File,
     pub(super) witness_filename: String,
     pub(super) conn: Connection,
+    pub(super) dirty_writes: u64,
+    pub(super) checkpoint_due: Arc<AtomicBool>,
+    _lock_file: AuthorityLockGuard,
 }
 
 fn configure_sqlite(conn: &Connection) -> Result<(), String> {
@@ -243,7 +257,7 @@ fn configure_sqlite(conn: &Connection) -> Result<(), String> {
          PRAGMA synchronous = FULL;
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
-         PRAGMA cache_size = -2000;",
+         PRAGMA cache_size = -1000;",
     )
     .map_err(|e| format!("sqlite pragma setup failed: {e}"))
 }
@@ -329,12 +343,14 @@ impl AuthorityStore {
 
         Ok(Self {
             root_path: canonical_root.to_path_buf(),
-            root_dir,
+            root_dir: Arc::new(root_dir),
             root_dev_ino,
             anchor_dir,
             _lock_file: lock_file,
             witness_filename,
             conn,
+            dirty_writes: 0,
+            checkpoint_due: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -348,7 +364,7 @@ impl AuthorityStore {
             fstat_identity(root_dir.as_fd()).map_err(|e| format!("cannot stat root dir: {e}"))?;
 
         let db_path = canonical_root.join("effects.sqlite3");
-        let db_check = openat_nofollow_rdonly(&root_dir, OsStr::new("effects.sqlite3"))
+        let db_check = openat_nofollow_rdonly_nonblock(&root_dir, OsStr::new("effects.sqlite3"))
             .map_err(|e| format!("effects.sqlite3 missing or unreadable: {e}"))?;
         let db_meta = db_check
             .metadata()
@@ -374,12 +390,14 @@ impl AuthorityStore {
 
         let mut store = Self {
             root_path: canonical_root.to_path_buf(),
-            root_dir,
+            root_dir: Arc::new(root_dir),
             root_dev_ino,
             anchor_dir,
             _lock_file: lock_file,
             witness_filename,
             conn,
+            dirty_writes: 0,
+            checkpoint_due: Arc::new(AtomicBool::new(false)),
         };
 
         let auth = store.load_authority()?;
@@ -442,79 +460,135 @@ impl AuthorityStore {
         &self.root_dir
     }
 
+    pub(crate) fn root_dir_arc(&self) -> Arc<File> {
+        Arc::clone(&self.root_dir)
+    }
+
+    pub(crate) fn checkpoint_due_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.checkpoint_due)
+    }
+
     pub fn root_path(&self) -> &Path {
         &self.root_path
     }
 
+    pub(super) fn note_write_committed(&mut self) {
+        self.dirty_writes = self.dirty_writes.saturating_add(1);
+        if self.dirty_writes >= 64 {
+            self.dirty_writes = 0;
+            self.checkpoint_due.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn load_authority_gate(&self) -> Result<AuthorityGateRow, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT schema_version, target_origin, lifecycle_state, credential_fp, binding_fp
+                 FROM authority WHERE id = 1",
+            )
+            .map_err(|e| format!("failed to prepare authority gate query: {e}"))?;
+        let (schema, target_origin, lifecycle_str, credential_fp, binding_fp): (
+            u32,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = stmt
+            .query_row([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .map_err(|e| format!("failed to load authority gate row: {e}"))?;
+        if schema != EFFECTS_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported effects.sqlite3 schema {schema} (expected {EFFECTS_SCHEMA_VERSION})"
+            ));
+        }
+        let lifecycle = LifecycleState::parse(&lifecycle_str)?;
+        Ok(AuthorityGateRow {
+            target_origin,
+            lifecycle,
+            credential_fp,
+            binding_fp,
+        })
+    }
+
     pub fn load_authority(&self) -> Result<AuthorityRow, String> {
-        self.conn
-            .query_row(
+        let mut stmt = self
+            .conn
+            .prepare(
                 "SELECT schema_version, authority_uuid, root_path, target_origin, principal_id,
                         credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq,
                         server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity
                  FROM authority WHERE id = 1",
-                [],
-                |row| {
-                    let schema: u32 = row.get(0)?;
-                    let authority_uuid: String = row.get(1)?;
-                    let root_path: String = row.get(2)?;
-                    let target_origin: String = row.get(3)?;
-                    let principal_id: Option<String> = row.get(4)?;
-                    let credential_fp: String = row.get(5)?;
-                    let binding_fp: Option<String> = row.get(6)?;
-                    let lifecycle_str: String = row.get(7)?;
-                    let pause_reason: Option<String> = row.get(8)?;
-                    let dispatch_seq: i64 = row.get(9)?;
-                    let server_not_before_unix: i64 = row.get(10)?;
-                    let restriction_reason: Option<String> = row.get(11)?;
-                    let breaker_json: String = row.get(12)?;
-                    let clock_discontinuity: Option<String> = row.get(13)?;
-                    Ok((
-                        schema,
-                        authority_uuid,
-                        root_path,
-                        target_origin,
-                        principal_id,
-                        credential_fp,
-                        binding_fp,
-                        lifecycle_str,
-                        pause_reason,
-                        dispatch_seq,
-                        server_not_before_unix,
-                        restriction_reason,
-                        breaker_json,
-                        clock_discontinuity,
-                    ))
-                },
             )
-            .map_err(|e| format!("failed to load authority row: {e}"))
-            .and_then(|t| {
-                if t.0 != EFFECTS_SCHEMA_VERSION {
-                    return Err(format!(
-                        "unsupported effects.sqlite3 schema {} (expected {EFFECTS_SCHEMA_VERSION})",
-                        t.0
-                    ));
-                }
-                let lifecycle = LifecycleState::parse(&t.7)?;
-                let breaker = deserialize_breaker(&t.12)?;
-                let dispatch_seq = u64::try_from(t.9)
-                    .map_err(|_| format!("invalid negative dispatch_seq in authority: {}", t.9))?;
-                Ok(AuthorityRow {
-                    authority_uuid: t.1,
-                    root_path: t.2,
-                    target_origin: t.3,
-                    principal_id: t.4,
-                    credential_fp: t.5,
-                    binding_fp: t.6,
-                    lifecycle,
-                    pause_reason: t.8,
-                    dispatch_seq,
-                    server_not_before_unix: t.10,
-                    restriction_reason: t.11,
-                    breaker,
-                    clock_discontinuity: t.13,
-                })
+            .map_err(|e| format!("failed to prepare authority query: {e}"))?;
+        stmt.query_row([], |row| {
+            let schema: u32 = row.get(0)?;
+            let authority_uuid: String = row.get(1)?;
+            let root_path: String = row.get(2)?;
+            let target_origin: String = row.get(3)?;
+            let principal_id: Option<String> = row.get(4)?;
+            let credential_fp: String = row.get(5)?;
+            let binding_fp: Option<String> = row.get(6)?;
+            let lifecycle_str: String = row.get(7)?;
+            let pause_reason: Option<String> = row.get(8)?;
+            let dispatch_seq: i64 = row.get(9)?;
+            let server_not_before_unix: i64 = row.get(10)?;
+            let restriction_reason: Option<String> = row.get(11)?;
+            let breaker_json: String = row.get(12)?;
+            let clock_discontinuity: Option<String> = row.get(13)?;
+            Ok((
+                schema,
+                authority_uuid,
+                root_path,
+                target_origin,
+                principal_id,
+                credential_fp,
+                binding_fp,
+                lifecycle_str,
+                pause_reason,
+                dispatch_seq,
+                server_not_before_unix,
+                restriction_reason,
+                breaker_json,
+                clock_discontinuity,
+            ))
+        })
+        .map_err(|e| format!("failed to load authority row: {e}"))
+        .and_then(|t| {
+            if t.0 != EFFECTS_SCHEMA_VERSION {
+                return Err(format!(
+                    "unsupported effects.sqlite3 schema {} (expected {EFFECTS_SCHEMA_VERSION})",
+                    t.0
+                ));
+            }
+            let lifecycle = LifecycleState::parse(&t.7)?;
+            let breaker = deserialize_breaker(&t.12)?;
+            let dispatch_seq = u64::try_from(t.9)
+                .map_err(|_| format!("invalid negative dispatch_seq in authority: {}", t.9))?;
+            Ok(AuthorityRow {
+                authority_uuid: t.1,
+                root_path: t.2,
+                target_origin: t.3,
+                principal_id: t.4,
+                credential_fp: t.5,
+                binding_fp: t.6,
+                lifecycle,
+                pause_reason: t.8,
+                dispatch_seq,
+                server_not_before_unix: t.10,
+                restriction_reason: t.11,
+                breaker,
+                clock_discontinuity: t.13,
             })
+        })
     }
 
     pub fn update_binding(
@@ -547,7 +621,9 @@ impl AuthorityStore {
             params![principal_id, credential_fp, binding_fp, next_lifecycle],
         )
         .map_err(|e| format!("binding update: {e}"))?;
-        tx.commit().map_err(|e| format!("binding commit: {e}"))
+        tx.commit().map_err(|e| format!("binding commit: {e}"))?;
+        self.note_write_committed();
+        Ok(())
     }
 
     pub fn activate_rotated_credential(
@@ -589,6 +665,7 @@ impl AuthorityStore {
         }
         tx.commit()
             .map_err(|e| format!("rotation activation commit: {e}"))?;
+        self.note_write_committed();
         Ok(true)
     }
 
@@ -653,6 +730,7 @@ impl AuthorityStore {
         }
         tx.commit()
             .map_err(|e| format!("guarded binding commit: {e}"))?;
+        self.note_write_committed();
         Ok(true)
     }
 
@@ -670,7 +748,9 @@ impl AuthorityStore {
             params![state.as_str(), pause_reason],
         )
         .map_err(|e| format!("lifecycle update: {e}"))?;
-        tx.commit().map_err(|e| format!("lifecycle commit: {e}"))
+        tx.commit().map_err(|e| format!("lifecycle commit: {e}"))?;
+        self.note_write_committed();
+        Ok(())
     }
 
     pub fn persist_traffic_state(
@@ -706,17 +786,18 @@ impl AuthorityStore {
             .map_err(|e| format!("traffic breaker persist failed: {e}"))?;
         }
         tx.commit()
-            .map_err(|e| format!("traffic persist commit: {e}"))
+            .map_err(|e| format!("traffic persist commit: {e}"))?;
+        self.note_write_committed();
+        Ok(())
     }
 
     pub fn count_unresolved_unknowns(&self) -> Result<u32, String> {
-        let c: i64 = self
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT COUNT(*) FROM attempts WHERE state IN ('unknown', 'disputed')",
-                [],
-                |r| r.get(0),
-            )
+            .prepare("SELECT COUNT(*) FROM attempts WHERE state IN ('unknown', 'disputed')")
+            .map_err(|e| format!("prepare count unknowns: {e}"))?;
+        let c: i64 = stmt
+            .query_row([], |r| r.get(0))
             .map_err(|e| format!("count unknowns: {e}"))?;
         u32::try_from(c).map_err(|_| format!("invalid unresolved attempt count: {c}"))
     }
@@ -728,15 +809,14 @@ impl AuthorityStore {
         if failed_evidence_attempts.is_empty() {
             return Ok(0);
         }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT COUNT(*) FROM attempts WHERE attempt_ref = ?1 AND state = 'admitted'")
+            .map_err(|e| format!("prepare count failed evidence attempts: {e}"))?;
         let mut count = 0u32;
         for att_ref in failed_evidence_attempts {
-            let matched: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM attempts WHERE attempt_ref = ?1 AND state = 'admitted'",
-                    params![att_ref],
-                    |r| r.get(0),
-                )
+            let matched: i64 = stmt
+                .query_row(params![att_ref], |r| r.get(0))
                 .map_err(|e| format!("count failed evidence attempts: {e}"))?;
             if matched > 0 {
                 count = count.saturating_add(1);
@@ -746,18 +826,24 @@ impl AuthorityStore {
     }
 
     pub fn count_works(&self) -> Result<u64, String> {
-        let c: i64 = self
+        let mut stmt = self
             .conn
-            .query_row("SELECT COUNT(*) FROM works", [], |r| r.get(0))
+            .prepare("SELECT COUNT(*) FROM works")
+            .map_err(|e| format!("prepare count works: {e}"))?;
+        let c: i64 = stmt
+            .query_row([], |r| r.get(0))
             .map_err(|e| format!("count works: {e}"))?;
         u64::try_from(c).map_err(|_| format!("invalid work count: {c}"))
     }
 
     pub fn periodic_maintenance(&self) {
-        let _ = self.conn.execute_batch(
-            "PRAGMA wal_checkpoint(PASSIVE);
-             PRAGMA shrink_memory;",
-        );
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+    }
+
+    pub(crate) fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 }
 
@@ -1399,5 +1485,56 @@ mod tests {
         assert_eq!(limited_keys, vec!["k-buried-u1", "k-buried-u2"]);
 
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn open_existing_and_witness_reject_fifos_without_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let id = random_uuid_v4().unwrap();
+        let base = std::env::temp_dir().join(format!("spent-fifo-store-{}", &id[..8]));
+        let root = base.join("root");
+        let anchor = base.join("anchor");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&anchor).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            Command::new("mkfifo")
+                .arg(root.join("effects.sqlite3"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let err = AuthorityStore::open_existing(&root, Some(&anchor))
+            .err()
+            .expect("fifo effects.sqlite3 must fail");
+        assert!(err.contains("regular"), "unexpected err: {err}");
+
+        let root2 = base.join("root2");
+        std::fs::create_dir_all(&root2).unwrap();
+        std::fs::set_permissions(&root2, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store =
+            AuthorityStore::init(&root2, "https://api.example.com", "unbound", Some(&anchor))
+                .unwrap();
+        drop(store);
+        let witness_path = anchor.join(format!("{}.witness", anchor_prefix(&root2)));
+        std::fs::remove_file(&witness_path).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&witness_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::set_permissions(&witness_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err2 = AuthorityStore::open_existing(&root2, Some(&anchor))
+            .err()
+            .expect("fifo witness must fail");
+        assert!(err2.contains("witness"), "unexpected err: {err2}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,21 +1,20 @@
 #![forbid(unsafe_code)]
 
-use crate::binding::{LoadedCredential, credential_generation};
-use crate::daemon::TargetDaemon;
+use crate::binding::{LoadedCredential, credential_generation, load_credential};
 use crate::daemon::outbound::{OutboundGate, TrafficOutcomeContext};
 use crate::daemon::reconcile::{BindingError, BindingReady};
+use crate::daemon::{CompiledRoute, TargetDaemon};
 use crate::ipc::{IpcResponse, MAX_WAIT_SECS, NextAction, exit_code_for_disposition};
 use crate::os::now_unix_secs;
 use crate::policy_core::{
     VerificationPurposeCore, drain_allows_new_admission, plan_mutation_entity,
 };
-use crate::route::{RouteConfig, RouteKind};
+use crate::route::{PreparedRequest, ResolvedRequest, RouteConfig, RouteKind};
 use crate::storage::{
-    AdmissionDecision, AdmissionError, AttemptRecord, DispatchPermit, ExistingWorkCheck,
-    LifecycleState,
+    AdmissionDecision, AdmissionError, AttemptRecord, DispatchPermit, FastWorkCheck, LifecycleState,
 };
-use crate::traffic::ActivityCategory;
-use crate::transport::{HttpRequestSpec, TransportFault, TransportResult, execute_single_send};
+use crate::traffic::{ActivityCategory, BreakerState, claim_probe};
+use crate::transport::{HttpRequestSpec, TransportFault, TransportResult};
 use crate::work::{Evidence, WorkDisposition};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -23,6 +22,11 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 use ureq::http::header::{CONTENT_TYPE, HeaderValue};
+
+enum EarlyWorkOutcome {
+    Respond(IpcResponse),
+    Continue(Option<(String, PreparedRequest)>),
+}
 
 impl TargetDaemon {
     pub(super) fn prepare_mutation_admission_context(
@@ -202,13 +206,14 @@ impl TargetDaemon {
         params_json: &str,
         wait_secs: u64,
     ) -> IpcResponse {
-        let Some(route) = self.config.routes.get(route_name).cloned() else {
+        let Some(compiled) = self.runtime_cache.routes.get(route_name) else {
             return IpcResponse::refused(
                 "unknown_route",
                 format!("undeclared route '{route_name}'; run `spent capabilities`"),
                 None,
             );
         };
+        let route = &compiled.config;
         if wait_secs > MAX_WAIT_SECS {
             return IpcResponse::refused(
                 "invalid_request",
@@ -243,18 +248,35 @@ impl TargetDaemon {
         }
 
         if route.kind == RouteKind::Read {
-            return self.execute_read_route(&route, params_json);
+            return self.execute_read_route(compiled, params_json);
         }
 
         let work_key = work_key.expect("checked mutation work_key");
-        if let Some(early) = self.check_existing_uncertain_before_boot_verify(
+        let resolved_res = route.resolve_request(params_json.as_bytes());
+        let prebuilt = match (&resolved_res, self.pinned_binding_fp.get()) {
+            (Ok(resolved), Some(hint_bfp)) => route
+                .prepare_from_resolved(
+                    route_name,
+                    hint_bfp,
+                    &self.config.target.headers,
+                    resolved.clone(),
+                    Some(&compiled.snapshot_json),
+                )
+                .ok()
+                .map(|p| (hint_bfp.as_str(), p)),
+            _ => None,
+        };
+        let reused_prepared = match self.check_existing_uncertain_before_boot_verify(
             route_name,
-            &route,
+            compiled,
             work_key,
             params_json,
+            resolved_res.as_ref().ok(),
+            prebuilt,
         ) {
-            return early;
-        }
+            EarlyWorkOutcome::Respond(early) => return early,
+            EarlyWorkOutcome::Continue(cached) => cached,
+        };
         let ready = match self.prepare_mutation_admission_context() {
             Ok(v) => v,
             Err(resp) => return *resp,
@@ -268,14 +290,21 @@ impl TargetDaemon {
             return *resp;
         }
 
-        let prepared = match route.prepare_request(
-            route_name,
-            &binding_fp,
-            &self.config.target.headers,
-            params_json.as_bytes(),
-        ) {
-            Ok(p) => p,
-            Err(e) => return IpcResponse::refused("invalid_request", e, None),
+        let prepared = match reused_prepared {
+            Some((bfp, prep)) if bfp == binding_fp => prep,
+            _ => match resolved_res {
+                Ok(resolved) => match route.prepare_from_resolved(
+                    route_name,
+                    &binding_fp,
+                    &self.config.target.headers,
+                    resolved,
+                    Some(&compiled.snapshot_json),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return IpcResponse::refused("invalid_request", e, None),
+                },
+                Err(e) => return IpcResponse::refused("invalid_request", e, None),
+            },
         };
 
         let (admission, admitted_cred) = {
@@ -294,7 +323,7 @@ impl TargetDaemon {
             if let Some(ref fault) = inner.storage_fault {
                 return IpcResponse::uncertain("storage_fault", fault.clone(), None);
             }
-            let auth = match self.ensure_origin_matches_pinned(&mut inner) {
+            let auth = match self.ensure_origin_matches_pinned_gate(&mut inner) {
                 Ok(a) => a,
                 Err(_) => {
                     return IpcResponse::deferred(
@@ -355,7 +384,7 @@ impl TargetDaemon {
                 caller_uid,
                 &binding_fp,
                 &prepared,
-                &route,
+                route,
                 &self.config.target.limits,
                 traffic_deferral,
                 active_senders_at_limit,
@@ -455,7 +484,12 @@ impl TargetDaemon {
             AdmissionDecision::Admitted { permit, .. } => {
                 let att_ref = permit.attempt().attempt_ref.clone();
                 let revision = permit.attempt().intent_revision;
-                self.spawn_mutation_sender(permit, route, admitted_cred, prepared.wire_body);
+                self.spawn_mutation_sender(
+                    permit,
+                    Arc::clone(route),
+                    admitted_cred,
+                    prepared.wire_body,
+                );
                 if wait_secs > 0 {
                     self.wait_for_attempt_settlement(work_key, &att_ref, wait_secs)
                 } else {
@@ -539,6 +573,11 @@ impl TargetDaemon {
                 "upstream read response exceeded maximum body or header size limit",
                 data,
             ),
+            TransportFault::UnsupportedContentEncoding => IpcResponse::refused(
+                "unsupported_content_encoding",
+                "upstream response used unsupported content-encoding",
+                data,
+            ),
             TransportFault::DestinationBlocked
             | TransportFault::TlsFailure
             | TransportFault::InvalidHeader
@@ -548,7 +587,252 @@ impl TargetDaemon {
         }
     }
 
-    fn execute_read_route(&self, route: &RouteConfig, params_json: &str) -> IpcResponse {
+    fn execute_read_route(&self, compiled: &CompiledRoute, params_json: &str) -> IpcResponse {
+        if self.is_draining() {
+            return Self::response_for_read_gate(OutboundGate::ShuttingDown);
+        }
+        let route = &compiled.config;
+        let resolved_res = route.resolve_request(params_json.as_bytes());
+        let has_cred_source = self.config.target.auth.has_credential_source();
+        let preloaded_cred = if has_cred_source {
+            load_credential(&self.runtime_cache.root_dir, &self.config).ok()
+        } else {
+            None
+        };
+        let preloaded_gen = preloaded_cred.as_ref().map(credential_generation);
+        let preloaded_echo_rejected = preloaded_cred
+            .as_ref()
+            .and_then(|c| c.as_deref())
+            .is_some_and(|c| {
+                Self::reject_if_input_echoes_secret(Some(c), &[], Some(params_json)).is_err()
+            });
+
+        enum FastReadPrep {
+            Send {
+                cred: Option<Arc<LoadedCredential>>,
+                resolved: ResolvedRequest,
+                seq: u64,
+                probe_owner: Option<u64>,
+            },
+            Fallback,
+            Respond(IpcResponse),
+        }
+
+        let prep = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_draining() {
+                FastReadPrep::Respond(Self::response_for_read_gate(OutboundGate::ShuttingDown))
+            } else if let Some(ref fault) = inner.storage_fault {
+                FastReadPrep::Respond(IpcResponse::refused("storage_fault", fault.clone(), None))
+            } else if !inner.binding_verified_this_boot || inner.binding_probe.is_some() {
+                FastReadPrep::Fallback
+            } else {
+                match self.ensure_origin_matches_pinned_gate(&mut inner) {
+                    Err(_) => FastReadPrep::Respond(Self::response_for_read_gate(
+                        OutboundGate::OriginMismatch,
+                    )),
+                    Ok(gate) if gate.lifecycle != LifecycleState::Running => {
+                        FastReadPrep::Respond(Self::response_for_read_gate(
+                            if gate.lifecycle == LifecycleState::Unbound {
+                                OutboundGate::Unbound
+                            } else {
+                                OutboundGate::Paused
+                            },
+                        ))
+                    }
+                    Ok(gate) => {
+                        let cred_ok = if has_cred_source {
+                            preloaded_gen.as_deref() == Some(gate.credential_fp.as_str())
+                                && credential_generation(&inner.credential) == gate.credential_fp
+                        } else {
+                            credential_generation(&inner.credential) == gate.credential_fp
+                        };
+                        if !cred_ok {
+                            FastReadPrep::Fallback
+                        } else if preloaded_echo_rejected
+                            || (!has_cred_source
+                                && Self::reject_if_input_echoes_secret(
+                                    inner.credential.as_deref(),
+                                    &[],
+                                    Some(params_json),
+                                )
+                                .is_err())
+                        {
+                            FastReadPrep::Respond(IpcResponse::refused(
+                                "invalid_request",
+                                "request input rejected by credential redaction policy",
+                                None,
+                            ))
+                        } else {
+                            match resolved_res {
+                                Err(e) => FastReadPrep::Respond(IpcResponse::refused(
+                                    "invalid_request",
+                                    e,
+                                    None,
+                                )),
+                                Ok(resolved) => {
+                                    let now_unix = now_unix_secs();
+                                    let now_mono = self.mono_ms();
+                                    inner.activity.record_logical(ActivityCategory::Read);
+                                    if let Some((retry_after, reason)) =
+                                        inner.traffic.check_dispatch_deferral(
+                                            route.safe_read,
+                                            now_unix,
+                                            now_mono,
+                                        )
+                                    {
+                                        inner.activity.record_deferred(ActivityCategory::Read);
+                                        FastReadPrep::Respond(IpcResponse::pending(
+                                            reason,
+                                            retry_after,
+                                            format!(
+                                                "Read deferred by traffic policy; retry after {retry_after}s."
+                                            ),
+                                            None,
+                                        ))
+                                    } else {
+                                        let seq =
+                                            self.next_traffic_seq.fetch_add(1, Ordering::AcqRel);
+                                        let probe_owner = if route.safe_read
+                                            && inner.traffic.breaker.state == BreakerState::Open
+                                        {
+                                            let claimed = claim_probe(
+                                                inner.traffic.breaker,
+                                                now_mono,
+                                                seq,
+                                                true,
+                                            );
+                                            if claimed.won {
+                                                inner.traffic.breaker = claimed.breaker;
+                                                Some(seq)
+                                            } else {
+                                                inner
+                                                    .activity
+                                                    .record_deferred(ActivityCategory::Read);
+                                                return IpcResponse::pending(
+                                                    "circuit_breaker_probe_busy",
+                                                    1,
+                                                    "Read deferred by traffic policy; retry after 1s.",
+                                                    None,
+                                                );
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        inner.traffic.last_dispatch_mono_ms = Some(now_mono);
+                                        inner.activity.record_wire_attempt(ActivityCategory::Read);
+                                        FastReadPrep::Send {
+                                            cred: inner.credential.clone(),
+                                            resolved,
+                                            seq,
+                                            probe_owner,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match prep {
+            FastReadPrep::Respond(resp) => resp,
+            FastReadPrep::Send {
+                cred,
+                resolved,
+                seq,
+                probe_owner,
+            } => {
+                let req = HttpRequestSpec {
+                    method: &resolved.method,
+                    base_url: self.config.effective_base_url(),
+                    resolved_path: &resolved.resolved_path,
+                    headers: self.runtime_cache.static_headers.clone(),
+                    body: None,
+                    credential: cred.as_deref(),
+                    is_mutation: false,
+                    timeout_ms: self.config.target.limits.request_timeout_ms,
+                };
+                let transport_res = self.runtime_cache.http.execute_single_send(&req);
+                let end_unix = now_unix_secs();
+                let end_mono = self.mono_ms();
+
+                let validated = match &transport_res {
+                    TransportResult::Response(resp) => {
+                        if !route.success_statuses.contains(&resp.status) {
+                            Some(Err((resp.status, None)))
+                        } else {
+                            let guard = cred.as_deref().map(LoadedCredential::echo_guard);
+                            match route.validate_read_response_with_assertions(
+                                resp.status,
+                                &resp.body,
+                                guard,
+                                &compiled.assertions,
+                            ) {
+                                Ok(body_opt) => Some(Ok((resp.status, body_opt))),
+                                Err(e) => Some(Err((resp.status, Some(e)))),
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+
+                {
+                    let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    self.record_traffic_outcome(
+                        &mut inner,
+                        TrafficOutcomeContext {
+                            category: ActivityCategory::Read,
+                            seq,
+                            probe_owner,
+                            end_unix,
+                            end_mono,
+                        },
+                        &transport_res,
+                    );
+                    if matches!(validated, Some(Ok(_))) {
+                        inner.activity.record_usable(ActivityCategory::Read);
+                    }
+                }
+
+                match transport_res {
+                    TransportResult::LocalAbort(fault) | TransportResult::Uncertain(fault) => {
+                        Self::read_transport_failure(fault, None)
+                    }
+                    TransportResult::PartialResponse { status, fault, .. } => {
+                        Self::read_transport_failure(fault, Some(status))
+                    }
+                    TransportResult::Response(_) => match validated.expect("validated response") {
+                        Ok((status, None)) => {
+                            IpcResponse::ok("ok", json!({ "http_status": status }))
+                        }
+                        Ok((status, Some(val))) => {
+                            IpcResponse::ok("ok", json!({ "http_status": status, "body": val }))
+                        }
+                        Err((status, None)) => IpcResponse::refused(
+                            "upstream_rejected",
+                            format!("upstream read returned HTTP {status}"),
+                            Some(json!({ "http_status": status })),
+                        ),
+                        Err((status, Some(e))) => IpcResponse::refused(
+                            "read_contract_violation",
+                            e,
+                            Some(json!({ "http_status": status })),
+                        ),
+                    },
+                }
+            }
+            FastReadPrep::Fallback => self.execute_read_route_fallback(compiled, params_json),
+        }
+    }
+
+    fn execute_read_route_fallback(
+        &self,
+        compiled: &CompiledRoute,
+        params_json: &str,
+    ) -> IpcResponse {
+        let route = &compiled.config;
         let ready = match self.ensure_binding_current(VerificationPurposeCore::Boot) {
             Ok(r) => r,
             Err(BindingError::Deferred(gate)) => return Self::response_for_read_gate(gate),
@@ -680,7 +964,12 @@ impl TargetDaemon {
                         Some(json!({ "http_status": resp.status })),
                     );
                 }
-                match route.validate_read_response(resp.status, &resp.body, guard) {
+                match route.validate_read_response_with_assertions(
+                    resp.status,
+                    &resp.body,
+                    guard,
+                    &compiled.assertions,
+                ) {
                     Ok(body_opt) => {
                         let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         inner.activity.record_usable(ActivityCategory::Read);
@@ -705,16 +994,47 @@ impl TargetDaemon {
     pub(super) fn spawn_mutation_sender(
         self: &Arc<Self>,
         permit: DispatchPermit,
-        route: RouteConfig,
+        route: Arc<RouteConfig>,
         cred: Option<Arc<LoadedCredential>>,
         wire_body: Option<Vec<u8>>,
     ) {
-        let daemon = Arc::clone(self);
+        struct SenderExitGuard {
+            gate: Arc<(
+                std::sync::Mutex<std::collections::HashSet<String>>,
+                std::sync::Condvar,
+            )>,
+            attempt_ref: String,
+        }
+
+        impl Drop for SenderExitGuard {
+            fn drop(&mut self) {
+                let mut set = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                set.remove(&self.attempt_ref);
+                self.gate.1.notify_all();
+            }
+        }
+
         let att_ref_for_err = permit.attempt().attempt_ref.clone();
+        {
+            let mut set = self
+                .sender_threads
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.insert(att_ref_for_err.clone());
+        }
+        let exit_guard = SenderExitGuard {
+            gate: Arc::clone(&self.sender_threads),
+            attempt_ref: att_ref_for_err.clone(),
+        };
+        let daemon = Arc::clone(self);
         let res = thread::Builder::new()
             .name("spent-sender".into())
             .spawn(move || {
+                let _exit_guard = exit_guard;
+                let daemon = daemon;
                 daemon.run_mutation_sender(permit, route, cred, wire_body);
+                drop(daemon);
             });
         if let Err(e) = res {
             {
@@ -751,7 +1071,7 @@ impl TargetDaemon {
     fn run_mutation_sender(
         self: &Arc<Self>,
         permit: DispatchPermit,
-        route: RouteConfig,
+        route: Arc<RouteConfig>,
         cred: Option<Arc<LoadedCredential>>,
         wire_body: Option<Vec<u8>>,
     ) {
@@ -794,7 +1114,7 @@ impl TargetDaemon {
             let restricted = inner
                 .storage_fault
                 .clone()
-                .or_else(|| self.ensure_origin_matches_pinned(&mut inner).err())
+                .or_else(|| self.ensure_origin_matches_pinned_gate(&mut inner).err())
                 .or_else(|| {
                     inner
                         .traffic
@@ -818,7 +1138,7 @@ impl TargetDaemon {
                 Some(reason),
             )
         } else if let Some(req) = req_opt {
-            (execute_single_send(&self.policy, &req), None)
+            (self.runtime_cache.http.execute_single_send(&req), None)
         } else {
             (
                 TransportResult::LocalAbort(TransportFault::InvalidHeader),
@@ -964,6 +1284,21 @@ impl TargetDaemon {
         }
     }
 
+    fn wait_sender_thread_exit(&self, attempt_ref: &str) {
+        let mut set = self
+            .sender_threads
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while set.contains(attempt_ref) {
+            set = self
+                .sender_threads
+                .1
+                .wait(set)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     pub(super) fn wait_for_attempt_settlement(
         &self,
         work_key: &str,
@@ -971,249 +1306,276 @@ impl TargetDaemon {
         wait_secs: u64,
     ) -> IpcResponse {
         let deadline = Instant::now() + Duration::from_secs(wait_secs.min(MAX_WAIT_SECS));
-        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let active = inner.active_senders.contains_key(attempt_ref);
-            if !active && inner.failed_evidence_attempts.contains(attempt_ref) {
-                return IpcResponse::uncertain(
-                    "evidence_persist_failed",
-                    inner
-                        .storage_fault
-                        .clone()
-                        .unwrap_or_else(|| "evidence persistence failed after dispatch".into()),
-                    Some(json!({ "work_key": work_key, "attempt_ref": attempt_ref })),
-                );
-            }
-            let att = match inner.store.load_attempt_by_ref(attempt_ref) {
-                Ok(a) => a,
-                Err(e) => {
-                    return IpcResponse::uncertain(
-                        "storage_error",
-                        format!("failed reading attempt {attempt_ref}: {e}"),
-                        Some(json!({ "work_key": work_key, "attempt_ref": attempt_ref })),
+        let (resp, settled) = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let active = inner.active_senders.contains_key(attempt_ref);
+                if !active && inner.failed_evidence_attempts.contains(attempt_ref) {
+                    break (
+                        IpcResponse::uncertain(
+                            "evidence_persist_failed",
+                            inner.storage_fault.clone().unwrap_or_else(|| {
+                                "evidence persistence failed after dispatch".into()
+                            }),
+                            Some(json!({ "work_key": work_key, "attempt_ref": attempt_ref })),
+                        ),
+                        true,
                     );
                 }
-            };
-            if !active
-                && let Some(ref a) = att
-                && a.state != "admitted"
-            {
-                return match a.state.as_str() {
-                    "aborted_local" => {
-                        let disp_str = match inner
-                            .store
-                            .inspect_work_disposition(work_key, &self.config.target.limits)
-                        {
-                            Ok(opt) => opt,
-                            Err(e) => {
-                                return IpcResponse::uncertain(
-                                    "storage_error",
-                                    format!("failed inspecting work '{work_key}': {e}"),
-                                    Some(
-                                        json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision }),
-                                    ),
-                                );
-                            }
-                        };
-                        match disp_str.as_deref() {
-                            Some("local_abort_limit") => IpcResponse::refused(
-                                "local_abort_limit",
-                                format!(
-                                    "attempt {} aborted locally and hit local_abort_limit",
-                                    a.attempt_ref
-                                ),
-                                Some(
-                                    json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "local_abort_limit" }),
-                                ),
+                let att = match inner.store.load_attempt_by_ref(attempt_ref) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        break (
+                            IpcResponse::uncertain(
+                                "storage_error",
+                                format!("failed reading attempt {attempt_ref}: {e}"),
+                                Some(json!({ "work_key": work_key, "attempt_ref": attempt_ref })),
                             ),
-                            Some("blocked_capacity") => IpcResponse::refused(
-                                "blocked_capacity",
-                                format!(
-                                    "attempt {} aborted locally and hit blocked_capacity",
-                                    a.attempt_ref
-                                ),
-                                Some(
-                                    json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "blocked_capacity" }),
-                                ),
-                            ),
-                            _ => IpcResponse::pending(
-                                "aborted_local",
-                                1,
-                                format!(
-                                    "Attempt aborted locally before dispatch; safe to retry with same work_key '{work_key}'."
-                                ),
-                                Some(
-                                    json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "aborted_local" }),
-                                ),
-                            ),
-                        }
-                    }
-                    "accepted" | "dispatched_unverified" => {
-                        let receipt = match a.receipt_json.as_deref() {
-                            Some(s) => match serde_json::from_str::<Value>(s) {
-                                Ok(v) => Some(v),
-                                Err(e) => {
-                                    return IpcResponse::uncertain(
-                                        "storage_error",
-                                        format!("corrupt stored receipt JSON: {e}"),
-                                        Some(
-                                            json!({ "work_key": work_key, "attempt_ref": a.attempt_ref }),
-                                        ),
-                                    );
-                                }
-                            },
-                            None => None,
-                        };
-                        IpcResponse::ok(
-                            a.state.clone(),
-                            json!({
-                                "work_key": work_key,
-                                "attempt_ref": a.attempt_ref,
-                                "revision": a.intent_revision,
-                                "disposition": a.state,
-                                "receipt": receipt,
-                                "acceptance_id": a.acceptance_id,
-                            }),
-                        )
-                    }
-                    "not_executed" => IpcResponse::refused(
-                        "not_executed",
-                        format!("attempt {attempt_ref} confirmed not_executed"),
-                        Some(
-                            json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "replacement_required" }),
-                        ),
-                    ),
-                    _ => {
-                        let msg = if a.state == "unknown" {
-                            format!(
-                                "attempt {attempt_ref} settled as unknown; inspect the original work for evidence"
-                            )
-                        } else {
-                            format!("attempt {attempt_ref} settled as {}", a.state)
-                        };
-                        IpcResponse::uncertain(
-                            a.state.clone(),
-                            msg,
-                            Some(
-                                json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": a.state }),
-                            ),
-                        )
+                            !active,
+                        );
                     }
                 };
+                if !active
+                    && let Some(ref a) = att
+                    && a.state != "admitted"
+                {
+                    let resp = match a.state.as_str() {
+                        "aborted_local" => {
+                            let disp_str = match inner
+                                .store
+                                .inspect_work_disposition(work_key, &self.config.target.limits)
+                            {
+                                Ok(opt) => opt,
+                                Err(e) => {
+                                    break (
+                                        IpcResponse::uncertain(
+                                            "storage_error",
+                                            format!("failed inspecting work '{work_key}': {e}"),
+                                            Some(
+                                                json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision }),
+                                            ),
+                                        ),
+                                        true,
+                                    );
+                                }
+                            };
+                            match disp_str.as_deref() {
+                                Some("local_abort_limit") => IpcResponse::refused(
+                                    "local_abort_limit",
+                                    format!(
+                                        "attempt {} aborted locally and hit local_abort_limit",
+                                        a.attempt_ref
+                                    ),
+                                    Some(
+                                        json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "local_abort_limit" }),
+                                    ),
+                                ),
+                                Some("blocked_capacity") => IpcResponse::refused(
+                                    "blocked_capacity",
+                                    format!(
+                                        "attempt {} aborted locally and hit blocked_capacity",
+                                        a.attempt_ref
+                                    ),
+                                    Some(
+                                        json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "blocked_capacity" }),
+                                    ),
+                                ),
+                                _ => IpcResponse::pending(
+                                    "aborted_local",
+                                    1,
+                                    format!(
+                                        "Attempt aborted locally before dispatch; safe to retry with same work_key '{work_key}'."
+                                    ),
+                                    Some(
+                                        json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "aborted_local" }),
+                                    ),
+                                ),
+                            }
+                        }
+                        "accepted" | "dispatched_unverified" => {
+                            let receipt = match a.receipt_json.as_deref() {
+                                Some(s) => match serde_json::from_str::<Value>(s) {
+                                    Ok(v) => Some(v),
+                                    Err(e) => {
+                                        break (
+                                            IpcResponse::uncertain(
+                                                "storage_error",
+                                                format!("corrupt stored receipt JSON: {e}"),
+                                                Some(
+                                                    json!({ "work_key": work_key, "attempt_ref": a.attempt_ref }),
+                                                ),
+                                            ),
+                                            true,
+                                        );
+                                    }
+                                },
+                                None => None,
+                            };
+                            IpcResponse::ok(
+                                a.state.clone(),
+                                json!({
+                                    "work_key": work_key,
+                                    "attempt_ref": a.attempt_ref,
+                                    "revision": a.intent_revision,
+                                    "disposition": a.state,
+                                    "receipt": receipt,
+                                    "acceptance_id": a.acceptance_id,
+                                }),
+                            )
+                        }
+                        "not_executed" => IpcResponse::refused(
+                            "not_executed",
+                            format!("attempt {attempt_ref} confirmed not_executed"),
+                            Some(
+                                json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "replacement_required" }),
+                            ),
+                        ),
+                        _ => {
+                            let msg = if a.state == "unknown" {
+                                format!(
+                                    "attempt {attempt_ref} settled as unknown; inspect the original work for evidence"
+                                )
+                            } else {
+                                format!("attempt {attempt_ref} settled as {}", a.state)
+                            };
+                            IpcResponse::uncertain(
+                                a.state.clone(),
+                                msg,
+                                Some(
+                                    json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": a.state }),
+                                ),
+                            )
+                        }
+                    };
+                    break (resp, true);
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break (
+                        IpcResponse::pending(
+                            "in_flight",
+                            1,
+                            "Mutation still in flight; check settlement with `spent inspect` as the originating caller or `spent inspect --admin`.",
+                            Some(
+                                json!({ "work_key": work_key, "attempt_ref": attempt_ref, "disposition": "in_flight" }),
+                            ),
+                        ),
+                        false,
+                    );
+                }
+                let rem = deadline.saturating_duration_since(now);
+                let (guard, _) = self
+                    .attempt_condvar
+                    .wait_timeout(inner, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                inner = guard;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return IpcResponse::pending(
-                    "in_flight",
-                    1,
-                    "Mutation still in flight; check settlement with `spent inspect` as the originating caller or `spent inspect --admin`.",
-                    Some(
-                        json!({ "work_key": work_key, "attempt_ref": attempt_ref, "disposition": "in_flight" }),
-                    ),
-                );
-            }
-            let rem = deadline.saturating_duration_since(now);
-            let (guard, _) = self
-                .attempt_condvar
-                .wait_timeout(inner, rem)
-                .unwrap_or_else(|e| e.into_inner());
-            inner = guard;
+        };
+        if settled {
+            self.wait_sender_thread_exit(attempt_ref);
         }
+        resp
     }
 
     fn check_existing_uncertain_before_boot_verify(
         &self,
         route_name: &str,
-        route: &RouteConfig,
+        compiled: &CompiledRoute,
         work_key: &str,
         params_json: &str,
-    ) -> Option<IpcResponse> {
+        resolved_opt: Option<&ResolvedRequest>,
+        prebuilt: Option<(&str, PreparedRequest)>,
+    ) -> EarlyWorkOutcome {
         let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if inner.storage_fault.is_some() {
-            return None;
+            return EarlyWorkOutcome::Continue(None);
         }
         if let Err(resp) = Self::reject_if_input_echoes_secret(
             inner.credential.as_deref(),
             &[work_key],
             Some(params_json),
         ) {
-            return Some(*resp);
+            return EarlyWorkOutcome::Respond(*resp);
         }
-        let auth = self.ensure_origin_matches_pinned(&mut inner).ok()?;
-        let binding_fp = auth.binding_fp.as_deref()?;
-        let prepared = route
-            .prepare_request(
-                route_name,
-                binding_fp,
-                &self.config.target.headers,
-                params_json.as_bytes(),
-            )
-            .ok()?;
-        match inner.store.inspect_existing_work_for_call(
+        let Ok(gate) = self.ensure_origin_matches_pinned_gate(&mut inner) else {
+            return EarlyWorkOutcome::Continue(None);
+        };
+        let Some(binding_fp) = gate.binding_fp else {
+            return EarlyWorkOutcome::Continue(None);
+        };
+        let _ = self.pinned_binding_fp.set(binding_fp.clone());
+        let prepared = match prebuilt {
+            Some((hint, prep)) if hint == binding_fp => prep,
+            _ => {
+                let Some(resolved) = resolved_opt else {
+                    return EarlyWorkOutcome::Continue(None);
+                };
+                match compiled.config.prepare_from_resolved(
+                    route_name,
+                    &binding_fp,
+                    &self.config.target.headers,
+                    resolved.clone(),
+                    Some(&compiled.snapshot_json),
+                ) {
+                    Ok(p) => p,
+                    Err(_) => return EarlyWorkOutcome::Continue(None),
+                }
+            }
+        };
+        match inner.store.inspect_existing_work_fast(
             work_key,
             route_name,
-            binding_fp,
+            &binding_fp,
             &prepared.intent_digest,
             &self.config.target.limits,
             &inner.failed_evidence_attempts,
         ) {
-            Ok(ExistingWorkCheck::Conflict(conflict_msg)) => Some(IpcResponse::refused(
-                "work_binding_conflict",
-                conflict_msg,
-                None,
+            Ok(FastWorkCheck::Conflict(conflict_msg)) => EarlyWorkOutcome::Respond(
+                IpcResponse::refused("work_binding_conflict", conflict_msg, None),
+            ),
+            Ok(FastWorkCheck::Settled {
+                disposition,
+                attempt_ref,
+                revision,
+                receipt,
+                acceptance_id,
+            }) => EarlyWorkOutcome::Respond(IpcResponse::replayed_ok(
+                disposition.as_str(),
+                json!({
+                    "work_key": work_key,
+                    "attempt_ref": attempt_ref,
+                    "revision": revision,
+                    "disposition": disposition.as_str(),
+                    "receipt": receipt,
+                    "acceptance_id": acceptance_id,
+                }),
             )),
-            Ok(ExistingWorkCheck::Found {
+            Ok(FastWorkCheck::UncertainOrDisputed {
                 disposition,
-                latest_attempt,
-            }) if matches!(
-                disposition,
-                WorkDisposition::Accepted | WorkDisposition::DispatchedUnverified
-            ) =>
-            {
-                let attempt = latest_attempt.map(|b| *b)?;
-                let receipt = match attempt.receipt_json.as_deref() {
-                    Some(s) => match serde_json::from_str::<Value>(s) {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            return Some(IpcResponse::uncertain(
-                                "storage_error",
-                                format!("corrupt stored receipt JSON: {e}"),
-                                Some(
-                                    json!({ "work_key": work_key, "attempt_ref": attempt.attempt_ref }),
-                                ),
-                            ));
-                        }
-                    },
-                    None => None,
+                attempt_ref,
+                revision,
+            }) => {
+                let data = json!({
+                    "work_key": work_key,
+                    "disposition": disposition.as_str(),
+                    "attempt_ref": attempt_ref,
+                    "revision": revision,
+                });
+                let msg = if disposition == WorkDisposition::Unknown {
+                    "Outcome unknown; inspect the original work for evidence.".to_owned()
+                } else {
+                    format!("Operation disposition is {}", disposition.as_str())
                 };
-                Some(IpcResponse::replayed_ok(
+                EarlyWorkOutcome::Respond(IpcResponse::uncertain(
                     disposition.as_str(),
-                    json!({
-                        "work_key": work_key,
-                        "attempt_ref": attempt.attempt_ref,
-                        "revision": attempt.intent_revision,
-                        "disposition": disposition.as_str(),
-                        "receipt": receipt,
-                        "acceptance_id": attempt.acceptance_id,
-                    }),
+                    msg,
+                    Some(data),
                 ))
             }
-            Ok(ExistingWorkCheck::Found {
-                disposition,
-                latest_attempt,
-            }) if matches!(
-                disposition,
-                WorkDisposition::Unknown | WorkDisposition::Disputed
-            ) =>
-            {
-                Some(self.response_for_disposition(
-                    work_key,
-                    disposition,
-                    latest_attempt.map(|b| *b),
-                ))
+            Err(e) => EarlyWorkOutcome::Respond(IpcResponse::uncertain("storage_error", e, None)),
+            Ok(FastWorkCheck::NotFound | FastWorkCheck::Other) => {
+                EarlyWorkOutcome::Continue(Some((binding_fp, prepared)))
             }
-            Err(e) => Some(IpcResponse::uncertain("storage_error", e, None)),
-            _ => None,
         }
     }
 

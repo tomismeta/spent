@@ -11,20 +11,23 @@ pub use server::inspect_custody_mode;
 
 use crate::binding::{LoadedCredential, credential_generation, load_credential};
 use crate::os::{
-    CanonicalRoot, euid, harden_process, now_unix_secs, write_stderr_event_nonblocking,
+    CanonicalRoot, euid, harden_process, now_unix_secs, open_dir_nofollow,
+    write_stderr_event_nonblocking,
 };
 use crate::policy_core::VerificationPurposeCore;
-use crate::route::{RotationMode, TargetConfig};
+use crate::route::{RotationMode, RouteConfig, TargetConfig, read_target_config_from_dir};
 use crate::storage::{AuthorityRow, AuthorityStore, LifecycleState};
 use crate::traffic::{RequestActivity, TrafficGateState};
-use crate::transport::{DestinationPolicy, parse_destination_policy};
+use crate::transport::{DestinationPolicy, SharedHttpTransport, parse_destination_policy};
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
+use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use ureq::http::header::{HeaderName, HeaderValue};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrainOutcome {
@@ -53,10 +56,68 @@ pub struct CustodyReport {
     pub notes: Vec<String>,
 }
 
+pub(super) struct CompiledRoute {
+    pub(super) config: Arc<RouteConfig>,
+    pub(super) snapshot_json: Arc<str>,
+    pub(super) assertions: Vec<(String, Value)>,
+}
+
+pub(super) struct DaemonRuntimeCache {
+    pub(super) authority_uuid: String,
+    pub(super) root_dir: Arc<File>,
+    pub(super) checkpoint_due: Arc<AtomicBool>,
+    pub(super) http: SharedHttpTransport,
+    pub(super) static_headers: Vec<(HeaderName, HeaderValue)>,
+    pub(super) routes: HashMap<String, CompiledRoute>,
+}
+
+impl DaemonRuntimeCache {
+    pub(super) fn build(
+        config: &TargetConfig,
+        policy: &DestinationPolicy,
+        root_dir: Arc<File>,
+        checkpoint_due: Arc<AtomicBool>,
+        authority_uuid: &str,
+    ) -> Result<Self, String> {
+        let mut static_headers = Vec::with_capacity(config.target.headers.len());
+        for (k, v) in &config.target.headers {
+            let name = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|_| "invalid static header name".to_owned())?;
+            let val =
+                HeaderValue::from_str(v).map_err(|_| "invalid static header value".to_owned())?;
+            static_headers.push((name, val));
+        }
+        let mut routes = HashMap::with_capacity(config.routes.len());
+        for (name, route) in &config.routes {
+            let snapshot_json: Arc<str> = serde_json::to_string(route)
+                .map_err(|e| format!("route snapshot encode: {e}"))?
+                .into();
+            let assertions = route.compile_assertions()?;
+            routes.insert(
+                name.clone(),
+                CompiledRoute {
+                    config: Arc::new(route.clone()),
+                    snapshot_json,
+                    assertions,
+                },
+            );
+        }
+        let http = SharedHttpTransport::new(policy, config.target.limits.request_timeout_ms);
+        Ok(Self {
+            authority_uuid: authority_uuid.to_owned(),
+            root_dir,
+            checkpoint_due,
+            http,
+            static_headers,
+            routes,
+        })
+    }
+}
+
 pub struct TargetDaemon {
     pub canonical: CanonicalRoot,
     pub(crate) config: TargetConfig,
-    pub(crate) policy: DestinationPolicy,
+    pub(super) runtime_cache: DaemonRuntimeCache,
     pub custody: CustodyMode,
     pub controller_uid: u32,
     pub recovered_orphans: u64,
@@ -64,12 +125,15 @@ pub struct TargetDaemon {
     next_traffic_seq: AtomicU64,
     active_agent_connections: AtomicUsize,
     active_admin_connections: AtomicUsize,
+    pending_lifecycle_events_count: AtomicUsize,
+    pub(super) pinned_binding_fp: OnceLock<String>,
     drain_signal_name: OnceLock<&'static str>,
     drain_deadline: OnceLock<Instant>,
     pub(super) notify_shutdown_lock: Mutex<()>,
     stderr_emit_lock: Mutex<bool>,
     state: Mutex<DaemonInner>,
     attempt_condvar: Condvar,
+    pub(super) sender_threads: Arc<(Mutex<HashSet<String>>, Condvar)>,
 }
 
 pub(super) struct BindingProbe {
@@ -86,13 +150,13 @@ pub(super) struct DaemonInner {
     pub(super) binding_epoch: u64,
     pub(super) binding_probe: Option<BindingProbe>,
     pub(super) next_probe_ticket: u64,
+    pub(super) persisted_clock_discontinuity: Option<String>,
     pub(super) traffic: TrafficGateState,
     pub(super) activity: RequestActivity,
     pub(super) active_senders: HashMap<String, String>,
     pub(super) active_reconciliations: HashSet<String>,
     pub(super) failed_evidence_attempts: HashSet<String>,
     pub(super) storage_fault: Option<String>,
-    pub(super) ops_since_maint: u64,
     pub(super) lifecycle_events_enabled: bool,
     pub(super) last_committed_lifecycle: LifecycleState,
     pub(super) pending_lifecycle_events: VecDeque<LifecycleState>,
@@ -118,8 +182,10 @@ impl TargetDaemon {
     ) -> Result<Arc<Self>, String> {
         harden_process().map_err(|e| format!("process hardening failed: {e}"))?;
 
-        let raw_cfg = fs::read_to_string(canonical.path.join("target.toml"))
-            .map_err(|e| format!("cannot read target.toml: {e}"))?;
+        let root_dir = open_dir_nofollow(&canonical.path)
+            .map_err(|e| format!("cannot open root dir {}: {e}", canonical.path.display()))?;
+        let raw_cfg = read_target_config_from_dir(&root_dir)?;
+        drop(root_dir);
         let config = TargetConfig::parse_str(&raw_cfg)?;
         let policy = parse_destination_policy(config.target.loopback_relay.as_deref())?;
         let (mut store, orphans) = AuthorityStore::open_existing(&canonical.path, anchor_base)?;
@@ -163,10 +229,22 @@ impl TargetDaemon {
             config.target.auth.credential_file.as_deref(),
         );
         let initial_lifecycle = auth.lifecycle;
+        let runtime_cache = DaemonRuntimeCache::build(
+            &config,
+            &policy,
+            store.root_dir_arc(),
+            store.checkpoint_due_flag(),
+            &auth.authority_uuid,
+        )?;
+        let pinned_binding_fp = OnceLock::new();
+        if let Some(bfp) = auth.binding_fp {
+            let _ = pinned_binding_fp.set(bfp);
+        }
+        let persisted_clock_discontinuity = auth.clock_discontinuity;
         Ok(Arc::new(Self {
             canonical,
             config,
-            policy,
+            runtime_cache,
             custody: custody_report.mode,
             controller_uid: euid(),
             recovered_orphans: orphans,
@@ -174,6 +252,8 @@ impl TargetDaemon {
             next_traffic_seq: AtomicU64::new(auth.breaker.last_applied_start_seq.saturating_add(1)),
             active_agent_connections: AtomicUsize::new(0),
             active_admin_connections: AtomicUsize::new(0),
+            pending_lifecycle_events_count: AtomicUsize::new(0),
+            pinned_binding_fp,
             drain_signal_name: OnceLock::new(),
             drain_deadline: OnceLock::new(),
             notify_shutdown_lock: Mutex::new(()),
@@ -185,18 +265,19 @@ impl TargetDaemon {
                 binding_epoch: 1,
                 binding_probe: None,
                 next_probe_ticket: 0,
+                persisted_clock_discontinuity,
                 traffic,
                 activity: RequestActivity::new(now_unix),
                 active_senders: HashMap::new(),
                 active_reconciliations: HashSet::new(),
                 failed_evidence_attempts: HashSet::new(),
                 storage_fault: None,
-                ops_since_maint: 0,
                 lifecycle_events_enabled: false,
                 last_committed_lifecycle: initial_lifecycle,
                 pending_lifecycle_events: VecDeque::new(),
             }),
             attempt_condvar: Condvar::new(),
+            sender_threads: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
         }))
     }
 
@@ -284,27 +365,48 @@ impl TargetDaemon {
     }
 
     pub(super) fn wait_for_drain(&self, deadline: Instant) -> DrainOutcome {
-        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let drained = inner.active_senders.is_empty()
-                && inner.active_reconciliations.is_empty()
-                && inner.binding_probe.is_none()
-                && self.active_agent_connections.load(Ordering::Acquire) == 0
-                && self.active_admin_connections.load(Ordering::Acquire) == 0;
-            if drained {
-                return DrainOutcome::Complete;
+        {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let drained = inner.active_senders.is_empty()
+                    && inner.active_reconciliations.is_empty()
+                    && inner.binding_probe.is_none()
+                    && self.active_agent_connections.load(Ordering::Acquire) == 0
+                    && self.active_admin_connections.load(Ordering::Acquire) == 0;
+                if drained {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return DrainOutcome::GraceExpired;
+                }
+                let rem = deadline.saturating_duration_since(now);
+                let (guard, _) = self
+                    .attempt_condvar
+                    .wait_timeout(inner, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                inner = guard;
             }
+        }
+        let mut threads = self
+            .sender_threads
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while !threads.is_empty() {
             let now = Instant::now();
             if now >= deadline {
                 return DrainOutcome::GraceExpired;
             }
             let rem = deadline.saturating_duration_since(now);
             let (guard, _) = self
-                .attempt_condvar
-                .wait_timeout(inner, rem)
+                .sender_threads
+                .1
+                .wait_timeout(threads, rem)
                 .unwrap_or_else(|e| e.into_inner());
-            inner = guard;
+            threads = guard;
         }
+        DrainOutcome::Complete
     }
 
     pub(super) fn set_lifecycle_committed(
@@ -321,6 +423,8 @@ impl TargetDaemon {
     pub(super) fn note_committed_lifecycle(&self, inner: &mut DaemonInner, state: LifecycleState) {
         if inner.lifecycle_events_enabled && inner.last_committed_lifecycle != state {
             inner.pending_lifecycle_events.push_back(state);
+            self.pending_lifecycle_events_count
+                .fetch_add(1, Ordering::Release);
         }
         inner.last_committed_lifecycle = state;
     }
@@ -339,6 +443,8 @@ impl TargetDaemon {
             inner.last_committed_lifecycle = lc;
             inner.lifecycle_events_enabled = true;
             inner.pending_lifecycle_events.clear();
+            self.pending_lifecycle_events_count
+                .store(0, Ordering::Release);
             (lc, rd)
         };
         write_stderr_event_nonblocking(&format!(
@@ -348,6 +454,9 @@ impl TargetDaemon {
     }
 
     pub(super) fn flush_lifecycle_event(&self) {
+        if self.pending_lifecycle_events_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let _emit_guard = self
             .stderr_emit_lock
             .lock()
@@ -356,11 +465,16 @@ impl TargetDaemon {
             let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
             inner.pending_lifecycle_events.drain(..).collect()
         };
+        let emitted = events.len();
         for st in events {
             write_stderr_event_nonblocking(&format!(
                 "spent event=lifecycle state={}\n",
                 st.as_str()
             ));
+        }
+        if emitted > 0 {
+            self.pending_lifecycle_events_count
+                .fetch_sub(emitted, Ordering::AcqRel);
         }
     }
 
@@ -394,6 +508,7 @@ mod tests {
     use crate::ipc::AdminRequest;
     use crate::os::{canonicalize_root_and_check_sockets, random_uuid_v4};
     use rusqlite::Connection;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
@@ -629,10 +744,18 @@ mod tests {
         let cred = load_credential(store.root_dir(), &config).unwrap();
         let auth = store.load_authority().unwrap();
         let now_unix = now_unix_secs();
+        let runtime_cache = DaemonRuntimeCache::build(
+            &config,
+            &DestinationPolicy::LoopbackRelay(addr),
+            store.root_dir_arc(),
+            store.checkpoint_due_flag(),
+            &auth.authority_uuid,
+        )
+        .unwrap();
         let daemon = Arc::new(TargetDaemon {
             canonical: canon.clone(),
             config,
-            policy: DestinationPolicy::LoopbackRelay(addr),
+            runtime_cache,
             custody: CustodyMode::SingleUid,
             controller_uid: euid(),
             recovered_orphans: 0,
@@ -640,6 +763,8 @@ mod tests {
             next_traffic_seq: AtomicU64::new(1),
             active_agent_connections: AtomicUsize::new(0),
             active_admin_connections: AtomicUsize::new(0),
+            pending_lifecycle_events_count: AtomicUsize::new(0),
+            pinned_binding_fp: OnceLock::new(),
             drain_signal_name: OnceLock::new(),
             drain_deadline: OnceLock::new(),
             notify_shutdown_lock: Mutex::new(()),
@@ -651,6 +776,7 @@ mod tests {
                 binding_epoch: 1,
                 binding_probe: None,
                 next_probe_ticket: 0,
+                persisted_clock_discontinuity: auth.clock_discontinuity,
                 traffic: TrafficGateState::from_persisted(
                     auth.breaker,
                     auth.server_not_before_unix,
@@ -664,12 +790,12 @@ mod tests {
                 active_reconciliations: HashSet::new(),
                 failed_evidence_attempts: HashSet::new(),
                 storage_fault: None,
-                ops_since_maint: 0,
                 lifecycle_events_enabled: false,
                 last_committed_lifecycle: LifecycleState::Unbound,
                 pending_lifecycle_events: VecDeque::new(),
             }),
             attempt_condvar: Condvar::new(),
+            sender_threads: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
         });
 
         daemon.verify_binding_live(true).unwrap();
@@ -949,10 +1075,18 @@ mod tests {
         let cred = load_credential(store.root_dir(), &config).unwrap();
         let auth = store.load_authority().unwrap();
         let now_unix = now_unix_secs();
+        let runtime_cache = DaemonRuntimeCache::build(
+            &config,
+            &DestinationPolicy::LoopbackRelay(addr),
+            store.root_dir_arc(),
+            store.checkpoint_due_flag(),
+            &auth.authority_uuid,
+        )
+        .unwrap();
         let daemon = Arc::new(TargetDaemon {
             canonical: canon,
             config,
-            policy: DestinationPolicy::LoopbackRelay(addr),
+            runtime_cache,
             custody: CustodyMode::SingleUid,
             controller_uid: euid(),
             recovered_orphans: 0,
@@ -960,6 +1094,8 @@ mod tests {
             next_traffic_seq: AtomicU64::new(1),
             active_agent_connections: AtomicUsize::new(0),
             active_admin_connections: AtomicUsize::new(0),
+            pending_lifecycle_events_count: AtomicUsize::new(0),
+            pinned_binding_fp: OnceLock::new(),
             drain_signal_name: OnceLock::new(),
             drain_deadline: OnceLock::new(),
             notify_shutdown_lock: Mutex::new(()),
@@ -971,6 +1107,7 @@ mod tests {
                 binding_epoch: 1,
                 binding_probe: None,
                 next_probe_ticket: 0,
+                persisted_clock_discontinuity: auth.clock_discontinuity,
                 traffic: TrafficGateState::from_persisted(
                     auth.breaker,
                     auth.server_not_before_unix,
@@ -984,12 +1121,12 @@ mod tests {
                 active_reconciliations: HashSet::new(),
                 failed_evidence_attempts: HashSet::new(),
                 storage_fault: None,
-                ops_since_maint: 0,
                 lifecycle_events_enabled: false,
                 last_committed_lifecycle: LifecycleState::Unbound,
                 pending_lifecycle_events: VecDeque::new(),
             }),
             attempt_condvar: Condvar::new(),
+            sender_threads: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
         });
 
         daemon.verify_binding_live(true).unwrap();
@@ -1110,6 +1247,15 @@ mod tests {
         assert_eq!(big.status, "response_too_large");
         assert_eq!(big.next, NextAction::FixInput);
         assert_eq!(big.data.unwrap()["http_status"], 200);
+
+        let ce = TargetDaemon::read_transport_failure(
+            TransportFault::UnsupportedContentEncoding,
+            Some(200),
+        );
+        assert_eq!(ce.exit_code, 3);
+        assert_eq!(ce.status, "unsupported_content_encoding");
+        assert_eq!(ce.next, NextAction::OperatorRequired);
+        assert_eq!(ce.data.unwrap()["http_status"], 200);
 
         for op_fault in [
             TransportFault::DestinationBlocked,
@@ -1273,10 +1419,18 @@ mod tests {
         let cred1 = load_credential(store1.root_dir(), &cfg1).unwrap();
         let auth1 = store1.load_authority().unwrap();
         let now_u = now_unix_secs();
+        let runtime_cache1 = DaemonRuntimeCache::build(
+            &cfg1,
+            &DestinationPolicy::LoopbackRelay(addr1),
+            store1.root_dir_arc(),
+            store1.checkpoint_due_flag(),
+            &auth1.authority_uuid,
+        )
+        .unwrap();
         let d1 = Arc::new(TargetDaemon {
             canonical: canon1,
             config: cfg1,
-            policy: DestinationPolicy::LoopbackRelay(addr1),
+            runtime_cache: runtime_cache1,
             custody: CustodyMode::SingleUid,
             controller_uid: euid(),
             recovered_orphans: 0,
@@ -1284,6 +1438,8 @@ mod tests {
             next_traffic_seq: AtomicU64::new(1),
             active_agent_connections: AtomicUsize::new(0),
             active_admin_connections: AtomicUsize::new(0),
+            pending_lifecycle_events_count: AtomicUsize::new(0),
+            pinned_binding_fp: OnceLock::new(),
             drain_signal_name: OnceLock::new(),
             drain_deadline: OnceLock::new(),
             notify_shutdown_lock: Mutex::new(()),
@@ -1295,6 +1451,7 @@ mod tests {
                 binding_epoch: 1,
                 binding_probe: None,
                 next_probe_ticket: 0,
+                persisted_clock_discontinuity: auth1.clock_discontinuity,
                 traffic: TrafficGateState::from_persisted(
                     auth1.breaker,
                     auth1.server_not_before_unix,
@@ -1308,12 +1465,12 @@ mod tests {
                 active_reconciliations: HashSet::new(),
                 failed_evidence_attempts: HashSet::new(),
                 storage_fault: None,
-                ops_since_maint: 0,
                 lifecycle_events_enabled: false,
                 last_committed_lifecycle: LifecycleState::Unbound,
                 pending_lifecycle_events: VecDeque::new(),
             }),
             attempt_condvar: Condvar::new(),
+            sender_threads: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
         });
         d1.verify_binding_live(true).unwrap();
         assert_eq!(
@@ -1581,10 +1738,18 @@ view = "compact"
         let (store2, _) = AuthorityStore::open_existing(&canon2.path, Some(&anchor2)).unwrap();
         let cred2 = load_credential(store2.root_dir(), &cfg2).unwrap();
         let auth2 = store2.load_authority().unwrap();
+        let runtime_cache2 = DaemonRuntimeCache::build(
+            &cfg2,
+            &DestinationPolicy::LoopbackRelay(addr2),
+            store2.root_dir_arc(),
+            store2.checkpoint_due_flag(),
+            &auth2.authority_uuid,
+        )
+        .unwrap();
         let d2 = Arc::new(TargetDaemon {
             canonical: canon2,
             config: cfg2,
-            policy: DestinationPolicy::LoopbackRelay(addr2),
+            runtime_cache: runtime_cache2,
             custody: CustodyMode::SingleUid,
             controller_uid: euid(),
             recovered_orphans: 0,
@@ -1592,6 +1757,8 @@ view = "compact"
             next_traffic_seq: AtomicU64::new(1),
             active_agent_connections: AtomicUsize::new(0),
             active_admin_connections: AtomicUsize::new(0),
+            pending_lifecycle_events_count: AtomicUsize::new(0),
+            pinned_binding_fp: OnceLock::new(),
             drain_signal_name: OnceLock::new(),
             drain_deadline: OnceLock::new(),
             notify_shutdown_lock: Mutex::new(()),
@@ -1603,6 +1770,7 @@ view = "compact"
                 binding_epoch: 1,
                 binding_probe: None,
                 next_probe_ticket: 0,
+                persisted_clock_discontinuity: auth2.clock_discontinuity,
                 traffic: TrafficGateState::from_persisted(
                     auth2.breaker,
                     auth2.server_not_before_unix,
@@ -1616,12 +1784,12 @@ view = "compact"
                 active_reconciliations: HashSet::new(),
                 failed_evidence_attempts: HashSet::new(),
                 storage_fault: None,
-                ops_since_maint: 0,
                 lifecycle_events_enabled: false,
                 last_committed_lifecycle: LifecycleState::Unbound,
                 pending_lifecycle_events: VecDeque::new(),
             }),
             attempt_condvar: Condvar::new(),
+            sender_threads: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
         });
 
         d2.verify_binding_live(true).unwrap();
@@ -2067,10 +2235,18 @@ receipt_pointer = "/id"
                 None
             };
             let now_u = now_unix_secs();
+            let runtime_cache = DaemonRuntimeCache::build(
+                &cfg,
+                &DestinationPolicy::LoopbackRelay(addr),
+                store.root_dir_arc(),
+                store.checkpoint_due_flag(),
+                &auth.authority_uuid,
+            )
+            .unwrap();
             let d = Arc::new(TargetDaemon {
                 canonical: canon,
                 config: cfg,
-                policy: DestinationPolicy::LoopbackRelay(addr),
+                runtime_cache,
                 custody: CustodyMode::SingleUid,
                 controller_uid: euid(),
                 recovered_orphans: 0,
@@ -2080,6 +2256,8 @@ receipt_pointer = "/id"
                 ),
                 active_agent_connections: AtomicUsize::new(0),
                 active_admin_connections: AtomicUsize::new(0),
+                pending_lifecycle_events_count: AtomicUsize::new(0),
+                pinned_binding_fp: OnceLock::new(),
                 drain_signal_name: OnceLock::new(),
                 drain_deadline: OnceLock::new(),
                 notify_shutdown_lock: Mutex::new(()),
@@ -2091,6 +2269,7 @@ receipt_pointer = "/id"
                     binding_epoch: 1,
                     binding_probe: None,
                     next_probe_ticket: 0,
+                    persisted_clock_discontinuity: auth.clock_discontinuity,
                     traffic: TrafficGateState::from_persisted(
                         auth.breaker,
                         auth.server_not_before_unix,
@@ -2104,12 +2283,12 @@ receipt_pointer = "/id"
                     active_reconciliations: HashSet::new(),
                     failed_evidence_attempts: HashSet::new(),
                     storage_fault: None,
-                    ops_since_maint: 0,
                     lifecycle_events_enabled: false,
                     last_committed_lifecycle: LifecycleState::Unbound,
                     pending_lifecycle_events: VecDeque::new(),
                 }),
                 attempt_condvar: Condvar::new(),
+                sender_threads: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
             });
             d.run_startup_binding_verify();
             d
@@ -2641,10 +2820,18 @@ receipt_pointer = "/id"
                 None
             };
             let now_u = now_unix_secs();
+            let runtime_cache = DaemonRuntimeCache::build(
+                &cfg,
+                &DestinationPolicy::LoopbackRelay(addr),
+                store.root_dir_arc(),
+                store.checkpoint_due_flag(),
+                &auth.authority_uuid,
+            )
+            .unwrap();
             let d = Arc::new(TargetDaemon {
                 canonical: canon,
                 config: cfg,
-                policy: DestinationPolicy::LoopbackRelay(addr),
+                runtime_cache,
                 custody: CustodyMode::SingleUid,
                 controller_uid: euid(),
                 recovered_orphans: 0,
@@ -2652,6 +2839,8 @@ receipt_pointer = "/id"
                 next_traffic_seq: AtomicU64::new(1),
                 active_agent_connections: AtomicUsize::new(0),
                 active_admin_connections: AtomicUsize::new(0),
+                pending_lifecycle_events_count: AtomicUsize::new(0),
+                pinned_binding_fp: OnceLock::new(),
                 drain_signal_name: OnceLock::new(),
                 drain_deadline: OnceLock::new(),
                 notify_shutdown_lock: Mutex::new(()),
@@ -2663,6 +2852,7 @@ receipt_pointer = "/id"
                     binding_epoch: 1,
                     binding_probe: None,
                     next_probe_ticket: 0,
+                    persisted_clock_discontinuity: auth.clock_discontinuity,
                     traffic: TrafficGateState::from_persisted(
                         auth.breaker,
                         auth.server_not_before_unix,
@@ -2676,12 +2866,12 @@ receipt_pointer = "/id"
                     active_reconciliations: HashSet::new(),
                     failed_evidence_attempts: HashSet::new(),
                     storage_fault: None,
-                    ops_since_maint: 0,
                     lifecycle_events_enabled: false,
                     last_committed_lifecycle: LifecycleState::Unbound,
                     pending_lifecycle_events: VecDeque::new(),
                 }),
                 attempt_condvar: Condvar::new(),
+                sender_threads: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
             });
             d.run_startup_binding_verify();
             d
@@ -3233,6 +3423,183 @@ response = "json"
             );
         }
         drop(daemon);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clean_reads_skip_sqlite_writes_while_outage_persists_across_reopen() {
+        use crate::ipc::AgentRequest;
+        use serde_json::json;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let id = random_uuid_v4().unwrap();
+        let base = PathBuf::from(format!("/tmp/spent-read-nowrite-{}", &id[..8]));
+        let root = base.join("r");
+        let anchor = base.join("a");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let fail_reads = Arc::new(AtomicBool::new(false));
+        let fail_c = Arc::clone(&fail_reads);
+
+        let srv = thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let line = req.lines().next().unwrap_or("");
+                        let resp = if line.starts_with("GET /me ") {
+                            let body = r#"{"account":"acct-fast"}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if fail_c.load(Ordering::Acquire) {
+                            let body = r#"{"error":"upstream_down"}"#;
+                            format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            let body = r#"{"item":"ok"}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cfg = format!(
+            r#"
+schema = 1
+
+[target]
+origin = "https://api.example.test"
+loopback_relay = "http://{addr}"
+identity_path = "/me"
+identity_pointer = "/account"
+
+[routes.get_item]
+kind = "read"
+method = "GET"
+path = "/items/{{id}}"
+path_params = {{ id = "safe_segment" }}
+success_statuses = [200]
+response = "json"
+safe_read = true
+"#
+        );
+        fs::write(root.join("target.toml"), &cfg).unwrap();
+        let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+        let store = AuthorityStore::init(
+            &canon.path,
+            "https://api.example.test",
+            "unbound",
+            Some(&anchor),
+        )
+        .unwrap();
+        drop(store);
+
+        let daemon = TargetDaemon::open(canon.clone(), Some(&anchor)).unwrap();
+        let resumed = daemon.handle_admin_request(euid(), AdminRequest::Resume);
+        assert_eq!(resumed.exit_code, 0);
+
+        let observer = Connection::open(root.join("effects.sqlite3")).unwrap();
+        let data_ver_before: i64 = observer
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+
+        for i in 0..20 {
+            let r = daemon.handle_agent_request(
+                euid(),
+                AgentRequest::Call {
+                    route: "get_item".into(),
+                    work_key: None,
+                    params_json: format!(r#"{{"id":"item-{i}"}}"#),
+                    wait_secs: 0,
+                },
+            );
+            assert_eq!(r.exit_code, 0, "clean read {i} failed: {r:?}");
+            assert_eq!(r.data.unwrap()["body"]["item"], json!("ok"));
+        }
+
+        let data_ver_after_clean: i64 = observer
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(data_ver_before, data_ver_after_clean);
+
+        fail_reads.store(true, Ordering::Release);
+        let err_r = daemon.handle_agent_request(
+            euid(),
+            AgentRequest::Call {
+                route: "get_item".into(),
+                work_key: None,
+                params_json: r#"{"id":"err"}"#.into(),
+                wait_secs: 0,
+            },
+        );
+        assert_ne!(err_r.exit_code, 0);
+
+        let data_ver_after_err: i64 = observer
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(data_ver_after_clean, data_ver_after_err);
+
+        let breaker_json: String = observer
+            .query_row("SELECT breaker_json FROM authority WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let breaker_val: Value = serde_json::from_str(&breaker_json).unwrap();
+        assert_eq!(breaker_val["strikes"].as_u64(), Some(1));
+
+        drop(daemon);
+
+        let reopened = TargetDaemon::open_local(canon, Some(&anchor)).unwrap();
+        {
+            let inner = reopened.state.lock().unwrap();
+            assert_eq!(inner.traffic.breaker.strikes, 1);
+        }
+        let data_ver_before_recover: i64 = observer
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        reopened.run_startup_binding_verify();
+        let data_ver_after_recover: i64 = observer
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(data_ver_before_recover, data_ver_after_recover);
+        let recovered_breaker_json: String = observer
+            .query_row("SELECT breaker_json FROM authority WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let recovered_val: Value = serde_json::from_str(&recovered_breaker_json).unwrap();
+        assert_eq!(recovered_val["strikes"].as_u64(), Some(0));
+
+        drop(observer);
+        drop(reopened);
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
         let _ = fs::remove_dir_all(&base);
     }
 }

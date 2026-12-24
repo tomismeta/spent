@@ -5,6 +5,7 @@ use crate::json_strict::{
     SecretGuard, canonical_json, decode_strict_object, fingerprint_u64, json_pointer, sha256_hex,
     sha256_hex_parts,
 };
+use crate::os::openat_nofollow_rdonly_nonblock;
 use crate::policy_core::{
     AuthSchemeCore, AuthSelectionDecision, BodyEncodingCore, select_auth_transport,
 };
@@ -13,11 +14,37 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::Read;
 use ureq::http::Uri;
 use ureq::http::header::{HeaderName, HeaderValue};
 
 pub const TARGET_SCHEMA_VERSION: u32 = 1;
 pub const MAX_STATIC_NESTING_DEPTH: usize = 4;
+pub const MAX_TARGET_CONFIG_BYTES: usize = 1024 * 1024;
+
+pub fn read_target_config_from_dir(root_dir: &File) -> Result<String, String> {
+    let file = openat_nofollow_rdonly_nonblock(root_dir, OsStr::new("target.toml"))
+        .map_err(|e| format!("cannot open target.toml: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("cannot stat target.toml: {e}"))?
+        .is_file()
+    {
+        return Err("target.toml must be a regular file".into());
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_TARGET_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read target.toml: {e}"))?;
+    if buf.len() > MAX_TARGET_CONFIG_BYTES {
+        return Err(format!(
+            "target.toml exceeds {MAX_TARGET_CONFIG_BYTES} bytes"
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| "target.toml must be valid UTF-8".to_owned())
+}
 
 pub(crate) const RFC3986_UNRESERVED_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -982,14 +1009,22 @@ impl RouteConfig {
         })
     }
 
-    pub fn prepare_request(
+    pub fn compile_assertions(&self) -> Result<Vec<(String, Value)>, String> {
+        let mut out = Vec::with_capacity(self.assert_json.len());
+        for (ptr, expected_toml) in &self.assert_json {
+            out.push((ptr.clone(), toml_value_to_json(expected_toml)?));
+        }
+        Ok(out)
+    }
+
+    pub fn prepare_from_resolved(
         &self,
         route_name: &str,
         binding_fp: &str,
         target_headers: &BTreeMap<String, String>,
-        raw_params_json: &[u8],
+        resolved: ResolvedRequest,
+        snapshot_json: Option<&str>,
     ) -> Result<PreparedRequest, String> {
-        let resolved = self.resolve_request(raw_params_json)?;
         let canonical_body = canonical_json(resolved.body.as_ref().unwrap_or(&Value::Null));
 
         let mut intent_obj = Map::new();
@@ -1019,8 +1054,12 @@ impl RouteConfig {
         } else {
             sha256_hex(canonical_intent.as_bytes())
         };
-        let route_snapshot_json =
-            serde_json::to_string(self).map_err(|e| format!("route snapshot encode: {e}"))?;
+        let route_snapshot_json = match snapshot_json {
+            Some(s) => s.to_owned(),
+            None => {
+                serde_json::to_string(self).map_err(|e| format!("route snapshot encode: {e}"))?
+            }
+        };
 
         Ok(PreparedRequest {
             route_name: route_name.to_owned(),
@@ -1034,11 +1073,23 @@ impl RouteConfig {
         })
     }
 
-    pub fn validate_read_response(
+    pub fn prepare_request(
+        &self,
+        route_name: &str,
+        binding_fp: &str,
+        target_headers: &BTreeMap<String, String>,
+        raw_params_json: &[u8],
+    ) -> Result<PreparedRequest, String> {
+        let resolved = self.resolve_request(raw_params_json)?;
+        self.prepare_from_resolved(route_name, binding_fp, target_headers, resolved, None)
+    }
+
+    pub fn validate_read_response_with_assertions(
         &self,
         status: u16,
         body: &[u8],
         guard: Option<SecretGuard<'_>>,
+        assertions: &[(String, Value)],
     ) -> Result<Option<Value>, String> {
         if !self.success_statuses.contains(&status) {
             return Err(format!("unexpected HTTP status {status}"));
@@ -1053,17 +1104,26 @@ impl RouteConfig {
             ResponseKind::Json => {
                 let value = crate::json_strict::decode_strict(body, guard)
                     .map_err(|e| format!("invalid upstream JSON: {e}"))?;
-                for (ptr, expected_toml) in &self.assert_json {
-                    let expected = toml_value_to_json(expected_toml)?;
+                for (ptr, expected) in assertions {
                     let actual = json_pointer(&value, ptr)
                         .ok_or_else(|| format!("missing required response assertion {ptr}"))?;
-                    if actual != &expected {
+                    if actual != expected {
                         return Err(format!("response assertion failed at {ptr}"));
                     }
                 }
                 Ok(Some(value))
             }
         }
+    }
+
+    pub fn validate_read_response(
+        &self,
+        status: u16,
+        body: &[u8],
+        guard: Option<SecretGuard<'_>>,
+    ) -> Result<Option<Value>, String> {
+        let assertions = self.compile_assertions()?;
+        self.validate_read_response_with_assertions(status, body, guard, &assertions)
     }
 
     pub fn validate_success_response(
@@ -1113,6 +1173,8 @@ fn is_reserved_static_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("proxy-authorization")
         || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("accept-encoding")
         || name.eq_ignore_ascii_case("host")
         || name.eq_ignore_ascii_case("content-length")
         || name.eq_ignore_ascii_case("transfer-encoding")
@@ -1154,6 +1216,8 @@ fn validate_auth_config(auth: &AuthConfig, loopback_relay: bool) -> Result<(), S
                 return Err(format!("invalid target.auth.header: {header:?}"));
             }
             if header.eq_ignore_ascii_case("host")
+                || header.eq_ignore_ascii_case("connection")
+                || header.eq_ignore_ascii_case("accept-encoding")
                 || header.eq_ignore_ascii_case("content-length")
                 || header.eq_ignore_ascii_case("transfer-encoding")
                 || header.eq_ignore_ascii_case("content-type")
@@ -1279,6 +1343,8 @@ fn validate_custom_header_name(
         return Err(format!("invalid {label}: {header:?}"));
     }
     if header.eq_ignore_ascii_case("authorization")
+        || header.eq_ignore_ascii_case("connection")
+        || header.eq_ignore_ascii_case("accept-encoding")
         || header.eq_ignore_ascii_case("host")
         || header.eq_ignore_ascii_case("content-length")
         || header.eq_ignore_ascii_case("transfer-encoding")
@@ -2126,6 +2192,13 @@ view = "compact+v1"
             &format!(
                 "schema = 1\n[target]\norigin = \"https://api.example.com\"\nidentity_path = \"/me\"\nidentity_pointer = \"/id\"\n[target.auth]\nrotation_mode = \"verify_on_change\"\n{base_r}"
             ),
+            &format!(
+                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.headers]\nAccept-Encoding = \"gzip\"\n{base_r}"
+            ),
+            &format!(
+                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nheader = \"Accept-Encoding\"\n{base_r}"
+            ),
+            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\ncorrelation_header = \"Accept-Encoding\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
         ] {
             assert!(
                 TargetConfig::parse_str(bad_cfg).is_err(),

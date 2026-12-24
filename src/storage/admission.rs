@@ -147,9 +147,6 @@ impl AuthorityStore {
         let auth = self
             .verify_continuity()
             .map_err(AdmissionError::PreCommit)?;
-        let free_bytes = available_bytes(&self.root_path).map_err(|e| {
-            AdmissionError::PreCommit(format!("statvfs free disk check failed: {e}"))
-        })?;
 
         let tx = self
             .conn
@@ -231,6 +228,10 @@ impl AuthorityStore {
                 retry_after_secs: 1,
             });
         }
+
+        let free_bytes = available_bytes(&self.root_path).map_err(|e| {
+            AdmissionError::PreCommit(format!("statvfs free disk check failed: {e}"))
+        })?;
 
         if let Some((status, detail, retry_after_secs)) = check_target_admission_gates(
             &tx,
@@ -334,6 +335,7 @@ impl AuthorityStore {
             attempt_ref: attempt_ref.clone(),
             message,
         })?;
+        self.note_write_committed();
 
         let attempt = AttemptRecord {
             attempt_ref,
@@ -557,6 +559,7 @@ impl AuthorityStore {
             attempt_ref: Some(attempt_ref.clone()),
             message,
         })?;
+        self.note_write_committed();
 
         let attempt = AttemptRecord {
             attempt_ref,

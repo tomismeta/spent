@@ -3,12 +3,12 @@
 use crate::binding::LoadedCredential;
 use crate::daemon::{DaemonInner, TargetDaemon};
 use crate::os::now_unix_secs;
-use crate::storage::{AuthorityRow, LifecycleState};
+use crate::storage::{AuthorityGateRow, AuthorityRow, LifecycleState};
 use crate::traffic::{
     ActivityCategory, BreakerEvent, apply_breaker_event, apply_oversized_response_breaker,
     claim_probe, classify_http_response, deterministic_stagger, release_probe,
 };
-use crate::transport::{HttpRequestSpec, TransportFault, TransportResult, execute_single_send};
+use crate::transport::{HttpRequestSpec, TransportFault, TransportResult};
 use std::sync::atomic::Ordering;
 use ureq::http::header::{HeaderName, HeaderValue};
 
@@ -36,14 +36,9 @@ impl TargetDaemon {
         idempotency_key: Option<(&str, &str)>,
         correlation: Option<(&str, &str)>,
     ) -> Result<Vec<(HeaderName, HeaderValue)>, String> {
-        let mut out = Vec::new();
-        for (k, v) in &self.config.target.headers {
-            let name = HeaderName::from_bytes(k.as_bytes())
-                .map_err(|_| "invalid static header name".to_owned())?;
-            let val =
-                HeaderValue::from_str(v).map_err(|_| "invalid static header value".to_owned())?;
-            out.push((name, val));
-        }
+        let extra = usize::from(idempotency_key.is_some()) + usize::from(correlation.is_some());
+        let mut out = Vec::with_capacity(self.runtime_cache.static_headers.len() + extra);
+        out.extend(self.runtime_cache.static_headers.iter().cloned());
         if let Some((hk, hv)) = idempotency_key {
             let name = HeaderName::from_bytes(hk.as_bytes())
                 .map_err(|_| "invalid idempotency header name".to_owned())?;
@@ -120,6 +115,26 @@ impl TargetDaemon {
         Ok(())
     }
 
+    pub(super) fn ensure_origin_matches_pinned_gate(
+        &self,
+        inner: &mut DaemonInner,
+    ) -> Result<AuthorityGateRow, String> {
+        let gate = inner.store.load_authority_gate()?;
+        if gate.target_origin != self.config.target.origin {
+            inner.binding_verified_this_boot = false;
+            inner.binding_epoch = inner.binding_epoch.wrapping_add(1);
+            if let Err(pe) = self.set_lifecycle_committed(
+                inner,
+                LifecycleState::Paused,
+                Some("target_origin_drift_detected"),
+            ) {
+                self.latch_fault(inner, format!("origin_drift_pause_persist_failed:{pe}"));
+            }
+            return Err("target_origin_drift_detected".into());
+        }
+        Ok(gate)
+    }
+
     pub(super) fn ensure_origin_matches_pinned(
         &self,
         inner: &mut DaemonInner,
@@ -154,14 +169,12 @@ impl TargetDaemon {
             end_mono,
         } = ctx;
 
-        let auth_uuid = match inner.store.load_authority() {
-            Ok(a) => a.authority_uuid,
-            Err(e) => {
-                self.latch_fault(inner, format!("traffic_authority_read_failed:{e}"));
-                return;
-            }
-        };
-        let stagger = deterministic_stagger(&auth_uuid, seq, crate::traffic::MAX_STAGGER_SECONDS);
+        let prev_breaker = inner.traffic.breaker;
+        let stagger = deterministic_stagger(
+            &self.runtime_cache.authority_uuid,
+            seq,
+            crate::traffic::MAX_STAGGER_SECONDS,
+        );
 
         let persist_obs = match transport_res {
             TransportResult::Response(resp) => {
@@ -211,7 +224,10 @@ impl TargetDaemon {
                     inner.activity.record_restricted(category);
                     inner.traffic.record_restriction(restr, end_unix, end_mono);
                 }
-                if *fault == TransportFault::ResponseTooLarge {
+                if matches!(
+                    *fault,
+                    TransportFault::ResponseTooLarge | TransportFault::UnsupportedContentEncoding
+                ) {
                     inner.traffic.breaker = apply_oversized_response_breaker(
                         inner.traffic.breaker,
                         probe_owner,
@@ -263,14 +279,25 @@ impl TargetDaemon {
         };
 
         if let Some(restriction) = persist_obs {
-            let breaker_copy = inner.traffic.breaker;
-            let clock_disc = inner.traffic.clock_discontinuity.clone();
-            if let Err(e) = inner.store.persist_traffic_state(
-                &breaker_copy,
-                restriction.as_ref(),
-                clock_disc.as_deref(),
-            ) {
-                self.latch_fault(inner, format!("traffic_persist_failed:{e}"));
+            let next_breaker = inner.traffic.breaker;
+            let breaker_semantic_changed = next_breaker.state != prev_breaker.state
+                || next_breaker.strikes != prev_breaker.strikes
+                || next_breaker.last_failure_ms != prev_breaker.last_failure_ms
+                || next_breaker.until_ms != prev_breaker.until_ms
+                || next_breaker.owner != prev_breaker.owner;
+            let clock_disc_changed = inner.traffic.clock_discontinuity.is_some()
+                && inner.traffic.clock_discontinuity != inner.persisted_clock_discontinuity;
+            if breaker_semantic_changed || restriction.is_some() || clock_disc_changed {
+                let clock_disc = inner.traffic.clock_discontinuity.clone();
+                if let Err(e) = inner.store.persist_traffic_state(
+                    &next_breaker,
+                    restriction.as_ref(),
+                    clock_disc.as_deref(),
+                ) {
+                    self.latch_fault(inner, format!("traffic_persist_failed:{e}"));
+                } else if clock_disc.is_some() {
+                    inner.persisted_clock_discontinuity = clock_disc;
+                }
             }
         }
     }
@@ -371,7 +398,7 @@ impl TargetDaemon {
             inner.activity.record_wire_attempt(category);
         }
 
-        let transport_res = execute_single_send(&self.policy, req);
+        let transport_res = self.runtime_cache.http.execute_single_send(req);
 
         let end_unix = now_unix_secs();
         let end_mono = self.mono_ms();

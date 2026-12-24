@@ -170,6 +170,24 @@ pub enum ExistingWorkCheck {
     },
 }
 
+pub(crate) enum FastWorkCheck {
+    NotFound,
+    Conflict(String),
+    Settled {
+        disposition: WorkDisposition,
+        attempt_ref: String,
+        revision: u32,
+        receipt: Option<Value>,
+        acceptance_id: Option<String>,
+    },
+    UncertainOrDisputed {
+        disposition: WorkDisposition,
+        attempt_ref: Option<String>,
+        revision: Option<u32>,
+    },
+    Other,
+}
+
 impl AuthorityStore {
     pub fn load_attempt_by_ref(&self, attempt_ref: &str) -> Result<Option<AttemptRecord>, String> {
         let tx = self
@@ -271,6 +289,168 @@ impl AuthorityStore {
         })
     }
 
+    pub(crate) fn inspect_existing_work_fast(
+        &self,
+        work_key: &str,
+        route_name: &str,
+        binding_fp: &str,
+        intent_digest: &str,
+        limits: &TargetLimits,
+        failed_evidence_attempts: &HashSet<String>,
+    ) -> Result<FastWorkCheck, String> {
+        let mut work_stmt = self
+            .conn
+            .prepare(
+                "SELECT work_id, route_name, binding_fp, intent_digest, current_revision, revisions_used
+                 FROM works WHERE work_key = ?1",
+            )
+            .map_err(|e| format!("prepare existing work check: {e}"))?;
+        let row: Option<(String, String, String, String, u32, u32)> = work_stmt
+            .query_row(params![work_key], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .optional()
+            .map_err(|e| format!("existing work check: {e}"))?;
+        let Some((work_id, rname, bfp, idig, cur_rev, revs_used)) = row else {
+            return Ok(FastWorkCheck::NotFound);
+        };
+        if rname != route_name || bfp != binding_fp || idig != intent_digest {
+            return Ok(FastWorkCheck::Conflict(format!(
+                "work_key '{work_key}' already bound to route '{rname}' with different binding or intent; inspect the original work before changing intent"
+            )));
+        }
+
+        let mut att_stmt = self
+            .conn
+            .prepare(
+                "SELECT attempt_ref, intent_revision, dispatch_seq, state, receipt_json, acceptance_id, nonexec_id
+                 FROM attempts WHERE work_id = ?1 ORDER BY dispatch_seq ASC",
+            )
+            .map_err(|e| format!("prepare fast attempts query: {e}"))?;
+        let mut rows = att_stmt
+            .query(params![work_id])
+            .map_err(|e| format!("fast attempts query: {e}"))?;
+
+        let mut summary = empty_work_summary(
+            true,
+            revs_used,
+            limits.max_attempts_per_work,
+            limits.max_revisions_per_work,
+            limits.max_local_aborts_per_revision,
+        );
+        let mut last_attempt: Option<(String, u32)> = None;
+        let mut last_accepted: Option<(String, u32, Option<Value>, Option<String>)> = None;
+        let mut last_dispatched: Option<(String, u32, Option<Value>, Option<String>)> = None;
+
+        while let Some(r) = rows
+            .next()
+            .map_err(|e| format!("fast attempts next: {e}"))?
+        {
+            let attempt_ref: String = r.get(0).map_err(|e| format!("fast attempts ref: {e}"))?;
+            let intent_revision: u32 = r.get(1).map_err(|e| format!("fast attempts rev: {e}"))?;
+            let seq: i64 = r.get(2).map_err(|e| format!("fast attempts seq: {e}"))?;
+            if seq < 0 {
+                return Err(format!("negative dispatch_seq: {seq}"));
+            }
+            let state: String = r.get(3).map_err(|e| format!("fast attempts state: {e}"))?;
+            let mut kind = AttemptStateKind::parse(&state)?;
+            let receipt_raw: Option<String> = r
+                .get(4)
+                .map_err(|e| format!("fast attempts receipt: {e}"))?;
+            let receipt_val = match receipt_raw.as_deref() {
+                Some(raw) => Some(
+                    serde_json::from_str::<Value>(raw)
+                        .map_err(|e| format!("corrupt receipt_json: {e}"))?,
+                ),
+                None => None,
+            };
+            let acceptance_id: Option<String> = r
+                .get(5)
+                .map_err(|e| format!("fast attempts acceptance_id: {e}"))?;
+            let nonexec_id: Option<String> = r
+                .get(6)
+                .map_err(|e| format!("fast attempts nonexec_id: {e}"))?;
+            if kind == AttemptStateKind::Accepted
+                && acceptance_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err("accepted attempt missing acceptance_id".into());
+            }
+            if kind == AttemptStateKind::NotExecuted
+                && nonexec_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err("not_executed attempt missing nonexec_id".into());
+            }
+            if kind == AttemptStateKind::Admitted && failed_evidence_attempts.contains(&attempt_ref)
+            {
+                kind = AttemptStateKind::Unknown;
+            }
+            summary = fold_attempt_into_summary(summary, cur_rev, intent_revision, kind);
+            last_attempt = Some((attempt_ref.clone(), intent_revision));
+            match kind {
+                AttemptStateKind::Accepted => {
+                    last_accepted =
+                        Some((attempt_ref, intent_revision, receipt_val, acceptance_id));
+                }
+                AttemptStateKind::DispatchedUnverified => {
+                    last_dispatched =
+                        Some((attempt_ref, intent_revision, receipt_val, acceptance_id));
+                }
+                _ => {}
+            }
+        }
+
+        let disposition = evaluate_work_disposition(summary);
+        match disposition {
+            WorkDisposition::Accepted => {
+                if let Some((attempt_ref, revision, receipt, acceptance_id)) = last_accepted {
+                    Ok(FastWorkCheck::Settled {
+                        disposition,
+                        attempt_ref,
+                        revision,
+                        receipt,
+                        acceptance_id,
+                    })
+                } else {
+                    Ok(FastWorkCheck::Other)
+                }
+            }
+            WorkDisposition::DispatchedUnverified => {
+                if let Some((attempt_ref, revision, receipt, acceptance_id)) =
+                    last_accepted.or(last_dispatched)
+                {
+                    Ok(FastWorkCheck::Settled {
+                        disposition,
+                        attempt_ref,
+                        revision,
+                        receipt,
+                        acceptance_id,
+                    })
+                } else {
+                    Ok(FastWorkCheck::Other)
+                }
+            }
+            WorkDisposition::Unknown | WorkDisposition::Disputed => {
+                let (attempt_ref, revision) = match last_attempt {
+                    Some((aref, rev)) => (Some(aref), Some(rev)),
+                    None => (None, None),
+                };
+                Ok(FastWorkCheck::UncertainOrDisputed {
+                    disposition,
+                    attempt_ref,
+                    revision,
+                })
+            }
+            _ => Ok(FastWorkCheck::Other),
+        }
+    }
+
     pub fn inspect_work_agent(
         &self,
         work_key: &str,
@@ -279,14 +459,17 @@ impl AuthorityStore {
         limits: &TargetLimits,
         failed_evidence_attempts: &HashSet<String>,
     ) -> Result<Option<AgentWorkView>, String> {
-        let row: Option<(String, String, u32, u32, u32)> = self
+        let mut work_stmt = self
             .conn
-            .query_row(
+            .prepare(
                 "SELECT work_id, route_name, current_revision, revisions_used, caller_uid
                  FROM works WHERE work_key = ?1",
-                params![work_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
+            .map_err(|e| format!("prepare inspect work query: {e}"))?;
+        let row: Option<(String, String, u32, u32, u32)> = work_stmt
+            .query_row(params![work_key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
             .optional()
             .map_err(|e| format!("inspect work query: {e}"))?;
         let Some((work_id, route_name, current_revision, revisions_used, caller_uid)) = row else {
@@ -295,24 +478,113 @@ impl AuthorityStore {
         if !viewer_is_admin && caller_uid != viewer_uid {
             return Ok(None);
         }
-        let tx = self
+        let mut att_stmt = self
             .conn
-            .unchecked_transaction()
-            .map_err(|e| format!("inspect txn: {e}"))?;
-        let attempts = load_attempts_tx(&tx, &work_id, work_key, &route_name)?;
-        let summary = summarize_work_with_faults(
+            .prepare(
+                "SELECT attempt_ref, intent_revision, dispatch_seq, state, receipt_json,
+                        acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix
+                 FROM attempts WHERE work_id = ?1 ORDER BY dispatch_seq ASC",
+            )
+            .map_err(|e| format!("prepare inspect attempts query: {e}"))?;
+        let mut rows = att_stmt
+            .query(params![work_id])
+            .map_err(|e| format!("inspect attempts query: {e}"))?;
+
+        let mut summary = empty_work_summary(
             true,
-            current_revision,
             revisions_used,
-            &attempts,
-            limits,
-            failed_evidence_attempts,
-        )?;
+            limits.max_attempts_per_work,
+            limits.max_revisions_per_work,
+            limits.max_local_aborts_per_revision,
+        );
+        let mut views = Vec::new();
+        while let Some(r) = rows
+            .next()
+            .map_err(|e| format!("inspect attempts next: {e}"))?
+        {
+            let attempt_ref: String = r.get(0).map_err(|e| format!("inspect attempts ref: {e}"))?;
+            let intent_revision: u32 =
+                r.get(1).map_err(|e| format!("inspect attempts rev: {e}"))?;
+            let seq: i64 = r.get(2).map_err(|e| format!("inspect attempts seq: {e}"))?;
+            if seq < 0 {
+                return Err(format!("negative dispatch_seq: {seq}"));
+            }
+            let raw_state: String = r
+                .get(3)
+                .map_err(|e| format!("inspect attempts state: {e}"))?;
+            let mut kind = AttemptStateKind::parse(&raw_state)?;
+            let receipt_raw: Option<String> = r
+                .get(4)
+                .map_err(|e| format!("inspect attempts receipt: {e}"))?;
+            let receipt = match receipt_raw.as_deref() {
+                Some(s) => Some(
+                    serde_json::from_str::<Value>(s)
+                        .map_err(|e| format!("corrupt receipt_json for '{attempt_ref}': {e}"))?,
+                ),
+                None => None,
+            };
+            let raw_acceptance_id: Option<String> = r
+                .get(5)
+                .map_err(|e| format!("inspect attempts acceptance_id: {e}"))?;
+            let raw_nonexec_id: Option<String> = r
+                .get(6)
+                .map_err(|e| format!("inspect attempts nonexec_id: {e}"))?;
+            if kind == AttemptStateKind::Accepted
+                && raw_acceptance_id
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err("accepted attempt missing acceptance_id".into());
+            }
+            if kind == AttemptStateKind::NotExecuted
+                && raw_nonexec_id
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err("not_executed attempt missing nonexec_id".into());
+            }
+            let lookup_count: u32 = r
+                .get(7)
+                .map_err(|e| format!("inspect attempts lookup_count: {e}"))?;
+            let created_at_unix: i64 = r
+                .get(8)
+                .map_err(|e| format!("inspect attempts created_at: {e}"))?;
+            let updated_at_unix: i64 = r
+                .get(9)
+                .map_err(|e| format!("inspect attempts updated_at: {e}"))?;
+
+            let failed_admitted = kind == AttemptStateKind::Admitted
+                && failed_evidence_attempts.contains(&attempt_ref);
+            if failed_admitted {
+                kind = AttemptStateKind::Unknown;
+            }
+            summary = fold_attempt_into_summary(summary, current_revision, intent_revision, kind);
+            let (acceptance_id, acceptance_source) = match raw_acceptance_id.as_deref() {
+                Some(id) if id.starts_with("operator-attestation:") => {
+                    (None, Some("operator_attestation"))
+                }
+                Some(id) => (Some(id.to_owned()), None),
+                None => (None, None),
+            };
+            let state = if failed_admitted {
+                "unknown".to_owned()
+            } else {
+                raw_state
+            };
+            views.push(AttemptView {
+                attempt_ref,
+                revision: intent_revision,
+                state,
+                receipt,
+                acceptance_id,
+                acceptance_source,
+                lookup_count,
+                lookup_remaining: None,
+                created_at_unix,
+                updated_at_unix,
+            });
+        }
         let disposition = evaluate_work_disposition(summary);
-        let views = attempts
-            .iter()
-            .map(|a| AttemptView::try_from_record(a, failed_evidence_attempts))
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(AgentWorkView {
             work_key: work_key.to_owned(),
             route: route_name,
@@ -406,36 +678,6 @@ impl AuthorityStore {
     }
 }
 
-const LIST_PAGE_HEAD: &str = "WITH page AS MATERIALIZED (
-    SELECT work_id, work_key, route_name, current_revision, revisions_used, updated_at_unix
-    FROM works
-    WHERE ";
-
-const LIST_PAGE_TAIL: &str = "
-    ORDER BY updated_at_unix DESC, work_id ASC
-    LIMIT :limit
-)
-SELECT
-    w.work_id,
-    w.work_key,
-    w.route_name,
-    w.current_revision,
-    w.revisions_used,
-    w.updated_at_unix,
-    COUNT(a.attempt_ref),
-    COUNT(*) FILTER (WHERE a.state = 'disputed'),
-    COUNT(*) FILTER (WHERE a.state = 'admitted'),
-    COUNT(*) FILTER (WHERE a.state = 'unknown'),
-    COUNT(*) FILTER (WHERE a.state = 'accepted'),
-    COUNT(*) FILTER (WHERE a.state = 'dispatched_unverified'),
-    COUNT(*) FILTER (WHERE a.state = 'not_executed' AND a.intent_revision = w.current_revision),
-    COUNT(*) FILTER (WHERE a.state = 'aborted_local' AND a.intent_revision = w.current_revision),
-    COUNT(*) FILTER (WHERE a.state NOT IN ('admitted','aborted_local','unknown','dispatched_unverified','accepted','not_executed','disputed'))
-FROM page AS w
-LEFT JOIN attempts AS a ON a.work_id = w.work_id
-GROUP BY w.work_id
-ORDER BY w.updated_at_unix DESC, w.work_id ASC";
-
 type ListWorkRow = (
     String,
     String,
@@ -474,24 +716,6 @@ fn map_list_work_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ListWorkRow> {
     ))
 }
 
-const UNRESOLVED_PAGE_HEAD: &str = "WITH unresolved_ids AS (
-    SELECT DISTINCT work_id
-    FROM attempts
-    WHERE state = 'disputed'
-    UNION
-    SELECT DISTINCT a.work_id
-    FROM attempts AS a
-    WHERE a.state = 'unknown'
-      AND NOT EXISTS (
-          SELECT 1 FROM attempts AS b
-          WHERE b.work_id = a.work_id AND b.state = 'admitted'
-      )
-),
-page AS MATERIALIZED (
-    SELECT work_id, work_key, route_name, current_revision, revisions_used, updated_at_unix
-    FROM works
-    WHERE work_id IN (SELECT work_id FROM unresolved_ids) AND ";
-
 const FAILED_WORK_AGG_HEAD: &str = "SELECT
     w.work_id,
     w.work_key,
@@ -514,24 +738,301 @@ WHERE w.work_id = :wid AND ";
 
 const FAILED_WORK_AGG_TAIL: &str = " GROUP BY w.work_id";
 
-pub(crate) fn list_works_sql(viewer_is_admin: bool, has_route_filter: bool) -> String {
-    let pred = match (viewer_is_admin, has_route_filter) {
-        (true, false) => "updated_at_unix >= :since",
-        (true, true) => "route_name = :route AND updated_at_unix >= :since",
-        (false, false) => "caller_uid = :uid AND updated_at_unix >= :since",
-        (false, true) => "caller_uid = :uid AND route_name = :route AND updated_at_unix >= :since",
-    };
-    format!("{LIST_PAGE_HEAD}{pred}{LIST_PAGE_TAIL}")
+const LIST_WORKS_SQL_ADMIN_ALL: &str = "WITH page AS MATERIALIZED (
+    SELECT work_id, work_key, route_name, current_revision, revisions_used, updated_at_unix
+    FROM works
+    WHERE updated_at_unix >= :since
+    ORDER BY updated_at_unix DESC, work_id ASC
+    LIMIT :limit
+)
+SELECT
+    w.work_id,
+    w.work_key,
+    w.route_name,
+    w.current_revision,
+    w.revisions_used,
+    w.updated_at_unix,
+    COUNT(a.attempt_ref),
+    COUNT(*) FILTER (WHERE a.state = 'disputed'),
+    COUNT(*) FILTER (WHERE a.state = 'admitted'),
+    COUNT(*) FILTER (WHERE a.state = 'unknown'),
+    COUNT(*) FILTER (WHERE a.state = 'accepted'),
+    COUNT(*) FILTER (WHERE a.state = 'dispatched_unverified'),
+    COUNT(*) FILTER (WHERE a.state = 'not_executed' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state = 'aborted_local' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state NOT IN ('admitted','aborted_local','unknown','dispatched_unverified','accepted','not_executed','disputed'))
+FROM page AS w
+LEFT JOIN attempts AS a ON a.work_id = w.work_id
+GROUP BY w.work_id
+ORDER BY w.updated_at_unix DESC, w.work_id ASC";
+
+const LIST_WORKS_SQL_ADMIN_ROUTE: &str = "WITH page AS MATERIALIZED (
+    SELECT work_id, work_key, route_name, current_revision, revisions_used, updated_at_unix
+    FROM works
+    WHERE route_name = :route AND updated_at_unix >= :since
+    ORDER BY updated_at_unix DESC, work_id ASC
+    LIMIT :limit
+)
+SELECT
+    w.work_id,
+    w.work_key,
+    w.route_name,
+    w.current_revision,
+    w.revisions_used,
+    w.updated_at_unix,
+    COUNT(a.attempt_ref),
+    COUNT(*) FILTER (WHERE a.state = 'disputed'),
+    COUNT(*) FILTER (WHERE a.state = 'admitted'),
+    COUNT(*) FILTER (WHERE a.state = 'unknown'),
+    COUNT(*) FILTER (WHERE a.state = 'accepted'),
+    COUNT(*) FILTER (WHERE a.state = 'dispatched_unverified'),
+    COUNT(*) FILTER (WHERE a.state = 'not_executed' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state = 'aborted_local' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state NOT IN ('admitted','aborted_local','unknown','dispatched_unverified','accepted','not_executed','disputed'))
+FROM page AS w
+LEFT JOIN attempts AS a ON a.work_id = w.work_id
+GROUP BY w.work_id
+ORDER BY w.updated_at_unix DESC, w.work_id ASC";
+
+const LIST_WORKS_SQL_UID_ALL: &str = "WITH page AS MATERIALIZED (
+    SELECT work_id, work_key, route_name, current_revision, revisions_used, updated_at_unix
+    FROM works
+    WHERE caller_uid = :uid AND updated_at_unix >= :since
+    ORDER BY updated_at_unix DESC, work_id ASC
+    LIMIT :limit
+)
+SELECT
+    w.work_id,
+    w.work_key,
+    w.route_name,
+    w.current_revision,
+    w.revisions_used,
+    w.updated_at_unix,
+    COUNT(a.attempt_ref),
+    COUNT(*) FILTER (WHERE a.state = 'disputed'),
+    COUNT(*) FILTER (WHERE a.state = 'admitted'),
+    COUNT(*) FILTER (WHERE a.state = 'unknown'),
+    COUNT(*) FILTER (WHERE a.state = 'accepted'),
+    COUNT(*) FILTER (WHERE a.state = 'dispatched_unverified'),
+    COUNT(*) FILTER (WHERE a.state = 'not_executed' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state = 'aborted_local' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state NOT IN ('admitted','aborted_local','unknown','dispatched_unverified','accepted','not_executed','disputed'))
+FROM page AS w
+LEFT JOIN attempts AS a ON a.work_id = w.work_id
+GROUP BY w.work_id
+ORDER BY w.updated_at_unix DESC, w.work_id ASC";
+
+const LIST_WORKS_SQL_UID_ROUTE: &str = "WITH page AS MATERIALIZED (
+    SELECT work_id, work_key, route_name, current_revision, revisions_used, updated_at_unix
+    FROM works
+    WHERE caller_uid = :uid AND route_name = :route AND updated_at_unix >= :since
+    ORDER BY updated_at_unix DESC, work_id ASC
+    LIMIT :limit
+)
+SELECT
+    w.work_id,
+    w.work_key,
+    w.route_name,
+    w.current_revision,
+    w.revisions_used,
+    w.updated_at_unix,
+    COUNT(a.attempt_ref),
+    COUNT(*) FILTER (WHERE a.state = 'disputed'),
+    COUNT(*) FILTER (WHERE a.state = 'admitted'),
+    COUNT(*) FILTER (WHERE a.state = 'unknown'),
+    COUNT(*) FILTER (WHERE a.state = 'accepted'),
+    COUNT(*) FILTER (WHERE a.state = 'dispatched_unverified'),
+    COUNT(*) FILTER (WHERE a.state = 'not_executed' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state = 'aborted_local' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state NOT IN ('admitted','aborted_local','unknown','dispatched_unverified','accepted','not_executed','disputed'))
+FROM page AS w
+LEFT JOIN attempts AS a ON a.work_id = w.work_id
+GROUP BY w.work_id
+ORDER BY w.updated_at_unix DESC, w.work_id ASC";
+
+const LIST_UNRESOLVED_SQL_ADMIN_ALL: &str = "WITH unresolved_ids AS (
+    SELECT DISTINCT work_id
+    FROM attempts
+    WHERE state = 'disputed'
+    UNION
+    SELECT DISTINCT a.work_id
+    FROM attempts AS a
+    WHERE a.state = 'unknown'
+      AND NOT EXISTS (
+          SELECT 1 FROM attempts AS b
+          WHERE b.work_id = a.work_id AND b.state = 'admitted'
+      )
+),
+page AS MATERIALIZED (
+    SELECT work_id, work_key, route_name, current_revision, revisions_used, updated_at_unix
+    FROM works
+    WHERE work_id IN (SELECT work_id FROM unresolved_ids) AND updated_at_unix >= :since
+    ORDER BY updated_at_unix DESC, work_id ASC
+    LIMIT :limit
+)
+SELECT
+    w.work_id,
+    w.work_key,
+    w.route_name,
+    w.current_revision,
+    w.revisions_used,
+    w.updated_at_unix,
+    COUNT(a.attempt_ref),
+    COUNT(*) FILTER (WHERE a.state = 'disputed'),
+    COUNT(*) FILTER (WHERE a.state = 'admitted'),
+    COUNT(*) FILTER (WHERE a.state = 'unknown'),
+    COUNT(*) FILTER (WHERE a.state = 'accepted'),
+    COUNT(*) FILTER (WHERE a.state = 'dispatched_unverified'),
+    COUNT(*) FILTER (WHERE a.state = 'not_executed' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state = 'aborted_local' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state NOT IN ('admitted','aborted_local','unknown','dispatched_unverified','accepted','not_executed','disputed'))
+FROM page AS w
+LEFT JOIN attempts AS a ON a.work_id = w.work_id
+GROUP BY w.work_id
+ORDER BY w.updated_at_unix DESC, w.work_id ASC";
+
+const LIST_UNRESOLVED_SQL_ADMIN_ROUTE: &str = "WITH unresolved_ids AS (
+    SELECT DISTINCT work_id
+    FROM attempts
+    WHERE state = 'disputed'
+    UNION
+    SELECT DISTINCT a.work_id
+    FROM attempts AS a
+    WHERE a.state = 'unknown'
+      AND NOT EXISTS (
+          SELECT 1 FROM attempts AS b
+          WHERE b.work_id = a.work_id AND b.state = 'admitted'
+      )
+),
+page AS MATERIALIZED (
+    SELECT work_id, work_key, route_name, current_revision, revisions_used, updated_at_unix
+    FROM works
+    WHERE work_id IN (SELECT work_id FROM unresolved_ids) AND route_name = :route AND updated_at_unix >= :since
+    ORDER BY updated_at_unix DESC, work_id ASC
+    LIMIT :limit
+)
+SELECT
+    w.work_id,
+    w.work_key,
+    w.route_name,
+    w.current_revision,
+    w.revisions_used,
+    w.updated_at_unix,
+    COUNT(a.attempt_ref),
+    COUNT(*) FILTER (WHERE a.state = 'disputed'),
+    COUNT(*) FILTER (WHERE a.state = 'admitted'),
+    COUNT(*) FILTER (WHERE a.state = 'unknown'),
+    COUNT(*) FILTER (WHERE a.state = 'accepted'),
+    COUNT(*) FILTER (WHERE a.state = 'dispatched_unverified'),
+    COUNT(*) FILTER (WHERE a.state = 'not_executed' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state = 'aborted_local' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state NOT IN ('admitted','aborted_local','unknown','dispatched_unverified','accepted','not_executed','disputed'))
+FROM page AS w
+LEFT JOIN attempts AS a ON a.work_id = w.work_id
+GROUP BY w.work_id
+ORDER BY w.updated_at_unix DESC, w.work_id ASC";
+
+const LIST_UNRESOLVED_SQL_UID_ALL: &str = "WITH unresolved_ids AS (
+    SELECT DISTINCT work_id
+    FROM attempts
+    WHERE state = 'disputed'
+    UNION
+    SELECT DISTINCT a.work_id
+    FROM attempts AS a
+    WHERE a.state = 'unknown'
+      AND NOT EXISTS (
+          SELECT 1 FROM attempts AS b
+          WHERE b.work_id = a.work_id AND b.state = 'admitted'
+      )
+),
+page AS MATERIALIZED (
+    SELECT work_id, work_key, route_name, current_revision, revisions_used, updated_at_unix
+    FROM works
+    WHERE work_id IN (SELECT work_id FROM unresolved_ids) AND caller_uid = :uid AND updated_at_unix >= :since
+    ORDER BY updated_at_unix DESC, work_id ASC
+    LIMIT :limit
+)
+SELECT
+    w.work_id,
+    w.work_key,
+    w.route_name,
+    w.current_revision,
+    w.revisions_used,
+    w.updated_at_unix,
+    COUNT(a.attempt_ref),
+    COUNT(*) FILTER (WHERE a.state = 'disputed'),
+    COUNT(*) FILTER (WHERE a.state = 'admitted'),
+    COUNT(*) FILTER (WHERE a.state = 'unknown'),
+    COUNT(*) FILTER (WHERE a.state = 'accepted'),
+    COUNT(*) FILTER (WHERE a.state = 'dispatched_unverified'),
+    COUNT(*) FILTER (WHERE a.state = 'not_executed' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state = 'aborted_local' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state NOT IN ('admitted','aborted_local','unknown','dispatched_unverified','accepted','not_executed','disputed'))
+FROM page AS w
+LEFT JOIN attempts AS a ON a.work_id = w.work_id
+GROUP BY w.work_id
+ORDER BY w.updated_at_unix DESC, w.work_id ASC";
+
+const LIST_UNRESOLVED_SQL_UID_ROUTE: &str = "WITH unresolved_ids AS (
+    SELECT DISTINCT work_id
+    FROM attempts
+    WHERE state = 'disputed'
+    UNION
+    SELECT DISTINCT a.work_id
+    FROM attempts AS a
+    WHERE a.state = 'unknown'
+      AND NOT EXISTS (
+          SELECT 1 FROM attempts AS b
+          WHERE b.work_id = a.work_id AND b.state = 'admitted'
+      )
+),
+page AS MATERIALIZED (
+    SELECT work_id, work_key, route_name, current_revision, revisions_used, updated_at_unix
+    FROM works
+    WHERE work_id IN (SELECT work_id FROM unresolved_ids) AND caller_uid = :uid AND route_name = :route AND updated_at_unix >= :since
+    ORDER BY updated_at_unix DESC, work_id ASC
+    LIMIT :limit
+)
+SELECT
+    w.work_id,
+    w.work_key,
+    w.route_name,
+    w.current_revision,
+    w.revisions_used,
+    w.updated_at_unix,
+    COUNT(a.attempt_ref),
+    COUNT(*) FILTER (WHERE a.state = 'disputed'),
+    COUNT(*) FILTER (WHERE a.state = 'admitted'),
+    COUNT(*) FILTER (WHERE a.state = 'unknown'),
+    COUNT(*) FILTER (WHERE a.state = 'accepted'),
+    COUNT(*) FILTER (WHERE a.state = 'dispatched_unverified'),
+    COUNT(*) FILTER (WHERE a.state = 'not_executed' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state = 'aborted_local' AND a.intent_revision = w.current_revision),
+    COUNT(*) FILTER (WHERE a.state NOT IN ('admitted','aborted_local','unknown','dispatched_unverified','accepted','not_executed','disputed'))
+FROM page AS w
+LEFT JOIN attempts AS a ON a.work_id = w.work_id
+GROUP BY w.work_id
+ORDER BY w.updated_at_unix DESC, w.work_id ASC";
+
+pub(crate) fn list_works_sql(viewer_is_admin: bool, has_route_filter: bool) -> &'static str {
+    match (viewer_is_admin, has_route_filter) {
+        (true, false) => LIST_WORKS_SQL_ADMIN_ALL,
+        (true, true) => LIST_WORKS_SQL_ADMIN_ROUTE,
+        (false, false) => LIST_WORKS_SQL_UID_ALL,
+        (false, true) => LIST_WORKS_SQL_UID_ROUTE,
+    }
 }
 
-pub(crate) fn list_unresolved_works_sql(viewer_is_admin: bool, has_route_filter: bool) -> String {
-    let pred = match (viewer_is_admin, has_route_filter) {
-        (true, false) => "updated_at_unix >= :since",
-        (true, true) => "route_name = :route AND updated_at_unix >= :since",
-        (false, false) => "caller_uid = :uid AND updated_at_unix >= :since",
-        (false, true) => "caller_uid = :uid AND route_name = :route AND updated_at_unix >= :since",
-    };
-    format!("{UNRESOLVED_PAGE_HEAD}{pred}{LIST_PAGE_TAIL}")
+pub(crate) fn list_unresolved_works_sql(
+    viewer_is_admin: bool,
+    has_route_filter: bool,
+) -> &'static str {
+    match (viewer_is_admin, has_route_filter) {
+        (true, false) => LIST_UNRESOLVED_SQL_ADMIN_ALL,
+        (true, true) => LIST_UNRESOLVED_SQL_ADMIN_ROUTE,
+        (false, false) => LIST_UNRESOLVED_SQL_UID_ALL,
+        (false, true) => LIST_UNRESOLVED_SQL_UID_ROUTE,
+    }
 }
 
 fn single_work_list_sql(viewer_is_admin: bool, has_route_filter: bool) -> String {
@@ -588,7 +1089,7 @@ impl AuthorityStore {
         };
         let mut stmt = self
             .conn
-            .prepare(&sql)
+            .prepare(sql)
             .map_err(|e| format!("list works prepare: {e}"))?;
 
         let mut rows: Vec<ListWorkRow> = match (viewer_is_admin, route_filter) {

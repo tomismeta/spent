@@ -9,11 +9,13 @@ use crate::ipc::{
 };
 use crate::json_strict::canonical_json;
 use crate::os::{
-    StopSignals, canonicalize_root_and_check_sockets, euid, open_dir_nofollow,
-    openat_nofollow_rdonly_nonblock, signal_name, write_stderr_event_nonblocking,
+    StopSignals, canonicalize_root_and_check_sockets, euid, open_dir_nofollow, signal_name,
+    write_stderr_event_nonblocking,
 };
 use crate::policy_core::plan_mutation_entity;
-use crate::route::{AuthScheme, BodyEncoding, RouteKind, TargetConfig};
+use crate::route::{
+    AuthScheme, BodyEncoding, RouteKind, TargetConfig, read_target_config_from_dir,
+};
 use crate::service::{
     DEFAULT_SYSTEMD_WITNESS_DIR, render_launchd_plist, render_systemd_unit,
     render_systemd_user_unit,
@@ -21,13 +23,10 @@ use crate::service::{
 use crate::storage::AuthorityStore;
 use serde_json::{Value, json};
 use std::env;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-const MAX_PREVIEW_CONFIG_BYTES: usize = 1024 * 1024;
 
 fn emit_json(resp: &IpcResponse) -> u8 {
     println!("{}", serde_json::to_string(resp).unwrap_or_default());
@@ -380,9 +379,13 @@ fn cmd_init(root: &Path) -> u8 {
         Ok(c) => c,
         Err(e) => return emit_local_error("invalid_root", e.to_string()),
     };
-    let raw_cfg = match fs::read_to_string(canonical.path.join("target.toml")) {
+    let root_dir = match open_dir_nofollow(&canonical.path) {
+        Ok(d) => d,
+        Err(e) => return emit_local_error("invalid_root", format!("cannot open root dir: {e}")),
+    };
+    let raw_cfg = match read_target_config_from_dir(&root_dir) {
         Ok(s) => s,
-        Err(e) => return emit_local_error("config_error", format!("cannot read target.toml: {e}")),
+        Err(e) => return emit_local_error("config_error", e),
     };
     let cfg = match TargetConfig::parse_str(&raw_cfg) {
         Ok(c) => c,
@@ -416,17 +419,17 @@ fn cmd_check(root: &Path) -> u8 {
         Ok(c) => c,
         Err(e) => return emit_local_error("invalid_root", e.to_string()),
     };
-    let raw_cfg = match fs::read_to_string(canonical.path.join("target.toml")) {
+    let root_dir = match open_dir_nofollow(&canonical.path) {
+        Ok(d) => d,
+        Err(e) => return emit_local_error("invalid_root", format!("cannot open root dir: {e}")),
+    };
+    let raw_cfg = match read_target_config_from_dir(&root_dir) {
         Ok(s) => s,
-        Err(e) => return emit_local_error("config_error", format!("cannot read target.toml: {e}")),
+        Err(e) => return emit_local_error("config_error", e),
     };
     let cfg = match TargetConfig::parse_str(&raw_cfg) {
         Ok(c) => c,
         Err(e) => return emit_local_error("config_error", e),
-    };
-    let root_dir = match open_dir_nofollow(&canonical.path) {
-        Ok(d) => d,
-        Err(e) => return emit_local_error("invalid_root", format!("cannot open root dir: {e}")),
     };
     let (cred_status, loaded_source) = if let Some(ref sc) = cfg.target.auth.systemd_credential {
         match load_credential(&root_dir, &cfg) {
@@ -799,27 +802,7 @@ fn load_preview_config(root: &Path) -> Result<TargetConfig, (&'static str, Strin
         .map_err(|e| ("invalid_root", format!("cannot resolve root: {e}")))?;
     let dir = open_dir_nofollow(&canonical)
         .map_err(|e| ("invalid_root", format!("cannot open root dir: {e}")))?;
-    let file = openat_nofollow_rdonly_nonblock(&dir, OsStr::new("target.toml"))
-        .map_err(|e| ("config_error", format!("cannot open target.toml: {e}")))?;
-    if !file
-        .metadata()
-        .map_err(|e| ("config_error", format!("cannot stat target.toml: {e}")))?
-        .is_file()
-    {
-        return Err(("config_error", "target.toml must be a regular file".into()));
-    }
-    let mut buf = Vec::new();
-    file.take(MAX_PREVIEW_CONFIG_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| ("config_error", format!("cannot read target.toml: {e}")))?;
-    if buf.len() > MAX_PREVIEW_CONFIG_BYTES {
-        return Err((
-            "config_error",
-            format!("target.toml exceeds {MAX_PREVIEW_CONFIG_BYTES} bytes"),
-        ));
-    }
-    let raw = String::from_utf8(buf)
-        .map_err(|_| ("config_error", "target.toml must be valid UTF-8".to_owned()))?;
+    let raw = read_target_config_from_dir(&dir).map_err(|e| ("config_error", e))?;
     TargetConfig::parse_str(&raw).map_err(|e| ("config_error", e))
 }
 

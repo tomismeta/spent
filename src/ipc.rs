@@ -394,31 +394,14 @@ impl Drop for NonBlockingGuard<'_> {
     }
 }
 
-pub fn read_exact_until(
+pub(crate) fn read_exact_nb(
     stream: &mut UnixStream,
     dst: &mut [u8],
     deadline: Instant,
 ) -> Result<(), FrameError> {
-    let nb = NonBlockingGuard::enter(stream)?;
     let mut offset = 0;
     while offset < dst.len() {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(FrameError::Timeout);
-        };
-        if rem.is_zero() {
-            return Err(FrameError::Timeout);
-        }
-        let rem_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
-        if !poll_fd_ready(nb.0.as_fd(), false, rem_ms).map_err(FrameError::Io)? {
-            if Instant::now() >= deadline {
-                return Err(FrameError::Timeout);
-            }
-            continue;
-        }
-        if Instant::now() >= deadline {
-            return Err(FrameError::Timeout);
-        }
-        match nb.0.read(&mut dst[offset..]) {
+        match stream.read(&mut dst[offset..]) {
             Ok(0) => return Err(FrameError::Closed),
             Ok(n) => {
                 offset += n;
@@ -433,10 +416,18 @@ pub fn read_exact_until(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                if Instant::now() >= deadline {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(FrameError::Timeout);
+                };
+                if rem.is_zero() {
                     return Err(FrameError::Timeout);
                 }
-                continue;
+                let rem_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+                if !poll_fd_ready(stream.as_fd(), false, rem_ms).map_err(FrameError::Io)?
+                    && Instant::now() >= deadline
+                {
+                    return Err(FrameError::Timeout);
+                }
             }
             Err(e) => return Err(FrameError::Io(e)),
         }
@@ -444,31 +435,14 @@ pub fn read_exact_until(
     Ok(())
 }
 
-pub fn write_all_until(
+pub(crate) fn write_all_nb(
     stream: &mut UnixStream,
     src: &[u8],
     deadline: Instant,
 ) -> Result<(), FrameError> {
-    let nb = NonBlockingGuard::enter(stream)?;
     let mut offset = 0;
     while offset < src.len() {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(FrameError::Timeout);
-        };
-        if rem.is_zero() {
-            return Err(FrameError::Timeout);
-        }
-        let rem_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
-        if !poll_fd_ready(nb.0.as_fd(), true, rem_ms).map_err(FrameError::Io)? {
-            if Instant::now() >= deadline {
-                return Err(FrameError::Timeout);
-            }
-            continue;
-        }
-        if Instant::now() >= deadline {
-            return Err(FrameError::Timeout);
-        }
-        match nb.0.write(&src[offset..]) {
+        match stream.write(&src[offset..]) {
             Ok(0) => return Err(FrameError::Closed),
             Ok(n) => {
                 offset += n;
@@ -483,15 +457,56 @@ pub fn write_all_until(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                if Instant::now() >= deadline {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(FrameError::Timeout);
+                };
+                if rem.is_zero() {
                     return Err(FrameError::Timeout);
                 }
-                continue;
+                let rem_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+                if !poll_fd_ready(stream.as_fd(), true, rem_ms).map_err(FrameError::Io)?
+                    && Instant::now() >= deadline
+                {
+                    return Err(FrameError::Timeout);
+                }
             }
             Err(e) => return Err(FrameError::Io(e)),
         }
     }
     Ok(())
+}
+
+pub fn read_exact_until(
+    stream: &mut UnixStream,
+    dst: &mut [u8],
+    deadline: Instant,
+) -> Result<(), FrameError> {
+    if Instant::now() >= deadline {
+        return Err(FrameError::Timeout);
+    }
+    let nb = NonBlockingGuard::enter(stream)?;
+    read_exact_nb(nb.0, dst, deadline)
+}
+
+pub fn write_all_until(
+    stream: &mut UnixStream,
+    src: &[u8],
+    deadline: Instant,
+) -> Result<(), FrameError> {
+    if Instant::now() >= deadline {
+        return Err(FrameError::Timeout);
+    }
+    let nb = NonBlockingGuard::enter(stream)?;
+    write_all_nb(nb.0, src, deadline)
+}
+
+pub(crate) fn read_preface_nb(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> Result<ServerPreface, FrameError> {
+    let mut raw = [0u8; PREFACE_BYTES];
+    read_exact_nb(stream, &mut raw, deadline)?;
+    decode_server_preface(raw)
 }
 
 pub fn read_preface(
@@ -503,13 +518,50 @@ pub fn read_preface(
     decode_server_preface(raw)
 }
 
-pub fn read_request_frame(
+pub(crate) fn read_request_frame_nb(
     stream: &mut UnixStream,
     max_bytes: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, FrameError> {
+    let mut stack = [0u8; 4096];
+    let first_n = loop {
+        match stream.read(&mut stack) {
+            Ok(0) => return Err(FrameError::Closed),
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(FrameError::Timeout);
+                };
+                if rem.is_zero() {
+                    return Err(FrameError::Timeout);
+                }
+                let rem_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+                if !poll_fd_ready(stream.as_fd(), false, rem_ms).map_err(FrameError::Io)?
+                    && Instant::now() >= deadline
+                {
+                    return Err(FrameError::Timeout);
+                }
+            }
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+    };
+
     let mut head = [0u8; 8];
-    read_exact_until(stream, &mut head, deadline)?;
+    let have_body = if first_n >= 8 {
+        head.copy_from_slice(&stack[..8]);
+        first_n - 8
+    } else {
+        head[..first_n].copy_from_slice(&stack[..first_n]);
+        read_exact_nb(stream, &mut head[first_n..], deadline)?;
+        0
+    };
+
     if head[0..4] != REQUEST_MAGIC {
         return Err(FrameError::ProtocolMismatch);
     }
@@ -520,9 +572,113 @@ pub fn read_request_frame(
             limit: max_bytes,
         });
     }
+    if have_body >= len {
+        return Ok(stack[8..8 + len].to_vec());
+    }
     let mut buf = vec![0u8; len];
-    read_exact_until(stream, &mut buf, deadline)?;
+    if have_body > 0 {
+        buf[..have_body].copy_from_slice(&stack[8..8 + have_body]);
+    }
+    read_exact_nb(stream, &mut buf[have_body..], deadline)?;
     Ok(buf)
+}
+
+pub(crate) fn write_request_frame_nb(
+    stream: &mut UnixStream,
+    payload: &[u8],
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<(), FrameError> {
+    if payload.is_empty() || payload.len() > max_bytes {
+        return Err(FrameError::InvalidLength {
+            length: payload.len(),
+            limit: max_bytes,
+        });
+    }
+    let len = u32::try_from(payload.len())
+        .map_err(|_| FrameError::InvalidLength {
+            length: payload.len(),
+            limit: max_bytes,
+        })?
+        .to_be_bytes();
+    let mut framed = Vec::with_capacity(8 + payload.len());
+    framed.extend_from_slice(&REQUEST_MAGIC);
+    framed.extend_from_slice(&len);
+    framed.extend_from_slice(payload);
+    write_all_nb(stream, &framed, deadline)
+}
+
+pub(crate) fn read_frame_nb(
+    stream: &mut UnixStream,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, FrameError> {
+    let mut stack = [0u8; 4096];
+    let first_n = loop {
+        match stream.read(&mut stack) {
+            Ok(0) => return Err(FrameError::Closed),
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(FrameError::Timeout);
+                };
+                if rem.is_zero() {
+                    return Err(FrameError::Timeout);
+                }
+                let rem_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+                if !poll_fd_ready(stream.as_fd(), false, rem_ms).map_err(FrameError::Io)?
+                    && Instant::now() >= deadline
+                {
+                    return Err(FrameError::Timeout);
+                }
+            }
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+    };
+
+    let mut len_buf = [0u8; 4];
+    let have_body = if first_n >= 4 {
+        len_buf.copy_from_slice(&stack[..4]);
+        first_n - 4
+    } else {
+        len_buf[..first_n].copy_from_slice(&stack[..first_n]);
+        read_exact_nb(stream, &mut len_buf[first_n..], deadline)?;
+        0
+    };
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > max_bytes {
+        return Err(FrameError::InvalidLength {
+            length: len,
+            limit: max_bytes,
+        });
+    }
+    if have_body >= len {
+        return Ok(stack[4..4 + len].to_vec());
+    }
+    let mut buf = vec![0u8; len];
+    if have_body > 0 {
+        buf[..have_body].copy_from_slice(&stack[4..4 + have_body]);
+    }
+    read_exact_nb(stream, &mut buf[have_body..], deadline)?;
+    Ok(buf)
+}
+
+pub fn read_request_frame(
+    stream: &mut UnixStream,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, FrameError> {
+    if Instant::now() >= deadline {
+        return Err(FrameError::Timeout);
+    }
+    let nb = NonBlockingGuard::enter(stream)?;
+    read_request_frame_nb(nb.0, max_bytes, deadline)
 }
 
 pub fn write_request_frame(
@@ -531,23 +687,11 @@ pub fn write_request_frame(
     max_bytes: usize,
     deadline: Instant,
 ) -> Result<(), FrameError> {
-    if payload.is_empty() || payload.len() > max_bytes {
-        return Err(FrameError::InvalidLength {
-            length: payload.len(),
-            limit: max_bytes,
-        });
+    if Instant::now() >= deadline {
+        return Err(FrameError::Timeout);
     }
-    let len = u32::try_from(payload.len())
-        .map_err(|_| FrameError::InvalidLength {
-            length: payload.len(),
-            limit: max_bytes,
-        })?
-        .to_be_bytes();
-    let mut head = [0u8; 8];
-    head[0..4].copy_from_slice(&REQUEST_MAGIC);
-    head[4..8].copy_from_slice(&len);
-    write_all_until(stream, &head, deadline)?;
-    write_all_until(stream, payload, deadline)
+    let nb = NonBlockingGuard::enter(stream)?;
+    write_request_frame_nb(nb.0, payload, max_bytes, deadline)
 }
 
 pub fn read_frame_until(
@@ -555,18 +699,11 @@ pub fn read_frame_until(
     max_bytes: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, FrameError> {
-    let mut len_buf = [0u8; 4];
-    read_exact_until(stream, &mut len_buf, deadline)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > max_bytes {
-        return Err(FrameError::InvalidLength {
-            length: len,
-            limit: max_bytes,
-        });
+    if Instant::now() >= deadline {
+        return Err(FrameError::Timeout);
     }
-    let mut buf = vec![0u8; len];
-    read_exact_until(stream, &mut buf, deadline)?;
-    Ok(buf)
+    let nb = NonBlockingGuard::enter(stream)?;
+    read_frame_nb(nb.0, max_bytes, deadline)
 }
 
 pub fn write_frame_until(
@@ -575,6 +712,9 @@ pub fn write_frame_until(
     max_bytes: usize,
     deadline: Instant,
 ) -> Result<(), FrameError> {
+    if Instant::now() >= deadline {
+        return Err(FrameError::Timeout);
+    }
     if payload.is_empty() || payload.len() > max_bytes {
         return Err(FrameError::InvalidLength {
             length: payload.len(),
@@ -587,8 +727,11 @@ pub fn write_frame_until(
             limit: max_bytes,
         })?
         .to_be_bytes();
-    write_all_until(stream, &len, deadline)?;
-    write_all_until(stream, payload, deadline)
+    let nb = NonBlockingGuard::enter(stream)?;
+    let mut framed = Vec::with_capacity(4 + payload.len());
+    framed.extend_from_slice(&len);
+    framed.extend_from_slice(payload);
+    write_all_nb(nb.0, &framed, deadline)
 }
 
 pub fn read_frame(stream: &mut UnixStream, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -636,13 +779,43 @@ impl Write for CappedWriter {
     }
 }
 
-fn serialize_bounded(resp: &IpcResponse, cap: usize) -> Option<Vec<u8>> {
+fn serialize_bounded_with_prefix(
+    resp: &IpcResponse,
+    cap: usize,
+    prefix_len: usize,
+) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(prefix_len + cap.min(4096));
+    buf.resize(prefix_len, 0);
     let mut writer = CappedWriter {
-        buf: Vec::with_capacity(cap.min(4096)),
-        cap,
+        buf,
+        cap: prefix_len.saturating_add(cap),
     };
     serde_json::to_writer(&mut writer, resp).ok()?;
     Some(writer.buf)
+}
+
+fn serialize_bounded(resp: &IpcResponse, cap: usize) -> Option<Vec<u8>> {
+    serialize_bounded_with_prefix(resp, cap, 0)
+}
+
+pub(crate) fn encode_reply_framed_bounded(resp: &IpcResponse, max_reply_bytes: usize) -> Vec<u8> {
+    let mut framed = if let Some(buf) = serialize_bounded_with_prefix(resp, max_reply_bytes, 4) {
+        buf
+    } else {
+        let fallback = build_overflow_fallback(resp);
+        if let Some(buf) = serialize_bounded_with_prefix(&fallback, max_reply_bytes, 4) {
+            buf
+        } else {
+            let payload = encode_reply_bounded(resp, max_reply_bytes);
+            let mut out = Vec::with_capacity(4 + payload.len());
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(&payload);
+            return out;
+        }
+    };
+    let payload_len = (framed.len() - 4) as u32;
+    framed[0..4].copy_from_slice(&payload_len.to_be_bytes());
+    framed
 }
 
 pub fn encode_reply_bounded(resp: &IpcResponse, max_reply_bytes: usize) -> Vec<u8> {
@@ -922,9 +1095,12 @@ pub fn send_ipc_request<Req: Serialize>(
             "daemon peer UID does not match socket owner UID".into(),
         ));
     }
+    stream.set_nonblocking(true).map_err(|e| {
+        ClientCallError::PreSubmission(format!("failed to configure IPC socket: {e}"))
+    })?;
 
     let preface_deadline = Instant::now() + REQUEST_FRAME_TIMEOUT;
-    let preface_res = read_preface(&mut stream, preface_deadline);
+    let preface_res = read_preface_nb(&mut stream, preface_deadline);
     let preface_core = match &preface_res {
         Ok(ServerPreface::Ready { .. }) => IpcPrefaceCodeCore::Ready,
         Ok(ServerPreface::Rejected(AdmissionCode::ConnectionLimit)) => {
@@ -1034,14 +1210,14 @@ pub fn send_ipc_request<Req: Serialize>(
         };
 
     let write_deadline = Instant::now() + REQUEST_FRAME_TIMEOUT;
-    if let Err(e) = write_request_frame(&mut stream, &payload, effective_limit, write_deadline) {
+    if let Err(e) = write_request_frame_nb(&mut stream, &payload, effective_limit, write_deadline) {
         return Err(classify_post_send(format!(
             "connection lost while submitting request: {e}"
         )));
     }
 
     let reply_deadline = Instant::now() + read_timeout;
-    let raw_resp = read_frame_until(&mut stream, MAX_IPC_REPLY_BYTES, reply_deadline)
+    let raw_resp = read_frame_nb(&mut stream, MAX_IPC_REPLY_BYTES, reply_deadline)
         .map_err(|e| classify_post_send(format!("lost daemon reply after submission: {e}")))?;
 
     serde_json::from_slice(&raw_resp)
@@ -1304,5 +1480,82 @@ mod tests {
         assert!(decode_admin_request(br#"{"op":"list","unresolved":"true"}"#).is_err());
         assert!(decode_admin_request(br#"{"op":"list","admin":true}"#).is_err());
         assert!(decode_admin_request(br#"{"op":"list","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn nonblocking_framing_handles_chunked_writes_oversize_and_timeout() {
+        use std::io::Write;
+        use std::thread;
+
+        let small_payload = br#"{"op":"capabilities"}"#.to_vec();
+        let large_payload = vec![b'A'; 8192];
+
+        for expected in [&small_payload, &large_payload] {
+            let (mut server_s, mut client_s) = UnixStream::pair().unwrap();
+            server_s.set_nonblocking(true).unwrap();
+            let payload_c = expected.clone();
+            let writer = thread::spawn(move || {
+                let mut frame = Vec::with_capacity(8 + payload_c.len());
+                frame.extend_from_slice(&REQUEST_MAGIC);
+                frame.extend_from_slice(&(payload_c.len() as u32).to_be_bytes());
+                frame.extend_from_slice(&payload_c);
+                for chunk in frame.chunks(3) {
+                    client_s.write_all(chunk).unwrap();
+                    thread::yield_now();
+                }
+                client_s
+            });
+            let got = read_request_frame_nb(
+                &mut server_s,
+                16_384,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(&got, expected);
+            let _ = writer.join().unwrap();
+        }
+
+        let (mut server_s, mut client_s) = UnixStream::pair().unwrap();
+        server_s.set_nonblocking(true).unwrap();
+        let mut too_big = Vec::new();
+        too_big.extend_from_slice(&REQUEST_MAGIC);
+        too_big.extend_from_slice(&(2048u32).to_be_bytes());
+        client_s.write_all(&too_big).unwrap();
+        let err_big =
+            read_request_frame_nb(&mut server_s, 1024, Instant::now() + Duration::from_secs(2));
+        assert!(matches!(
+            err_big,
+            Err(FrameError::InvalidLength {
+                length: 2048,
+                limit: 1024
+            })
+        ));
+
+        let (mut server_s, mut client_s) = UnixStream::pair().unwrap();
+        let big_reply = IpcResponse::ok("ok", json!({ "blob": "B".repeat(6000) }));
+        let framed = encode_reply_framed_bounded(&big_reply, MAX_IPC_REPLY_BYTES);
+        let reply_sender = thread::spawn(move || {
+            for chunk in framed.chunks(5) {
+                server_s.write_all(chunk).unwrap();
+                thread::yield_now();
+            }
+            server_s
+        });
+        client_s.set_nonblocking(true).unwrap();
+        let raw_reply = read_frame_nb(
+            &mut client_s,
+            MAX_IPC_REPLY_BYTES,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let decoded: IpcResponse = serde_json::from_slice(&raw_reply).unwrap();
+        assert_eq!(decoded.exit_code, 0);
+        assert_eq!(decoded.data.unwrap()["blob"].as_str().unwrap().len(), 6000);
+        let _server_s = reply_sender.join().unwrap();
+
+        let t0 = Instant::now();
+        let timed_out = read_frame_nb(&mut client_s, 1024, t0 + Duration::from_millis(80));
+        assert!(matches!(timed_out, Err(FrameError::Timeout)));
+        assert!(t0.elapsed() < Duration::from_millis(500));
     }
 }

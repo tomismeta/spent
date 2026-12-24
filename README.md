@@ -28,7 +28,7 @@ From a local source checkout, run `cargo install --locked --path .`, or extract 
 
 This Stripe test-mode walkthrough uses [examples/stripe.toml](examples/stripe.toml) with zero placeholder edits: it creates one unconfirmed PaymentIntent, replays the same request locally, and refuses a changed amount. Single-UID mode is for local testing and enforces the write fence only; see [SECURITY.md](SECURITY.md) for two-UID credential isolation.
 
-Run from a source checkout or extracted release archive directory (if installed via `crates.io`, download the config first: `curl -fsSLo stripe.toml https://raw.githubusercontent.com/tomismeta/spent/v0.2.0/examples/stripe.toml` and pass `stripe.toml` below):
+Run from a source checkout or extracted release archive directory (if installed via `crates.io`, download the config first: `curl -fsSLo stripe.toml https://raw.githubusercontent.com/tomismeta/spent/v0.2.1/examples/stripe.toml` and pass `stripe.toml` below):
 
 ```sh
 export SPENT_ROOT="$HOME/spent-stripe-test"

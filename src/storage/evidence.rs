@@ -156,6 +156,7 @@ impl AuthorityStore {
         .map_err(|e| format!("touch work: {e}"))?;
 
         tx.commit().map_err(|e| format!("evidence commit: {e}"))?;
+        self.note_write_committed();
 
         self.load_attempt_by_ref(attempt_ref)?
             .ok_or_else(|| "attempt disappeared after evidence commit".into())
@@ -179,6 +180,9 @@ impl AuthorityStore {
             .map_err(|e| format!("lookup reserve update: {e}"))?;
         tx.commit()
             .map_err(|e| format!("lookup reserve commit: {e}"))?;
+        if changed == 1 {
+            self.note_write_committed();
+        }
         Ok(changed == 1)
     }
 

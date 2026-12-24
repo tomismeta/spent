@@ -4,8 +4,8 @@ use crate::daemon::{CustodyMode, CustodyReport, DrainOutcome, TargetDaemon};
 use crate::ipc::{
     AdminRequest, AdmissionCode, AgentRequest, DEFAULT_IPC_TIMEOUT_SECS, FrameError, IpcResponse,
     MAX_IPC_REPLY_BYTES, MAX_IPC_REQUEST_BYTES, REQUEST_FRAME_TIMEOUT, decode_admin_request,
-    decode_agent_request, encode_reply_bounded, encode_server_preface, read_request_frame,
-    write_all_until, write_frame_until,
+    decode_agent_request, encode_reply_framed_bounded, encode_server_preface,
+    read_request_frame_nb, write_all_nb,
 };
 use crate::os::{
     egid, euid, fchmod_fd, fchown_gid, harden_process, lchown_gid, mkdirat_mode,
@@ -13,6 +13,7 @@ use crate::os::{
 };
 use crate::storage::LifecycleState;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
@@ -87,6 +88,255 @@ impl ReadyNotifier {
     fn notify_stopping(&self) {
         #[cfg(target_os = "linux")]
         let _ = self.send_dgram(b"STOPPING=1\n");
+    }
+}
+
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+const WORKER_STACK_BYTES: usize = 512 * 1024;
+
+struct PoolJob {
+    stream: UnixStream,
+    lease: ConnSlotGuard,
+    peer_uid: u32,
+    is_admin: bool,
+}
+
+struct IdleWaiter<J> {
+    job: Option<J>,
+    woken: bool,
+}
+
+type WaiterHandle<J> = Arc<(Mutex<IdleWaiter<J>>, Condvar)>;
+
+struct PoolInner<J> {
+    queue: VecDeque<J>,
+    idle_stack: Vec<WaiterHandle<J>>,
+    live_workers: usize,
+    starting_workers: usize,
+    closed: bool,
+}
+
+struct WorkerPool<J, F, E> {
+    name: &'static str,
+    max_workers: usize,
+    idle_timeout: Duration,
+    handler: F,
+    on_empty: E,
+    inner: Mutex<PoolInner<J>>,
+}
+
+struct WorkerExitGuard<'a, J, F, E> {
+    pool: &'a WorkerPool<J, F, E>,
+    counted_down: bool,
+}
+
+impl<J, F, E> Drop for WorkerExitGuard<'_, J, F, E> {
+    fn drop(&mut self) {
+        if !self.counted_down {
+            let mut state = self.pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.live_workers = state.live_workers.saturating_sub(1);
+            if state.live_workers == 0 && state.closed {
+                state.queue.clear();
+            }
+        }
+    }
+}
+
+impl<J, F, E> WorkerPool<J, F, E>
+where
+    J: Send + 'static,
+    F: Fn(J) + Send + Sync + 'static,
+    E: Fn() + Send + Sync + 'static,
+{
+    fn new(
+        name: &'static str,
+        max_workers: usize,
+        idle_timeout: Duration,
+        handler: F,
+        on_empty: E,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            max_workers: max_workers.max(1),
+            idle_timeout,
+            handler,
+            on_empty,
+            inner: Mutex::new(PoolInner {
+                queue: VecDeque::new(),
+                idle_stack: Vec::new(),
+                live_workers: 0,
+                starting_workers: 0,
+                closed: false,
+            }),
+        })
+    }
+
+    fn dispatch(self: &Arc<Self>, job: J, active_demand: usize) -> Result<(), J> {
+        let target_cap = active_demand.max(1).min(self.max_workers);
+        let need_spawn = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return Err(job);
+            }
+            let mut pending_job = Some(job);
+            while let Some(waiter) = state.idle_stack.pop() {
+                let mut w = waiter.0.lock().unwrap_or_else(|e| e.into_inner());
+                if !w.woken {
+                    w.job = pending_job.take();
+                    w.woken = true;
+                    waiter.1.notify_one();
+                    return Ok(());
+                }
+            }
+            if let Some(job) = pending_job {
+                state.queue.push_back(job);
+            }
+            if state.queue.len() > state.starting_workers && state.live_workers < target_cap {
+                state.live_workers += 1;
+                state.starting_workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+
+        if need_spawn {
+            let pool = Arc::clone(self);
+            let res = thread::Builder::new()
+                .name(self.name.into())
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(move || pool.worker_loop());
+            if res.is_err() {
+                let stranded = {
+                    let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    state.live_workers = state.live_workers.saturating_sub(1);
+                    state.starting_workers = state.starting_workers.saturating_sub(1);
+                    let mut handed = false;
+                    if !state.queue.is_empty() {
+                        while let Some(waiter) = state.idle_stack.pop() {
+                            let mut w = waiter.0.lock().unwrap_or_else(|e| e.into_inner());
+                            if !w.woken {
+                                w.job = state.queue.pop_front();
+                                w.woken = true;
+                                waiter.1.notify_one();
+                                handed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !handed && state.idle_stack.is_empty() && state.starting_workers == 0 {
+                        state.queue.pop_back()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(job) = stranded {
+                    return Err(job);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn worker_loop(self: Arc<Self>) {
+        let mut exit_guard = WorkerExitGuard {
+            pool: &self,
+            counted_down: false,
+        };
+        let waiter: WaiterHandle<J> = Arc::new((
+            Mutex::new(IdleWaiter {
+                job: None,
+                woken: false,
+            }),
+            Condvar::new(),
+        ));
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.starting_workers = state.starting_workers.saturating_sub(1);
+        loop {
+            if let Some(job) = state.queue.pop_front() {
+                drop(state);
+                (self.handler)(job);
+                state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if state.closed {
+                state.live_workers = state.live_workers.saturating_sub(1);
+                exit_guard.counted_down = true;
+                let became_empty = state.live_workers == 0;
+                drop(state);
+                if became_empty {
+                    (self.on_empty)();
+                }
+                return;
+            }
+            {
+                let mut w = waiter.0.lock().unwrap_or_else(|e| e.into_inner());
+                w.job = None;
+                w.woken = false;
+            }
+            state.idle_stack.push(Arc::clone(&waiter));
+            drop(state);
+
+            let idle_deadline = Instant::now() + self.idle_timeout;
+            let handed_job = {
+                let mut w = waiter.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !w.woken {
+                    let remaining = idle_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        w.woken = true;
+                        break;
+                    }
+                    let (guard, wait_res) = waiter
+                        .1
+                        .wait_timeout(w, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    w = guard;
+                    if !w.woken && wait_res.timed_out() {
+                        w.woken = true;
+                        break;
+                    }
+                }
+                w.job.take()
+            };
+
+            if let Some(job) = handed_job {
+                (self.handler)(job);
+                state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+
+            state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.idle_stack.retain(|x| !Arc::ptr_eq(x, &waiter));
+            if !state.queue.is_empty() {
+                continue;
+            }
+            state.live_workers = state.live_workers.saturating_sub(1);
+            exit_guard.counted_down = true;
+            let became_empty = state.live_workers == 0;
+            drop(state);
+            if became_empty {
+                (self.on_empty)();
+            }
+            return;
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        for waiter in state.idle_stack.drain(..) {
+            let mut w = waiter.0.lock().unwrap_or_else(|e| e.into_inner());
+            w.woken = true;
+            waiter.1.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    fn live_workers(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_workers
     }
 }
 
@@ -433,6 +683,39 @@ impl TargetDaemon {
     }
 
     fn accept_loop(self: &Arc<Self>, listener: UnixListener, is_admin: bool) {
+        let (counter, max_conns, pool_name) = if is_admin {
+            (
+                &self.active_admin_connections,
+                self.config.target.limits.max_connections.max(8),
+                "spent-admin-conn",
+            )
+        } else {
+            (
+                &self.active_agent_connections,
+                self.config.target.limits.max_connections,
+                "spent-agent-conn",
+            )
+        };
+        let idle_daemon = Arc::downgrade(self);
+        let pool = WorkerPool::new(
+            pool_name,
+            max_conns,
+            WORKER_IDLE_TIMEOUT,
+            |job: PoolJob| {
+                let daemon = Arc::clone(&job.lease.daemon);
+                daemon.handle_authenticated_connection(job.stream, job.peer_uid, job.is_admin);
+                drop(job.lease);
+            },
+            move || {
+                if !is_admin
+                    && let Some(daemon) = idle_daemon.upgrade()
+                    && !daemon.is_draining()
+                {
+                    let inner = daemon.state.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.store.shrink_memory();
+                }
+            },
+        );
         while !self.is_draining() {
             match listener.accept() {
                 Ok((stream, _)) => {
@@ -440,18 +723,20 @@ impl TargetDaemon {
                         reject_connection(stream, AdmissionCode::ShuttingDown);
                         continue;
                     }
-                    let (counter, max_conns) = if is_admin {
-                        (
-                            &self.active_admin_connections,
-                            self.config.target.limits.max_connections.max(8),
-                        )
-                    } else {
-                        (
-                            &self.active_agent_connections,
-                            self.config.target.limits.max_connections,
-                        )
+                    let (peer_uid, peer_gid) = match peer_credentials(&stream) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            reject_connection(stream, AdmissionCode::PeerAuthFailed);
+                            continue;
+                        }
                     };
-                    let mut reserved = false;
+                    if (is_admin && !self.peer_is_authorized_admin(peer_uid))
+                        || (!is_admin && !self.peer_is_authorized_agent(peer_uid, peer_gid))
+                    {
+                        reject_connection(stream, AdmissionCode::Unauthorized);
+                        continue;
+                    }
+                    let mut reserved_slots = 0usize;
                     let mut cur = counter.load(Ordering::Acquire);
                     while cur < max_conns {
                         match counter.compare_exchange_weak(
@@ -461,13 +746,13 @@ impl TargetDaemon {
                             Ordering::Acquire,
                         ) {
                             Ok(_) => {
-                                reserved = true;
+                                reserved_slots = cur + 1;
                                 break;
                             }
                             Err(actual) => cur = actual,
                         }
                     }
-                    if !reserved {
+                    if reserved_slots == 0 {
                         reject_connection(stream, AdmissionCode::ConnectionLimit);
                         continue;
                     }
@@ -475,20 +760,23 @@ impl TargetDaemon {
                         daemon: Arc::clone(self),
                         is_admin,
                     };
-                    let _ = thread::Builder::new()
-                        .name(
-                            if is_admin {
-                                "spent-admin-conn"
-                            } else {
-                                "spent-agent-conn"
-                            }
-                            .into(),
-                        )
-                        .spawn(move || {
-                            let daemon = Arc::clone(&lease.daemon);
-                            daemon.handle_connection(stream, is_admin);
-                            drop(lease);
-                        });
+                    if let Err(rejected) = pool.dispatch(
+                        PoolJob {
+                            stream,
+                            lease,
+                            peer_uid,
+                            is_admin,
+                        },
+                        reserved_slots,
+                    ) {
+                        let code = if self.is_draining() {
+                            AdmissionCode::ShuttingDown
+                        } else {
+                            AdmissionCode::ConnectionLimit
+                        };
+                        reject_connection(rejected.stream, code);
+                        drop(rejected.lease);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     wait_readable_fd(listener.as_fd(), 100);
@@ -498,10 +786,18 @@ impl TargetDaemon {
                 }
             }
         }
+        pool.close();
     }
 
-    fn handle_connection(self: &Arc<Self>, mut stream: UnixStream, is_admin: bool) {
-        let _ = stream.set_nonblocking(false);
+    fn handle_authenticated_connection(
+        self: &Arc<Self>,
+        mut stream: UnixStream,
+        peer_uid: u32,
+        is_admin: bool,
+    ) {
+        if stream.set_nonblocking(true).is_err() {
+            return;
+        }
         let max_req = self
             .config
             .target
@@ -510,36 +806,19 @@ impl TargetDaemon {
             .min(MAX_IPC_REQUEST_BYTES);
         let preface_deadline = Instant::now() + REQUEST_FRAME_TIMEOUT;
 
-        let (peer_uid, peer_gid) = match peer_credentials(&stream) {
-            Ok(c) => c,
-            Err(_) => {
-                let preface = encode_server_preface(AdmissionCode::PeerAuthFailed, 0);
-                let _ = write_all_until(&mut stream, &preface, preface_deadline);
-                return;
-            }
-        };
-
-        if (is_admin && !self.peer_is_authorized_admin(peer_uid))
-            || (!is_admin && !self.peer_is_authorized_agent(peer_uid, peer_gid))
-        {
-            let preface = encode_server_preface(AdmissionCode::Unauthorized, 0);
-            let _ = write_all_until(&mut stream, &preface, preface_deadline);
-            return;
-        }
-
         if self.is_draining() {
             let preface = encode_server_preface(AdmissionCode::ShuttingDown, 0);
-            let _ = write_all_until(&mut stream, &preface, preface_deadline);
+            let _ = write_all_nb(&mut stream, &preface, preface_deadline);
             return;
         }
 
         let ready_preface = encode_server_preface(AdmissionCode::Ready, max_req as u32);
-        if write_all_until(&mut stream, &ready_preface, preface_deadline).is_err() {
+        if write_all_nb(&mut stream, &ready_preface, preface_deadline).is_err() {
             return;
         }
 
         let req_deadline = Instant::now() + REQUEST_FRAME_TIMEOUT;
-        let raw = match read_request_frame(&mut stream, max_req, req_deadline) {
+        let raw = match read_request_frame_nb(&mut stream, max_req, req_deadline) {
             Ok(b) => b,
             Err(FrameError::InvalidLength { length, limit }) => {
                 let resp = IpcResponse::refused(
@@ -547,13 +826,8 @@ impl TargetDaemon {
                     format!("ipc frame size {length} out of bounds (1..={limit})"),
                     None,
                 );
-                let bytes = encode_reply_bounded(&resp, MAX_IPC_REPLY_BYTES);
-                let _ = write_frame_until(
-                    &mut stream,
-                    &bytes,
-                    MAX_IPC_REPLY_BYTES,
-                    Instant::now() + REQUEST_FRAME_TIMEOUT,
-                );
+                let framed = encode_reply_framed_bounded(&resp, MAX_IPC_REPLY_BYTES);
+                let _ = write_all_nb(&mut stream, &framed, Instant::now() + REQUEST_FRAME_TIMEOUT);
                 return;
             }
             Err(_) => return,
@@ -573,13 +847,17 @@ impl TargetDaemon {
 
         self.flush_lifecycle_event();
 
-        let bytes = encode_reply_bounded(&resp, MAX_IPC_REPLY_BYTES);
+        let framed = encode_reply_framed_bounded(&resp, MAX_IPC_REPLY_BYTES);
         let reply_deadline = Instant::now() + Duration::from_secs(DEFAULT_IPC_TIMEOUT_SECS);
-        let _ = write_frame_until(&mut stream, &bytes, MAX_IPC_REPLY_BYTES, reply_deadline);
+        let _ = write_all_nb(&mut stream, &framed, reply_deadline);
 
-        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        inner.ops_since_maint = inner.ops_since_maint.saturating_add(1);
-        if inner.ops_since_maint.is_multiple_of(64) {
+        if self.runtime_cache.checkpoint_due.load(Ordering::Acquire)
+            && self
+                .runtime_cache
+                .checkpoint_due
+                .swap(false, Ordering::AcqRel)
+        {
+            let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
             inner.store.periodic_maintenance();
         }
     }
@@ -683,6 +961,80 @@ impl TargetDaemon {
                 wait_secs,
             } => self.op_resolve_replace(peer_uid, &attempt_ref, &params_json, confirm, wait_secs),
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::WorkerPool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn worker_pool_reuses_caps_and_expires_idle_workers() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel::<thread::ThreadId>();
+
+        let active_c = Arc::clone(&active);
+        let max_seen_c = Arc::clone(&max_seen);
+        let done_c = Arc::clone(&done_count);
+        let idle_calls = Arc::new(AtomicUsize::new(0));
+        let idle_calls_c = Arc::clone(&idle_calls);
+        let pool = WorkerPool::new(
+            "spent-pool-test",
+            4,
+            Duration::from_millis(60),
+            move |barrier: Option<Arc<Barrier>>| {
+                let cur = active_c.fetch_add(1, Ordering::AcqRel) + 1;
+                max_seen_c.fetch_max(cur, Ordering::AcqRel);
+                if let Some(b) = barrier {
+                    b.wait();
+                }
+                active_c.fetch_sub(1, Ordering::AcqRel);
+                done_c.fetch_add(1, Ordering::AcqRel);
+                let _ = tx.send(thread::current().id());
+            },
+            move || {
+                idle_calls_c.fetch_add(1, Ordering::AcqRel);
+            },
+        );
+
+        let barrier = Arc::new(Barrier::new(4));
+        for i in 1..=4 {
+            pool.dispatch(Some(Arc::clone(&barrier)), i).unwrap();
+        }
+        let mut first_wave = Vec::new();
+        for _ in 0..4 {
+            first_wave.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert_eq!(max_seen.load(Ordering::Acquire), 4);
+        assert!(pool.live_workers() <= 4);
+
+        for _ in 0..8 {
+            pool.dispatch(None, 4).unwrap();
+        }
+        let mut second_wave = Vec::new();
+        for _ in 0..8 {
+            second_wave.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert_eq!(done_count.load(Ordering::Acquire), 12);
+        assert!(second_wave.iter().all(|id| first_wave.contains(id)));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (pool.live_workers() > 0 || idle_calls.load(Ordering::Acquire) == 0)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pool.live_workers(), 0);
+        assert!(idle_calls.load(Ordering::Acquire) >= 1);
+
+        pool.close();
+        assert!(pool.dispatch(None, 1).is_err());
     }
 }
 

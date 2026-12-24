@@ -260,6 +260,15 @@ pub fn try_lock_exclusive(file: &File) -> io::Result<bool> {
     }
 }
 
+pub fn unlock_file(file: &File) -> io::Result<()> {
+    // SAFETY: file owns a valid open descriptor for the duration of flock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 pub fn wait_readable_fd(fd: BorrowedFd<'_>, timeout_ms: i32) {
     let mut pfd = libc::pollfd {
         fd: fd.as_raw_fd(),
@@ -635,5 +644,25 @@ mod tests {
             libc::close(rfd);
             libc::close(wfd);
         }
+    }
+
+    #[test]
+    fn unlock_file_releases_flock_even_with_duplicate_ofd_descriptor() {
+        let id = random_uuid_v4().unwrap();
+        let dir_path = std::env::temp_dir().join(format!("spent-flock-test-{}", &id[..8]));
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let dir = open_dir_nofollow(&dir_path).unwrap();
+        let f1 = openat_rdwr_nofollow(&dir, OsStr::new("a.lock"), Some(0o600)).unwrap();
+        assert!(try_lock_exclusive(&f1).unwrap());
+        let dup_ofd = f1.try_clone().unwrap();
+        let f2 = openat_rdwr_nofollow(&dir, OsStr::new("a.lock"), None).unwrap();
+        assert!(!try_lock_exclusive(&f2).unwrap());
+        unlock_file(&f1).unwrap();
+        drop(f1);
+        assert!(try_lock_exclusive(&f2).unwrap());
+        unlock_file(&f2).unwrap();
+        drop(f2);
+        drop(dup_ofd);
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }

@@ -3,8 +3,8 @@
 use crate::json_strict::sha256_hex;
 use crate::os::{
     account_home_for_uid, db_has_moved, euid, mkdirat_mode, now_unix_secs, open_dir_nofollow,
-    openat_create_new, openat_nofollow_rdonly, openat_rdwr_nofollow, random_uuid_v4, rename_in_dir,
-    stat_path_identity, try_lock_exclusive, unlink_in_dir,
+    openat_create_new, openat_nofollow_rdonly_nonblock, openat_rdwr_nofollow, random_uuid_v4,
+    rename_in_dir, stat_path_identity, try_lock_exclusive, unlink_in_dir, unlock_file,
 };
 use crate::storage::{AuthorityRow, AuthorityStore, WITNESS_SCHEMA_VERSION, WitnessRecord};
 use crate::work::{AttemptState, apply_orphan_scan};
@@ -57,7 +57,18 @@ pub(super) fn anchor_prefix(canonical_root: &Path) -> String {
     hex[..32].to_owned()
 }
 
-pub(super) fn acquire_lock_file(anchor_dir: &File, lock_name: &str) -> Result<File, String> {
+pub(super) struct AuthorityLockGuard(File);
+
+impl Drop for AuthorityLockGuard {
+    fn drop(&mut self) {
+        let _ = unlock_file(&self.0);
+    }
+}
+
+pub(super) fn acquire_lock_file(
+    anchor_dir: &File,
+    lock_name: &str,
+) -> Result<AuthorityLockGuard, String> {
     let lock_file = openat_rdwr_nofollow(anchor_dir, OsStr::new(lock_name), Some(0o600))
         .map_err(|e| format!("cannot open lock file {lock_name}: {e}"))?;
     let meta = lock_file
@@ -71,14 +82,14 @@ pub(super) fn acquire_lock_file(anchor_dir: &File, lock_name: &str) -> Result<Fi
     if !try_lock_exclusive(&lock_file).map_err(|e| format!("flock failed: {e}"))? {
         return Err("another spent daemon already holds the exclusive authority lock".into());
     }
-    Ok(lock_file)
+    Ok(AuthorityLockGuard(lock_file))
 }
 
 pub(super) fn read_witness(
     anchor_dir: &File,
     witness_name: &str,
 ) -> Result<Option<WitnessRecord>, String> {
-    let mut file = match openat_nofollow_rdonly(anchor_dir, OsStr::new(witness_name)) {
+    let mut file = match openat_nofollow_rdonly_nonblock(anchor_dir, OsStr::new(witness_name)) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot open witness {witness_name}: {e}")),
@@ -228,6 +239,9 @@ impl AuthorityStore {
             count += 1;
         }
         tx.commit().map_err(|e| format!("orphan commit: {e}"))?;
+        if count > 0 {
+            self.note_write_committed();
+        }
         Ok(count)
     }
 }
