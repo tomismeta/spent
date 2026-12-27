@@ -210,11 +210,11 @@ fn read_and_build_credential(
             let prefix_bytes = cfg.target.auth.effective_prefix().as_bytes();
             let header_lower = header_raw.to_ascii_lowercase();
             let generation = sha256_hex_parts(&[
-                b"spent-cred-v1:",
+                b"spent.credential.header.v1\0",
                 header_lower.as_bytes(),
-                b":",
+                b"\0",
                 prefix_bytes,
-                b":",
+                b"\0",
                 secret_utf8.as_bytes(),
             ]);
 
@@ -252,7 +252,8 @@ fn read_and_build_credential(
                     "{label} for basic auth requires a non-empty username before ':'"
                 ));
             }
-            let generation = sha256_hex_parts(&[b"spent-cred-basic-v1:", secret_utf8.as_bytes()]);
+            let generation =
+                sha256_hex_parts(&[b"spent.credential.basic.v1\0", secret_utf8.as_bytes()]);
             let encoded_len = base64::encoded_len(secret_bytes.len(), true)
                 .ok_or_else(|| format!("{label} encoding length overflow"))?;
             let mut combined = Zeroizing::new(vec![0u8; 6 + encoded_len]);
@@ -286,9 +287,9 @@ fn read_and_build_credential(
                 .as_deref()
                 .ok_or_else(|| "missing target.auth.query_param_name".to_owned())?;
             let generation = sha256_hex_parts(&[
-                b"spent-cred-query-v1:",
+                b"spent.credential.query.v1\0",
                 param_name.as_bytes(),
-                b":",
+                b"\0",
                 secret_utf8.as_bytes(),
             ]);
             let raw_owned = Zeroizing::new(secret_bytes.to_vec());
@@ -409,11 +410,11 @@ pub fn extract_principal(
 
 pub fn compute_authority_binding(origin: &str, principal_id: &str, scope: &str) -> String {
     sha256_hex_parts(&[
-        b"spent-authority-binding-v1:",
+        b"spent.authority.binding.v1\0",
         origin.as_bytes(),
-        b":",
+        b"\0",
         principal_id.as_bytes(),
-        b":",
+        b"\0",
         scope.as_bytes(),
     ])
 }
@@ -445,8 +446,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("spent-bind-{}", &id[..8]));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = TargetConfig::parse_str(
-            "schema = 1\n\
-             [target]\n\
+            "[target]\n\
              origin = \"https://api.example.com\"\n\
              [target.auth]\n\
              credential_file = \"credential\"\n\
@@ -486,8 +486,7 @@ mod tests {
         assert!(load_credential(&root_fd, &cfg).is_err());
 
         let basic_cfg = TargetConfig::parse_str(
-            "schema = 1\n\
-             [target]\n\
+            "[target]\n\
              origin = \"https://api.stripe.com\"\n\
              [target.auth]\n\
              scheme = \"basic\"\n\
@@ -530,8 +529,7 @@ mod tests {
         }
 
         let query_cfg = TargetConfig::parse_str(
-            "schema = 1\n\
-             [target]\n\
+            "[target]\n\
              origin = \"https://api.example.com\"\n\
              [target.auth]\n\
              scheme = \"query_param\"\n\

@@ -3,15 +3,22 @@
 use crate::binding::{LoadedCredential, credential_generation, load_credential};
 use crate::daemon::outbound::{OutboundGate, TrafficOutcomeContext};
 use crate::daemon::reconcile::{BindingError, BindingReady};
-use crate::daemon::{CompiledRoute, TargetDaemon};
+use crate::daemon::{CompiledRoute, CustodyMode, DaemonInner, TargetDaemon, inspect_custody_mode};
 use crate::ipc::{IpcResponse, MAX_WAIT_SECS, NextAction, exit_code_for_disposition};
-use crate::os::now_unix_secs;
+use crate::os::{now_unix_secs, random_uuid_v4, write_stderr_event_nonblocking};
 use crate::policy_core::{
-    VerificationPurposeCore, drain_allows_new_admission, plan_mutation_entity,
+    VerificationPurposeCore, agent_mutation_allowed_on_approval_authority_core,
+    authorize_approval_decision_core, drain_allows_new_admission, plan_mutation_entity,
 };
-use crate::route::{PreparedRequest, ResolvedRequest, RouteConfig, RouteKind};
+use crate::route::{
+    FieldThreshold, IdempotencyKeyInput, MAX_WORK_KEY_BYTES, ResolveError, ResolvedRequest,
+    RouteConfig, RouteKind, canonicalize_params_and_digest, derive_idempotency_key,
+};
 use crate::storage::{
-    AdmissionDecision, AdmissionError, AttemptRecord, DispatchPermit, FastWorkCheck, LifecycleState,
+    AdmissionDecision, AdmissionError, ApprovalConsumeOutcome, ApprovalCreateOutcome,
+    ApprovalDenyOutcome, ApprovedAdmissionRequest, AttemptRecord, AuthorityRow, DispatchPermit,
+    FrozenRequest, LifecycleState, MAX_APPROVAL_REASON_BYTES, MAX_APPROVAL_ROW_BYTES,
+    OrdinaryAdmissionRequest, PendingApprovalRequest, PhaseALookup, PhaseAWork, PhaseBApproval,
 };
 use crate::traffic::{ActivityCategory, BreakerState, claim_probe};
 use crate::transport::{HttpRequestSpec, TransportFault, TransportResult};
@@ -23,12 +30,24 @@ use std::thread;
 use std::time::{Duration, Instant};
 use ureq::http::header::{CONTENT_TYPE, HeaderValue};
 
-enum EarlyWorkOutcome {
-    Respond(IpcResponse),
-    Continue(Option<(String, PreparedRequest)>),
-}
-
 impl TargetDaemon {
+    pub(super) fn response_for_resolve_error(err: ResolveError) -> IpcResponse {
+        match err {
+            ResolveError::InvalidRequest(msg) => IpcResponse::refused("invalid_request", msg, None),
+            ResolveError::BodyBoundViolation(msg) => {
+                IpcResponse::local_error("body_bound_violation", msg)
+            }
+            ResolveError::WorkKeyInvalidValue(msg) => {
+                IpcResponse::local_error("work_key_invalid_value", msg)
+            }
+            ResolveError::WorkKeyMismatch { route } => IpcResponse::local_error_with_data(
+                "work_key_mismatch",
+                format!("work_key does not match work_key_template for route '{route}'"),
+                Some(json!({ "route": route })),
+            ),
+        }
+    }
+
     pub(super) fn prepare_mutation_admission_context(
         &self,
     ) -> Result<BindingReady, Box<IpcResponse>> {
@@ -197,6 +216,168 @@ impl TargetDaemon {
             }
         }
     }
+}
+
+struct EligibleExisting {
+    work_id: String,
+    current_revision: u32,
+    latest_attempt_ref: Option<String>,
+    binding_fp: String,
+    intent_digest: String,
+}
+
+struct MutationCallContext<'a> {
+    compiled: &'a CompiledRoute,
+    caller_uid: u32,
+    route_name: &'a str,
+    work_key: &'a str,
+    params_json: &'a str,
+    wait_secs: u64,
+    resolved: ResolvedRequest,
+    sum_debit: i64,
+    eligible_existing: Option<EligibleExisting>,
+}
+
+impl TargetDaemon {
+    pub(super) fn check_admission_preconditions(
+        &self,
+        inner: &mut DaemonInner,
+        shutdown_directive: impl FnOnce() -> String,
+    ) -> Result<(i64, AuthorityRow), Box<IpcResponse>> {
+        if !drain_allows_new_admission(self.is_draining()) {
+            return Err(Box::new(IpcResponse::deferred(
+                "shutting_down",
+                NextAction::RetrySameRequest,
+                Some(1),
+                shutdown_directive(),
+                None,
+            )));
+        }
+        if let Some(ref fault) = inner.storage_fault {
+            return Err(Box::new(IpcResponse::uncertain(
+                "storage_fault",
+                fault.clone(),
+                None,
+            )));
+        }
+        let effective_now = self
+            .observe_effective_now(inner)
+            .map_err(|e| Box::new(IpcResponse::uncertain("authority_error", e, None)))?;
+        let auth = self.ensure_origin_matches_pinned(inner).map_err(|_| {
+            Box::new(IpcResponse::deferred(
+                "paused",
+                NextAction::OperatorRequired,
+                None,
+                "Configured target.origin does not match pinned authority origin; target paused.",
+                None,
+            ))
+        })?;
+        if let Some(disc) = Self::active_clock_discontinuity(&auth, inner) {
+            return Err(Box::new(IpcResponse::refused(
+                "clock_discontinuity",
+                disc,
+                None,
+            )));
+        }
+        if auth.lifecycle == LifecycleState::Unbound {
+            return Err(Box::new(IpcResponse::deferred(
+                "unbound",
+                NextAction::OperatorRequired,
+                None,
+                "Target is unbound; run `spent resume` to verify binding and activate.",
+                None,
+            )));
+        }
+        if auth.lifecycle == LifecycleState::Paused {
+            return Err(Box::new(IpcResponse::deferred(
+                "paused",
+                NextAction::OperatorRequired,
+                None,
+                "Target is paused; review `spent health` and run `spent resume` when ready.",
+                None,
+            )));
+        }
+        Ok((effective_now, auth))
+    }
+
+    fn enforce_agent_mutation_caller_allowed(
+        &self,
+        caller_uid: u32,
+    ) -> Result<(), Box<IpcResponse>> {
+        if self.config.has_approval_routes()
+            && !agent_mutation_allowed_on_approval_authority_core(
+                true,
+                self.controller_uid,
+                self.config.target.operator_uid,
+                caller_uid,
+            )
+        {
+            return Err(Box::new(IpcResponse::refused(
+                "unauthorized",
+                "controller and operator UIDs cannot submit agent mutations on an approval-bearing authority",
+                None,
+            )));
+        }
+        Ok(())
+    }
+
+    fn replayed_work_response(
+        work_key: &str,
+        disposition: WorkDisposition,
+        attempt_ref: &str,
+        revision: u32,
+        receipt: Option<Value>,
+        acceptance_id: Option<String>,
+    ) -> IpcResponse {
+        IpcResponse::replayed_ok(
+            disposition.as_str(),
+            json!({
+                "work_key": work_key,
+                "attempt_ref": attempt_ref,
+                "revision": revision,
+                "disposition": disposition.as_str(),
+                "receipt": receipt,
+                "acceptance_id": acceptance_id,
+            }),
+        )
+    }
+
+    fn approval_pending_response(
+        directive: String,
+        approval_ref: &str,
+        work_key: &str,
+        route_name: &str,
+        expires_at_unix: i64,
+    ) -> IpcResponse {
+        IpcResponse::deferred(
+            "approval_pending",
+            NextAction::Inspect,
+            None,
+            directive,
+            Some(json!({
+                "approval_ref": approval_ref,
+                "work_key": work_key,
+                "route": route_name,
+                "expires_at_unix": expires_at_unix,
+            })),
+        )
+    }
+
+    fn approval_denied_response(
+        approval_ref: &str,
+        work_key: &str,
+        expires_at_unix: i64,
+    ) -> IpcResponse {
+        IpcResponse::refused(
+            "approval_denied",
+            format!("request for work_key '{work_key}' was denied by operator"),
+            Some(json!({
+                "approval_ref": approval_ref,
+                "work_key": work_key,
+                "expires_at_unix": expires_at_unix,
+            })),
+        )
+    }
 
     pub(super) fn op_call(
         self: &Arc<Self>,
@@ -206,14 +387,6 @@ impl TargetDaemon {
         params_json: &str,
         wait_secs: u64,
     ) -> IpcResponse {
-        let Some(compiled) = self.runtime_cache.routes.get(route_name) else {
-            return IpcResponse::refused(
-                "unknown_route",
-                format!("undeclared route '{route_name}'; run `spent capabilities`"),
-                None,
-            );
-        };
-        let route = &compiled.config;
         if wait_secs > MAX_WAIT_SECS {
             return IpcResponse::refused(
                 "invalid_request",
@@ -222,61 +395,530 @@ impl TargetDaemon {
             );
         }
 
-        match (route.kind, work_key) {
-            (RouteKind::Read, Some(_)) => {
+        let Some(work_key) = work_key else {
+            let Some(compiled) = self.runtime_cache.routes.get(route_name) else {
                 return IpcResponse::refused(
-                    "invalid_request",
-                    "read routes do not accept work_key",
+                    "unknown_route",
+                    format!("undeclared route '{route_name}'; run `spent capabilities`"),
                     None,
                 );
-            }
-            (RouteKind::Mutation, None) => {
+            };
+            if compiled.config.kind == RouteKind::Mutation {
+                if let Err(resp) = self.enforce_agent_mutation_caller_allowed(caller_uid) {
+                    return *resp;
+                }
                 return IpcResponse::refused(
                     "invalid_request",
                     "mutation routes require --work-key",
                     None,
                 );
             }
-            (RouteKind::Mutation, Some(k)) if k.trim().is_empty() || k.len() > 256 => {
+            return self.execute_read_route(compiled, params_json);
+        };
+
+        if let Err(resp) = self.enforce_agent_mutation_caller_allowed(caller_uid) {
+            return *resp;
+        }
+        if work_key.trim().is_empty() || work_key.len() > MAX_WORK_KEY_BYTES {
+            return IpcResponse::refused(
+                "invalid_request",
+                "work_key must be 1..=256 non-blank UTF-8 bytes",
+                None,
+            );
+        }
+
+        let (parsed_params, canonical_params, params_digest) =
+            match canonicalize_params_and_digest(params_json.as_bytes()) {
+                Ok(v) => v,
+                Err(e) => {
+                    let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(resp) = Self::reject_if_input_echoes_secret(
+                        inner.credential.as_deref(),
+                        &[work_key],
+                        Some(params_json),
+                    ) {
+                        return *resp;
+                    }
+                    return IpcResponse::refused("invalid_request", e, None);
+                }
+            };
+
+        let (phase_a, phase_b_opt) = {
+            let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref fault) = inner.storage_fault {
+                return IpcResponse::uncertain("storage_fault", fault.clone(), None);
+            }
+            if let Err(resp) = Self::reject_if_input_echoes_secret(
+                inner.credential.as_deref(),
+                &[work_key],
+                Some(params_json),
+            ) {
+                return *resp;
+            }
+            let pa = match inner.store.inspect_work_phase_a(PhaseALookup {
+                work_key,
+                caller_uid,
+                route: route_name,
+                params_digest: &params_digest,
+                limits: &self.config.target.limits,
+                failed_evidence_attempts: &inner.failed_evidence_attempts,
+            }) {
+                Ok(v) => v,
+                Err(e) => return IpcResponse::uncertain("storage_error", e, None),
+            };
+            let pb = if matches!(pa, PhaseAWork::Unseen | PhaseAWork::Eligible { .. }) {
+                let auth = match inner.store.load_authority() {
+                    Ok(a) => a,
+                    Err(e) => return IpcResponse::uncertain("storage_error", e, None),
+                };
+                let eff_now = self.current_effective_now(&inner, auth.clock_high_water_unix);
+                match inner.store.lookup_approval_phase_b(
+                    work_key,
+                    caller_uid,
+                    route_name,
+                    &params_digest,
+                    eff_now,
+                ) {
+                    Ok(v) => Some(v),
+                    Err(e) => return IpcResponse::uncertain("storage_error", e, None),
+                }
+            } else {
+                None
+            };
+            (pa, pb)
+        };
+
+        let eligible_existing = match phase_a {
+            PhaseAWork::Unseen => None,
+            PhaseAWork::Unauthorized => {
                 return IpcResponse::refused(
-                    "invalid_request",
-                    "work_key must be 1..=256 non-blank UTF-8 bytes",
+                    "unauthorized",
+                    "work_key belongs to a different caller",
                     None,
                 );
             }
-            _ => {}
-        }
-
-        if route.kind == RouteKind::Read {
-            return self.execute_read_route(compiled, params_json);
-        }
-
-        let work_key = work_key.expect("checked mutation work_key");
-        let resolved_res = route.resolve_request(params_json.as_bytes());
-        let prebuilt = match (&resolved_res, self.pinned_binding_fp.get()) {
-            (Ok(resolved), Some(hint_bfp)) => route
-                .prepare_from_resolved(
-                    route_name,
-                    hint_bfp,
-                    &self.config.target.headers,
-                    resolved.clone(),
-                    Some(&compiled.snapshot_json),
-                )
-                .ok()
-                .map(|p| (hint_bfp.as_str(), p)),
-            _ => None,
+            PhaseAWork::WorkBindingConflict(msg) => {
+                return IpcResponse::refused("work_binding_conflict", msg, None);
+            }
+            PhaseAWork::Settled {
+                disposition,
+                attempt_ref,
+                revision,
+                receipt,
+                acceptance_id,
+            } => {
+                return Self::replayed_work_response(
+                    work_key,
+                    disposition,
+                    &attempt_ref,
+                    revision,
+                    receipt,
+                    acceptance_id,
+                );
+            }
+            PhaseAWork::InFlight {
+                attempt_ref,
+                revision,
+            } => {
+                if wait_secs > 0
+                    && let Some(ref att) = attempt_ref
+                {
+                    return self.wait_for_attempt_settlement(work_key, att, wait_secs);
+                }
+                return self.response_for_disposition_summary(
+                    work_key,
+                    WorkDisposition::InFlight,
+                    attempt_ref,
+                    revision,
+                );
+            }
+            PhaseAWork::Blocked {
+                disposition,
+                attempt_ref,
+                revision,
+            } => {
+                return self.response_for_disposition_summary(
+                    work_key,
+                    disposition,
+                    attempt_ref,
+                    revision,
+                );
+            }
+            PhaseAWork::Eligible {
+                work_id,
+                current_revision,
+                latest_attempt_ref,
+                binding_fp,
+                intent_digest,
+            } => Some(EligibleExisting {
+                work_id,
+                current_revision,
+                latest_attempt_ref,
+                binding_fp,
+                intent_digest,
+            }),
         };
-        let reused_prepared = match self.check_existing_uncertain_before_boot_verify(
+
+        if let Some(phase_b) = phase_b_opt {
+            match phase_b {
+                PhaseBApproval::None | PhaseBApproval::Replaceable => {}
+                PhaseBApproval::Unauthorized => {
+                    return IpcResponse::refused(
+                        "unauthorized",
+                        "work_key belongs to a different caller",
+                        None,
+                    );
+                }
+                PhaseBApproval::WorkBindingConflict(msg) => {
+                    return IpcResponse::refused("work_binding_conflict", msg, None);
+                }
+                PhaseBApproval::ExistingPending {
+                    approval_ref,
+                    expires_at_unix,
+                } => {
+                    return Self::approval_pending_response(
+                        format!("Request is awaiting operator approval ({approval_ref})."),
+                        &approval_ref,
+                        work_key,
+                        route_name,
+                        expires_at_unix,
+                    );
+                }
+                PhaseBApproval::ActiveDenied {
+                    approval_ref,
+                    expires_at_unix,
+                } => {
+                    return Self::approval_denied_response(
+                        &approval_ref,
+                        work_key,
+                        expires_at_unix,
+                    );
+                }
+            }
+        }
+
+        let Some(compiled) = self.runtime_cache.routes.get(route_name) else {
+            return IpcResponse::refused(
+                "unknown_route",
+                format!("undeclared route '{route_name}'; run `spent capabilities`"),
+                None,
+            );
+        };
+        let route = &compiled.config;
+        if route.kind == RouteKind::Read {
+            return IpcResponse::refused(
+                "invalid_request",
+                "read routes do not accept work_key",
+                None,
+            );
+        }
+
+        let resolved = match route.resolve_parsed_request(
+            parsed_params,
+            canonical_params,
+            params_digest,
+            compiled.static_body_json.as_ref(),
+            Some(&compiled.body_allowed_set),
+        ) {
+            Ok(r) => r,
+            Err(e) => return Self::response_for_resolve_error(e),
+        };
+        if let Err(e) = route.validate_work_key_compiled(
             route_name,
+            work_key,
+            &resolved,
+            compiled.work_key_parts.as_deref(),
+        ) {
+            return Self::response_for_resolve_error(e);
+        }
+        let sum_debit = match self.config.extract_sum_debit(route, &resolved) {
+            Ok(d) => d,
+            Err(e) => return Self::response_for_resolve_error(e),
+        };
+        let approval_req = match route.evaluate_approval(&resolved) {
+            Ok(v) => v,
+            Err(e) => return Self::response_for_resolve_error(e),
+        };
+
+        let ctx = MutationCallContext {
             compiled,
+            caller_uid,
+            route_name,
             work_key,
             params_json,
-            resolved_res.as_ref().ok(),
-            prebuilt,
-        ) {
-            EarlyWorkOutcome::Respond(early) => return early,
-            EarlyWorkOutcome::Continue(cached) => cached,
+            wait_secs,
+            resolved,
+            sum_debit,
+            eligible_existing,
         };
+        if let Some((ttl_secs, threshold)) = approval_req {
+            return self.op_call_create_approval(ctx, ttl_secs, threshold);
+        }
+
+        self.op_call_admit_ordinary(ctx)
+    }
+
+    fn op_call_create_approval(
+        self: &Arc<Self>,
+        ctx: MutationCallContext<'_>,
+        ttl_secs: u64,
+        threshold: Option<FieldThreshold>,
+    ) -> IpcResponse {
+        let MutationCallContext {
+            compiled,
+            caller_uid,
+            route_name,
+            work_key,
+            params_json,
+            wait_secs,
+            resolved,
+            sum_debit,
+            eligible_existing,
+        } = ctx;
+        let route = &compiled.config;
+        let outcome = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (effective_now, auth) = match self.check_admission_preconditions(&mut inner, || {
+                format!(
+                    "Daemon is shutting down; retry after restart reusing work_key '{work_key}'."
+                )
+            }) {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            let Some(binding_fp) = auth.binding_fp.clone() else {
+                return IpcResponse::deferred(
+                    "binding_unverified",
+                    NextAction::OperatorRequired,
+                    None,
+                    "Target binding is not verified for this boot; run `spent resume` to verify binding.",
+                    None,
+                );
+            };
+            if inner.binding_probe.is_some() {
+                return IpcResponse::pending(
+                    "binding_unverified",
+                    1,
+                    "Target binding verification is in progress; retry reusing the same work_key.",
+                    None,
+                );
+            }
+            if !inner.binding_verified_this_boot
+                || credential_generation(&inner.credential) != auth.credential_fp
+            {
+                return IpcResponse::deferred(
+                    "binding_unverified",
+                    NextAction::OperatorRequired,
+                    None,
+                    "Target binding is not verified for this boot; run `spent resume` to verify binding.",
+                    None,
+                );
+            }
+            if let Err(resp) = Self::reject_if_input_echoes_secret(
+                inner.credential.as_deref(),
+                &[work_key],
+                Some(params_json),
+            ) {
+                return *resp;
+            }
+            let (work_id, revision_u32, prior_attempt_ref) = match &eligible_existing {
+                Some(ex) => (
+                    ex.work_id.clone(),
+                    ex.current_revision,
+                    ex.latest_attempt_ref.clone(),
+                ),
+                None => {
+                    let wid = match random_uuid_v4() {
+                        Ok(u) => format!("wrk-{u}"),
+                        Err(e) => {
+                            return IpcResponse::uncertain(
+                                "authority_error",
+                                format!("entropy: {e}"),
+                                None,
+                            );
+                        }
+                    };
+                    (wid, 0, None)
+                }
+            };
+            let canonical_params = resolved.canonical_params.clone();
+            let idem_key = route.idempotency_key_header.as_ref().map(|_| {
+                derive_idempotency_key(IdempotencyKeyInput {
+                    authority_uuid: &auth.authority_uuid,
+                    work_id: &work_id,
+                    revision: revision_u32,
+                })
+            });
+            let projection = self.config.project_request(route, &resolved, idem_key);
+            let prepared = match route.prepare_from_resolved(
+                route_name,
+                &binding_fp,
+                &self.config.target.headers,
+                resolved,
+                Some(&compiled.snapshot_json),
+            ) {
+                Ok(p) => p,
+                Err(e) => return IpcResponse::refused("invalid_request", e, None),
+            };
+            if let Some(ref ex) = eligible_existing
+                && (ex.binding_fp != binding_fp || ex.intent_digest != prepared.intent_digest)
+            {
+                return IpcResponse::refused(
+                    "work_intent_mismatch",
+                    format!(
+                        "current route projection for work_key '{work_key}' no longer matches the prior revision's intent"
+                    ),
+                    None,
+                );
+            }
+            let frozen = FrozenRequest {
+                work_id,
+                revision: i64::from(revision_u32),
+                prior_attempt_ref,
+                binding_fp: binding_fp.clone(),
+                credential_fp: auth.credential_fp.clone(),
+                intent_digest: prepared.intent_digest.clone(),
+                sum_debit,
+                threshold,
+                canonical_params,
+                projection,
+            };
+            let failed_set = inner.failed_evidence_attempts.clone();
+            match inner
+                .store
+                .create_or_reuse_pending_approval(PendingApprovalRequest {
+                    work_key,
+                    route: route_name,
+                    caller_uid,
+                    params_digest: &prepared.params_digest,
+                    policy_digest: &self.runtime_cache.policy_digest,
+                    binding_fp: &binding_fp,
+                    credential_fp: &auth.credential_fp,
+                    allowance: self.allowance_limits(),
+                    ttl_secs,
+                    effective_now,
+                    frozen: &frozen,
+                    limits: &self.config.target.limits,
+                    failed_evidence_attempts: &failed_set,
+                }) {
+                Ok(out) => out,
+                Err(e) => {
+                    self.latch_fault(&mut inner, format!("approval_create_authority_error:{e}"));
+                    return IpcResponse::uncertain("authority_error", e, None);
+                }
+            }
+        };
+
+        match outcome {
+            ApprovalCreateOutcome::Created {
+                approval_ref,
+                expires_at_unix,
+            } => {
+                write_stderr_event_nonblocking(&format!(
+                    "spent event=approval_pending approval_ref={approval_ref} route={route_name} expires_at_unix={expires_at_unix}\n"
+                ));
+                Self::approval_pending_response(
+                    format!("Operator approval required ({approval_ref})."),
+                    &approval_ref,
+                    work_key,
+                    route_name,
+                    expires_at_unix,
+                )
+            }
+            ApprovalCreateOutcome::Reused {
+                approval_ref,
+                expires_at_unix,
+            } => Self::approval_pending_response(
+                format!("Request is awaiting operator approval ({approval_ref})."),
+                &approval_ref,
+                work_key,
+                route_name,
+                expires_at_unix,
+            ),
+            ApprovalCreateOutcome::Unauthorized => IpcResponse::refused(
+                "unauthorized",
+                "work_key belongs to a different caller",
+                None,
+            ),
+            ApprovalCreateOutcome::WorkBindingConflict(msg) => {
+                IpcResponse::refused("work_binding_conflict", msg, None)
+            }
+            ApprovalCreateOutcome::WorkIntentMismatch(msg) => {
+                IpcResponse::refused("work_intent_mismatch", msg, None)
+            }
+            ApprovalCreateOutcome::ActiveDenied {
+                approval_ref,
+                expires_at_unix,
+            } => Self::approval_denied_response(&approval_ref, work_key, expires_at_unix),
+            ApprovalCreateOutcome::ReplayedWork {
+                disposition,
+                attempt_ref,
+                revision,
+                receipt,
+                acceptance_id,
+            } => Self::replayed_work_response(
+                work_key,
+                disposition,
+                &attempt_ref,
+                revision,
+                receipt,
+                acceptance_id,
+            ),
+            ApprovalCreateOutcome::BlockedWork {
+                disposition,
+                attempt_ref,
+                revision,
+            } => {
+                if disposition == WorkDisposition::InFlight
+                    && wait_secs > 0
+                    && let Some(ref att) = attempt_ref
+                {
+                    return self.wait_for_attempt_settlement(work_key, att, wait_secs);
+                }
+                self.response_for_disposition_summary(work_key, disposition, attempt_ref, revision)
+            }
+            ApprovalCreateOutcome::AllowanceExceeded { status, detail } => {
+                IpcResponse::refused(status, detail, Some(json!({ "work_key": work_key })))
+            }
+            ApprovalCreateOutcome::TargetGated {
+                status,
+                detail,
+                retry_after_secs,
+            } => Self::response_for_target_gated(
+                status,
+                detail,
+                retry_after_secs,
+                Some(work_key),
+                self.config.has_safe_probe_route(),
+            ),
+            ApprovalCreateOutcome::ClockDiscontinuity(disc) => {
+                IpcResponse::refused("clock_discontinuity", disc, None)
+            }
+            ApprovalCreateOutcome::CapacityExceeded => IpcResponse::refused(
+                "approval_capacity_exceeded",
+                "pending or retained approval capacity exceeded; operator review required",
+                Some(json!({ "work_key": work_key })),
+            ),
+            ApprovalCreateOutcome::RequestTooLarge => IpcResponse::local_error(
+                "approval_request_too_large",
+                format!("frozen approval payload exceeds maximum {MAX_APPROVAL_ROW_BYTES} bytes"),
+            ),
+        }
+    }
+
+    fn op_call_admit_ordinary(self: &Arc<Self>, ctx: MutationCallContext<'_>) -> IpcResponse {
+        let MutationCallContext {
+            compiled,
+            caller_uid,
+            route_name,
+            work_key,
+            params_json,
+            wait_secs,
+            resolved,
+            sum_debit,
+            eligible_existing,
+        } = ctx;
+        let route = &compiled.config;
         let ready = match self.prepare_mutation_admission_context() {
             Ok(v) => v,
             Err(resp) => return *resp,
@@ -290,69 +932,39 @@ impl TargetDaemon {
             return *resp;
         }
 
-        let prepared = match reused_prepared {
-            Some((bfp, prep)) if bfp == binding_fp => prep,
-            _ => match resolved_res {
-                Ok(resolved) => match route.prepare_from_resolved(
-                    route_name,
-                    &binding_fp,
-                    &self.config.target.headers,
-                    resolved,
-                    Some(&compiled.snapshot_json),
-                ) {
-                    Ok(p) => p,
-                    Err(e) => return IpcResponse::refused("invalid_request", e, None),
-                },
-                Err(e) => return IpcResponse::refused("invalid_request", e, None),
-            },
+        let prepared = match route.prepare_from_resolved(
+            route_name,
+            &binding_fp,
+            &self.config.target.headers,
+            resolved,
+            Some(&compiled.snapshot_json),
+        ) {
+            Ok(p) => p,
+            Err(e) => return IpcResponse::refused("invalid_request", e, None),
         };
+
+        if let Some(ref ex) = eligible_existing
+            && (ex.binding_fp != binding_fp || ex.intent_digest != prepared.intent_digest)
+        {
+            return IpcResponse::refused(
+                "work_intent_mismatch",
+                format!(
+                    "current route projection for work_key '{work_key}' no longer matches the prior revision's intent"
+                ),
+                None,
+            );
+        }
 
         let (admission, admitted_cred) = {
             let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !drain_allows_new_admission(self.is_draining()) {
-                return IpcResponse::deferred(
-                    "shutting_down",
-                    NextAction::RetrySameRequest,
-                    Some(1),
-                    format!(
-                        "Daemon is shutting down; retry after restart reusing work_key '{work_key}'."
-                    ),
-                    None,
-                );
-            }
-            if let Some(ref fault) = inner.storage_fault {
-                return IpcResponse::uncertain("storage_fault", fault.clone(), None);
-            }
-            let auth = match self.ensure_origin_matches_pinned_gate(&mut inner) {
-                Ok(a) => a,
-                Err(_) => {
-                    return IpcResponse::deferred(
-                        "paused",
-                        NextAction::OperatorRequired,
-                        None,
-                        "Configured target.origin does not match pinned authority origin; target paused.",
-                        None,
-                    );
-                }
+            let (effective_now, auth) = match self.check_admission_preconditions(&mut inner, || {
+                format!(
+                    "Daemon is shutting down; retry after restart reusing work_key '{work_key}'."
+                )
+            }) {
+                Ok(v) => v,
+                Err(resp) => return *resp,
             };
-            if auth.lifecycle == LifecycleState::Unbound {
-                return IpcResponse::deferred(
-                    "unbound",
-                    NextAction::OperatorRequired,
-                    None,
-                    "Target is unbound; run `spent resume` to verify binding and activate.",
-                    None,
-                );
-            }
-            if auth.lifecycle == LifecycleState::Paused {
-                return IpcResponse::deferred(
-                    "paused",
-                    NextAction::OperatorRequired,
-                    None,
-                    "Target is paused; review `spent health` and run `spent resume` when ready.",
-                    None,
-                );
-            }
             if inner.binding_epoch != expected_epoch
                 || !inner.binding_verified_this_boot
                 || inner.binding_probe.is_some()
@@ -379,17 +991,23 @@ impl TargetDaemon {
             let active_senders_at_limit =
                 inner.active_senders.len() >= self.config.target.limits.max_connections;
             let reconciling = inner.active_reconciliations.clone();
-            match inner.store.admit_ordinary_mutation(
-                work_key,
-                caller_uid,
-                &binding_fp,
-                &prepared,
-                route,
-                &self.config.target.limits,
-                traffic_deferral,
-                active_senders_at_limit,
-                &reconciling,
-            ) {
+            match inner
+                .store
+                .admit_ordinary_mutation(OrdinaryAdmissionRequest {
+                    work_key,
+                    caller_uid,
+                    effective_now,
+                    binding_fp: &binding_fp,
+                    policy_digest: &self.runtime_cache.policy_digest,
+                    allowance: self.allowance_limits(),
+                    sum_debit,
+                    prepared: &prepared,
+                    route,
+                    limits: &self.config.target.limits,
+                    traffic_deferral,
+                    active_senders_at_limit,
+                    reconciling_works: &reconciling,
+                }) {
                 Ok(dec) => {
                     let captured_cred = if let AdmissionDecision::Admitted {
                         ref permit,
@@ -424,8 +1042,26 @@ impl TargetDaemon {
         };
 
         match admission {
+            AdmissionDecision::Unauthorized => IpcResponse::refused(
+                "unauthorized",
+                "work_key belongs to a different caller",
+                None,
+            ),
             AdmissionDecision::WorkBindingConflict(msg) => {
                 IpcResponse::refused("work_binding_conflict", msg, None)
+            }
+            AdmissionDecision::WorkIntentMismatch(msg) => {
+                IpcResponse::refused("work_intent_mismatch", msg, None)
+            }
+            AdmissionDecision::ApprovalDenied {
+                approval_ref,
+                expires_at_unix,
+            } => Self::approval_denied_response(&approval_ref, work_key, expires_at_unix),
+            AdmissionDecision::ClockDiscontinuity(disc) => {
+                IpcResponse::refused("clock_discontinuity", disc, None)
+            }
+            AdmissionDecision::AllowanceExceeded { status, detail } => {
+                IpcResponse::refused(status, detail, Some(json!({ "work_key": work_key })))
             }
             AdmissionDecision::ReplayedSuccess {
                 disposition,
@@ -446,16 +1082,13 @@ impl TargetDaemon {
                     },
                     None => None,
                 };
-                IpcResponse::replayed_ok(
-                    disposition.as_str(),
-                    json!({
-                        "work_key": work_key,
-                        "attempt_ref": attempt.attempt_ref,
-                        "revision": attempt.intent_revision,
-                        "disposition": disposition.as_str(),
-                        "receipt": receipt,
-                        "acceptance_id": attempt.acceptance_id,
-                    }),
+                Self::replayed_work_response(
+                    work_key,
+                    disposition,
+                    &attempt.attempt_ref,
+                    attempt.revision,
+                    receipt,
+                    attempt.acceptance_id,
                 )
             }
             AdmissionDecision::BlockedDisposition {
@@ -483,12 +1116,16 @@ impl TargetDaemon {
             ),
             AdmissionDecision::Admitted { permit, .. } => {
                 let att_ref = permit.attempt().attempt_ref.clone();
-                let revision = permit.attempt().intent_revision;
+                let revision = permit.attempt().revision;
+                let expected_cred_gen = credential_generation(&admitted_cred);
                 self.spawn_mutation_sender(
                     permit,
                     Arc::clone(route),
                     admitted_cred,
                     prepared.wire_body,
+                    expected_epoch,
+                    expected_cred_gen,
+                    false,
                 );
                 if wait_secs > 0 {
                     self.wait_for_attempt_settlement(work_key, &att_ref, wait_secs)
@@ -505,6 +1142,521 @@ impl TargetDaemon {
                         })),
                     )
                 }
+            }
+        }
+    }
+
+    pub(super) fn op_approve(
+        self: &Arc<Self>,
+        peer_uid: u32,
+        approval_ref: &str,
+        confirm: bool,
+    ) -> IpcResponse {
+        if !confirm {
+            return IpcResponse::local_error("invalid_arguments", "approve requires --confirm");
+        }
+        if approval_ref.trim().is_empty() || approval_ref.len() > 128 {
+            return IpcResponse::refused(
+                "approval_not_found",
+                format!("unknown approval_ref '{approval_ref}'"),
+                None,
+            );
+        }
+        let custody = inspect_custody_mode(
+            &self.canonical.path,
+            self.config.target.operator_uid,
+            self.config.target.auth.credential_file.as_deref(),
+        );
+        let two_uid = matches!(self.custody, CustodyMode::TwoUid { .. })
+            && matches!(custody.mode, CustodyMode::TwoUid { .. });
+        let cred_custody = custody.credential_custody;
+        if !two_uid
+            || !cred_custody
+            || !self
+                .config
+                .target
+                .operator_uid
+                .is_some_and(|op| op != 0 && op == peer_uid)
+        {
+            return IpcResponse::refused(
+                "unauthorized",
+                "approve requires configured non-zero target.operator_uid under two-UID custody",
+                None,
+            );
+        }
+
+        {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref fault) = inner.storage_fault {
+                return IpcResponse::uncertain("storage_fault", fault.clone(), None);
+            }
+            if let Err(e) = self.observe_effective_now(&mut inner) {
+                return IpcResponse::uncertain("authority_error", e, None);
+            }
+            let auth = match inner.store.load_authority() {
+                Ok(a) => a,
+                Err(e) => return IpcResponse::uncertain("storage_error", e, None),
+            };
+            if let Some(disc) = Self::active_clock_discontinuity(&auth, &inner) {
+                return IpcResponse::refused("clock_discontinuity", disc, None);
+            }
+        }
+
+        let ready = match self.prepare_mutation_admission_context() {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        let binding_fp = ready.binding_fp;
+        let expected_epoch = ready.epoch;
+
+        let (outcome, admitted_cred, expected_cred_gen) = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (effective_now, auth) = match self.check_admission_preconditions(&mut inner, || {
+                "Daemon is shutting down; approval not consumed.".to_owned()
+            }) {
+                Ok(v) => v,
+                Err(resp) => return *resp,
+            };
+            let live_cred_gen = credential_generation(&inner.credential);
+            if inner.binding_epoch != expected_epoch
+                || !inner.binding_verified_this_boot
+                || inner.binding_probe.is_some()
+                || auth.binding_fp.as_deref() != Some(binding_fp.as_str())
+                || live_cred_gen != auth.credential_fp
+            {
+                return IpcResponse::pending(
+                    "binding_unverified",
+                    1,
+                    "Binding or credential state changed before approval admission; retry.",
+                    None,
+                );
+            }
+            inner.activity.record_logical(ActivityCategory::Mutation);
+            let now_mono = self.mono_ms();
+            let traffic_deferral = inner
+                .traffic
+                .check_dispatch_deferral(false, now_unix_secs(), now_mono)
+                .or_else(|| {
+                    (!inner.binding_verified_this_boot).then(|| (1, "binding_unverified".into()))
+                });
+            let active_senders_at_limit =
+                inner.active_senders.len() >= self.config.target.limits.max_connections;
+            let reconciling = inner.active_reconciliations.clone();
+            let failed_set = inner.failed_evidence_attempts.clone();
+
+            let authority_uuid = self.runtime_cache.authority_uuid.clone();
+            let live_bfp_clone = binding_fp.clone();
+            let res = inner.store.admit_approved_mutation(
+                ApprovedAdmissionRequest {
+                    approval_ref,
+                    operator_uid: peer_uid,
+                    configured_operator_uid: self.config.target.operator_uid,
+                    effective_now,
+                    live_binding_fp: &binding_fp,
+                    live_credential_fp: &live_cred_gen,
+                    loaded_policy_digest: &self.runtime_cache.policy_digest,
+                    allowance: self.allowance_limits(),
+                    limits: &self.config.target.limits,
+                    traffic_deferral,
+                    active_senders_at_limit,
+                    reconciling_works: &reconciling,
+                    failed_evidence_attempts: &failed_set,
+                },
+                |row, frozen| {
+                    if !authorize_approval_decision_core(
+                        self.config.target.operator_uid,
+                        peer_uid,
+                        row.caller_uid,
+                        two_uid,
+                        cred_custody,
+                    ) {
+                        return Ok(None);
+                    }
+                    let Some(compiled) = self.runtime_cache.routes.get(&row.route) else {
+                        return Ok(None);
+                    };
+                    if compiled.config.kind != RouteKind::Mutation {
+                        return Ok(None);
+                    }
+                    let Ok((parsed, canon, pdig)) =
+                        canonicalize_params_and_digest(frozen.canonical_params.as_bytes())
+                    else {
+                        return Ok(None);
+                    };
+                    let Ok(resolved) = compiled.config.resolve_parsed_request(
+                        parsed,
+                        canon,
+                        pdig,
+                        compiled.static_body_json.as_ref(),
+                        Some(&compiled.body_allowed_set),
+                    ) else {
+                        return Ok(None);
+                    };
+                    if compiled
+                        .config
+                        .validate_work_key_compiled(
+                            &row.route,
+                            &row.work_key,
+                            &resolved,
+                            compiled.work_key_parts.as_deref(),
+                        )
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    let Ok(sum_debit) = self.config.extract_sum_debit(&compiled.config, &resolved)
+                    else {
+                        return Ok(None);
+                    };
+                    if sum_debit != frozen.sum_debit {
+                        return Ok(None);
+                    }
+                    match compiled.config.evaluate_approval(&resolved) {
+                        Ok(Some((_, thresh))) if thresh == frozen.threshold => {}
+                        _ => return Ok(None),
+                    }
+                    let Ok(rev_u32) = u32::try_from(frozen.revision) else {
+                        return Ok(None);
+                    };
+                    let idem_key = compiled.config.idempotency_key_header.as_ref().map(|_| {
+                        derive_idempotency_key(IdempotencyKeyInput {
+                            authority_uuid: &authority_uuid,
+                            work_id: &frozen.work_id,
+                            revision: rev_u32,
+                        })
+                    });
+                    let proj = self
+                        .config
+                        .project_request(&compiled.config, &resolved, idem_key);
+                    if proj != frozen.projection {
+                        return Ok(None);
+                    }
+                    let Ok(prepared) = compiled.config.prepare_from_resolved(
+                        &row.route,
+                        &live_bfp_clone,
+                        &self.config.target.headers,
+                        resolved,
+                        Some(&compiled.snapshot_json),
+                    ) else {
+                        return Ok(None);
+                    };
+                    if prepared.params_digest != row.params_digest
+                        || prepared.intent_digest != frozen.intent_digest
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some((prepared, Arc::clone(&compiled.config))))
+                },
+            );
+            match res {
+                Ok(out) => {
+                    let captured_cred = if let ApprovalConsumeOutcome::Admitted {
+                        ref permit,
+                        ref work_id,
+                        ..
+                    } = out
+                    {
+                        inner
+                            .active_senders
+                            .insert(permit.attempt().attempt_ref.clone(), work_id.clone());
+                        inner.credential.clone()
+                    } else {
+                        if matches!(out, ApprovalConsumeOutcome::TargetGated { .. }) {
+                            inner.activity.record_deferred(ActivityCategory::Mutation);
+                        }
+                        None
+                    };
+                    (out, captured_cred, live_cred_gen)
+                }
+                Err(AdmissionError::PostCommitWitnessFailed {
+                    attempt_ref,
+                    message,
+                }) => {
+                    if !attempt_ref.is_empty() {
+                        inner.failed_evidence_attempts.insert(attempt_ref);
+                    }
+                    self.latch_fault(
+                        &mut inner,
+                        format!("approval_consume_authority_error:{message}"),
+                    );
+                    return IpcResponse::uncertain("authority_error", message, None);
+                }
+                Err(AdmissionError::PreCommit(e)) => {
+                    self.latch_fault(&mut inner, format!("approval_consume_authority_error:{e}"));
+                    return IpcResponse::uncertain("authority_error", e, None);
+                }
+            }
+        };
+
+        match outcome {
+            ApprovalConsumeOutcome::Admitted {
+                permit,
+                route,
+                wire_body,
+                ..
+            } => {
+                let att_ref = permit.attempt().attempt_ref.clone();
+                let work_key = permit.attempt().work_key.clone();
+                let revision = permit.attempt().revision;
+                self.spawn_mutation_sender(
+                    *permit,
+                    route,
+                    admitted_cred,
+                    wire_body,
+                    expected_epoch,
+                    expected_cred_gen,
+                    true,
+                );
+                IpcResponse::pending(
+                    "in_flight",
+                    1,
+                    "Approved mutation admitted; inspect approval for settlement.",
+                    Some(json!({
+                        "approval_ref": approval_ref,
+                        "work_key": work_key,
+                        "attempt_ref": att_ref,
+                        "revision": revision,
+                        "disposition": "in_flight",
+                    })),
+                )
+            }
+            ApprovalConsumeOutcome::NotFound => IpcResponse::refused(
+                "approval_not_found",
+                format!("unknown approval_ref '{approval_ref}'"),
+                None,
+            ),
+            ApprovalConsumeOutcome::AlreadyConsumed {
+                approval_ref,
+                work_key,
+                attempt_ref,
+            } => IpcResponse::refused(
+                "approval_consumed",
+                format!("approval '{approval_ref}' was already consumed"),
+                Some(json!({
+                    "approval_ref": approval_ref,
+                    "work_key": work_key,
+                    "attempt_ref": attempt_ref,
+                })),
+            ),
+            ApprovalConsumeOutcome::Denied { work_key } => IpcResponse::refused(
+                "approval_denied",
+                format!("approval '{approval_ref}' was denied"),
+                Some(json!({
+                    "approval_ref": approval_ref,
+                    "work_key": work_key,
+                })),
+            ),
+            ApprovalConsumeOutcome::Invalidated { work_key } => IpcResponse::refused(
+                "approval_invalidated",
+                format!("approval '{approval_ref}' was invalidated due to state or policy drift"),
+                Some(json!({
+                    "approval_ref": approval_ref,
+                    "work_key": work_key,
+                })),
+            ),
+            ApprovalConsumeOutcome::Expired { work_key } => IpcResponse::refused(
+                "approval_expired",
+                format!("approval '{approval_ref}' expired"),
+                Some(json!({
+                    "approval_ref": approval_ref,
+                    "work_key": work_key,
+                })),
+            ),
+            ApprovalConsumeOutcome::Unauthorized => IpcResponse::refused(
+                "unauthorized",
+                "operator cannot approve their own request",
+                None,
+            ),
+            ApprovalConsumeOutcome::ClockDiscontinuity(disc) => {
+                IpcResponse::refused("clock_discontinuity", disc, None)
+            }
+            ApprovalConsumeOutcome::AllowanceExceeded {
+                status,
+                detail,
+                work_key,
+            } => IpcResponse::refused(
+                status,
+                detail,
+                Some(json!({
+                    "approval_ref": approval_ref,
+                    "work_key": work_key,
+                })),
+            ),
+            ApprovalConsumeOutcome::TargetGated {
+                status,
+                detail,
+                retry_after_secs,
+                work_key,
+            } => Self::response_for_target_gated(
+                status,
+                detail,
+                retry_after_secs,
+                Some(&work_key),
+                self.config.has_safe_probe_route(),
+            ),
+        }
+    }
+
+    pub(super) fn op_deny(
+        self: &Arc<Self>,
+        peer_uid: u32,
+        approval_ref: &str,
+        reason: &str,
+    ) -> IpcResponse {
+        if reason.trim().is_empty()
+            || reason.len() > MAX_APPROVAL_REASON_BYTES
+            || reason.bytes().any(|b| b <= 0x1F || b == 0x7F)
+        {
+            return IpcResponse::local_error(
+                "invalid_arguments",
+                format!(
+                    "deny --reason must be 1..={MAX_APPROVAL_REASON_BYTES} non-blank UTF-8 bytes without ASCII control characters"
+                ),
+            );
+        }
+        if approval_ref.trim().is_empty() || approval_ref.len() > 128 {
+            return IpcResponse::refused(
+                "approval_not_found",
+                format!("unknown approval_ref '{approval_ref}'"),
+                None,
+            );
+        }
+        let custody = inspect_custody_mode(
+            &self.canonical.path,
+            self.config.target.operator_uid,
+            self.config.target.auth.credential_file.as_deref(),
+        );
+        let two_uid = matches!(self.custody, CustodyMode::TwoUid { .. })
+            && matches!(custody.mode, CustodyMode::TwoUid { .. });
+        if !two_uid
+            || !custody.credential_custody
+            || !self
+                .config
+                .target
+                .operator_uid
+                .is_some_and(|op| op != 0 && op == peer_uid)
+        {
+            return IpcResponse::refused(
+                "unauthorized",
+                "deny requires configured non-zero target.operator_uid under two-UID custody",
+                None,
+            );
+        }
+
+        let outcome = {
+            let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref fault) = inner.storage_fault {
+                return IpcResponse::uncertain("storage_fault", fault.clone(), None);
+            }
+            let echo_cred = match self.resolve_echo_credential(&inner) {
+                Ok(c) => c,
+                Err(e) => {
+                    return IpcResponse::refused(
+                        "credential_unreadable",
+                        format!("cannot verify credential echo policy for deny reason: {e}"),
+                        None,
+                    );
+                }
+            };
+            if let Err(resp) =
+                Self::reject_if_input_echoes_secret(echo_cred.as_deref(), &[reason], None)
+            {
+                return *resp;
+            }
+            let effective_now = match self.observe_effective_now(&mut inner) {
+                Ok(t) => t,
+                Err(e) => return IpcResponse::uncertain("authority_error", e, None),
+            };
+            let auth = match inner.store.load_authority() {
+                Ok(a) => a,
+                Err(e) => return IpcResponse::uncertain("storage_error", e, None),
+            };
+            if let Some(disc) = Self::active_clock_discontinuity(&auth, &inner) {
+                return IpcResponse::refused("clock_discontinuity", disc, None);
+            }
+            match inner.store.deny_approval(
+                approval_ref,
+                self.config.target.operator_uid,
+                peer_uid,
+                reason,
+                effective_now,
+                |r| {
+                    self.config
+                        .routes
+                        .get(r)
+                        .and_then(|rc| rc.approval.as_ref())
+                        .map(|a| a.ttl_secs)
+                },
+            ) {
+                Ok(o) => o,
+                Err(e) => {
+                    self.latch_fault(&mut inner, format!("approval_deny_authority_error:{e}"));
+                    return IpcResponse::uncertain("authority_error", e, None);
+                }
+            }
+        };
+
+        match outcome {
+            ApprovalDenyOutcome::Denied {
+                approval_ref,
+                expires_at_unix,
+            } => IpcResponse::ok(
+                "ok",
+                json!({
+                    "approval_ref": approval_ref,
+                    "state": "denied",
+                    "expires_at_unix": expires_at_unix,
+                }),
+            ),
+            ApprovalDenyOutcome::NotFound => IpcResponse::refused(
+                "approval_not_found",
+                format!("unknown approval_ref '{approval_ref}'"),
+                None,
+            ),
+            ApprovalDenyOutcome::AlreadyConsumed {
+                approval_ref,
+                work_key,
+                attempt_ref,
+            } => IpcResponse::refused(
+                "approval_consumed",
+                format!("approval '{approval_ref}' was already consumed"),
+                Some(json!({
+                    "approval_ref": approval_ref,
+                    "work_key": work_key,
+                    "attempt_ref": attempt_ref,
+                })),
+            ),
+            ApprovalDenyOutcome::AlreadyDenied { work_key } => IpcResponse::refused(
+                "approval_denied",
+                format!("approval '{approval_ref}' was already denied"),
+                Some(json!({
+                    "approval_ref": approval_ref,
+                    "work_key": work_key,
+                })),
+            ),
+            ApprovalDenyOutcome::Invalidated { work_key } => IpcResponse::refused(
+                "approval_invalidated",
+                format!("approval '{approval_ref}' was invalidated"),
+                Some(json!({
+                    "approval_ref": approval_ref,
+                    "work_key": work_key,
+                })),
+            ),
+            ApprovalDenyOutcome::Expired { work_key } => IpcResponse::refused(
+                "approval_expired",
+                format!("approval '{approval_ref}' expired"),
+                Some(json!({
+                    "approval_ref": approval_ref,
+                    "work_key": work_key,
+                })),
+            ),
+            ApprovalDenyOutcome::Unauthorized => IpcResponse::refused(
+                "unauthorized",
+                "operator cannot deny their own request",
+                None,
+            ),
+            ApprovalDenyOutcome::ClockDiscontinuity(disc) => {
+                IpcResponse::refused("clock_discontinuity", disc, None)
             }
         }
     }
@@ -991,12 +2143,16 @@ impl TargetDaemon {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_mutation_sender(
         self: &Arc<Self>,
         permit: DispatchPermit,
         route: Arc<RouteConfig>,
         cred: Option<Arc<LoadedCredential>>,
         wire_body: Option<Vec<u8>>,
+        expected_binding_epoch: u64,
+        expected_cred_gen: String,
+        is_approved: bool,
     ) {
         struct SenderExitGuard {
             gate: Arc<(
@@ -1033,7 +2189,15 @@ impl TargetDaemon {
             .spawn(move || {
                 let _exit_guard = exit_guard;
                 let daemon = daemon;
-                daemon.run_mutation_sender(permit, route, cred, wire_body);
+                daemon.run_mutation_sender(
+                    permit,
+                    route,
+                    cred,
+                    wire_body,
+                    expected_binding_epoch,
+                    &expected_cred_gen,
+                    is_approved,
+                );
                 drop(daemon);
             });
         if let Err(e) = res {
@@ -1068,12 +2232,16 @@ impl TargetDaemon {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_mutation_sender(
         self: &Arc<Self>,
         permit: DispatchPermit,
         route: Arc<RouteConfig>,
         cred: Option<Arc<LoadedCredential>>,
         wire_body: Option<Vec<u8>>,
+        expected_binding_epoch: u64,
+        expected_cred_gen: &str,
+        is_approved: bool,
     ) {
         let attempt = permit.consume();
         let idem = route
@@ -1114,7 +2282,49 @@ impl TargetDaemon {
             let restricted = inner
                 .storage_fault
                 .clone()
-                .or_else(|| self.ensure_origin_matches_pinned_gate(&mut inner).err())
+                .or_else(|| {
+                    self.is_draining()
+                        .then(|| "pre_send_shutting_down".to_owned())
+                })
+                .or_else(|| {
+                    if is_approved
+                        || inner.persisted_clock_discontinuity.is_some()
+                        || inner.traffic.clock_discontinuity.is_some()
+                    {
+                        if let Err(e) = self.observe_effective_now(&mut inner) {
+                            return Some(format!("pre_send_clock_error:{e}"));
+                        }
+                        if inner.persisted_clock_discontinuity.is_some()
+                            || inner.traffic.clock_discontinuity.is_some()
+                        {
+                            return Some("pre_send_clock_discontinuity".to_owned());
+                        }
+                    }
+                    None
+                })
+                .or_else(
+                    || match self.ensure_origin_matches_pinned_gate(&mut inner) {
+                        Err(e) => Some(e),
+                        Ok(gate) if gate.lifecycle != LifecycleState::Running => {
+                            Some(format!("pre_send_lifecycle_{}", gate.lifecycle.as_str()))
+                        }
+                        Ok(_)
+                            if inner.binding_epoch != expected_binding_epoch
+                                || !inner.binding_verified_this_boot
+                                || inner.binding_probe.is_some() =>
+                        {
+                            Some("pre_send_binding_changed".to_owned())
+                        }
+                        Ok(gate)
+                            if gate.credential_fp != expected_cred_gen
+                                || credential_generation(&inner.credential)
+                                    != expected_cred_gen =>
+                        {
+                            Some("pre_send_credential_changed".to_owned())
+                        }
+                        Ok(_) => None,
+                    },
+                )
                 .or_else(|| {
                     inner
                         .traffic
@@ -1352,7 +2562,7 @@ impl TargetDaemon {
                                             "storage_error",
                                             format!("failed inspecting work '{work_key}': {e}"),
                                             Some(
-                                                json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision }),
+                                                json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.revision }),
                                             ),
                                         ),
                                         true,
@@ -1367,7 +2577,7 @@ impl TargetDaemon {
                                         a.attempt_ref
                                     ),
                                     Some(
-                                        json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "local_abort_limit" }),
+                                        json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.revision, "disposition": "local_abort_limit" }),
                                     ),
                                 ),
                                 Some("blocked_capacity") => IpcResponse::refused(
@@ -1377,7 +2587,7 @@ impl TargetDaemon {
                                         a.attempt_ref
                                     ),
                                     Some(
-                                        json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "blocked_capacity" }),
+                                        json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.revision, "disposition": "blocked_capacity" }),
                                     ),
                                 ),
                                 _ => IpcResponse::pending(
@@ -1387,7 +2597,7 @@ impl TargetDaemon {
                                         "Attempt aborted locally before dispatch; safe to retry with same work_key '{work_key}'."
                                     ),
                                     Some(
-                                        json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "aborted_local" }),
+                                        json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.revision, "disposition": "aborted_local" }),
                                     ),
                                 ),
                             }
@@ -1416,7 +2626,7 @@ impl TargetDaemon {
                                 json!({
                                     "work_key": work_key,
                                     "attempt_ref": a.attempt_ref,
-                                    "revision": a.intent_revision,
+                                    "revision": a.revision,
                                     "disposition": a.state,
                                     "receipt": receipt,
                                     "acceptance_id": a.acceptance_id,
@@ -1427,7 +2637,7 @@ impl TargetDaemon {
                             "not_executed",
                             format!("attempt {attempt_ref} confirmed not_executed"),
                             Some(
-                                json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": "replacement_required" }),
+                                json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.revision, "disposition": "replacement_required" }),
                             ),
                         ),
                         _ => {
@@ -1442,7 +2652,7 @@ impl TargetDaemon {
                                 a.state.clone(),
                                 msg,
                                 Some(
-                                    json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.intent_revision, "disposition": a.state }),
+                                    json!({ "work_key": work_key, "attempt_ref": a.attempt_ref, "revision": a.revision, "disposition": a.state }),
                                 ),
                             )
                         }
@@ -1477,119 +2687,18 @@ impl TargetDaemon {
         resp
     }
 
-    fn check_existing_uncertain_before_boot_verify(
-        &self,
-        route_name: &str,
-        compiled: &CompiledRoute,
-        work_key: &str,
-        params_json: &str,
-        resolved_opt: Option<&ResolvedRequest>,
-        prebuilt: Option<(&str, PreparedRequest)>,
-    ) -> EarlyWorkOutcome {
-        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.storage_fault.is_some() {
-            return EarlyWorkOutcome::Continue(None);
-        }
-        if let Err(resp) = Self::reject_if_input_echoes_secret(
-            inner.credential.as_deref(),
-            &[work_key],
-            Some(params_json),
-        ) {
-            return EarlyWorkOutcome::Respond(*resp);
-        }
-        let Ok(gate) = self.ensure_origin_matches_pinned_gate(&mut inner) else {
-            return EarlyWorkOutcome::Continue(None);
-        };
-        let Some(binding_fp) = gate.binding_fp else {
-            return EarlyWorkOutcome::Continue(None);
-        };
-        let _ = self.pinned_binding_fp.set(binding_fp.clone());
-        let prepared = match prebuilt {
-            Some((hint, prep)) if hint == binding_fp => prep,
-            _ => {
-                let Some(resolved) = resolved_opt else {
-                    return EarlyWorkOutcome::Continue(None);
-                };
-                match compiled.config.prepare_from_resolved(
-                    route_name,
-                    &binding_fp,
-                    &self.config.target.headers,
-                    resolved.clone(),
-                    Some(&compiled.snapshot_json),
-                ) {
-                    Ok(p) => p,
-                    Err(_) => return EarlyWorkOutcome::Continue(None),
-                }
-            }
-        };
-        match inner.store.inspect_existing_work_fast(
-            work_key,
-            route_name,
-            &binding_fp,
-            &prepared.intent_digest,
-            &self.config.target.limits,
-            &inner.failed_evidence_attempts,
-        ) {
-            Ok(FastWorkCheck::Conflict(conflict_msg)) => EarlyWorkOutcome::Respond(
-                IpcResponse::refused("work_binding_conflict", conflict_msg, None),
-            ),
-            Ok(FastWorkCheck::Settled {
-                disposition,
-                attempt_ref,
-                revision,
-                receipt,
-                acceptance_id,
-            }) => EarlyWorkOutcome::Respond(IpcResponse::replayed_ok(
-                disposition.as_str(),
-                json!({
-                    "work_key": work_key,
-                    "attempt_ref": attempt_ref,
-                    "revision": revision,
-                    "disposition": disposition.as_str(),
-                    "receipt": receipt,
-                    "acceptance_id": acceptance_id,
-                }),
-            )),
-            Ok(FastWorkCheck::UncertainOrDisputed {
-                disposition,
-                attempt_ref,
-                revision,
-            }) => {
-                let data = json!({
-                    "work_key": work_key,
-                    "disposition": disposition.as_str(),
-                    "attempt_ref": attempt_ref,
-                    "revision": revision,
-                });
-                let msg = if disposition == WorkDisposition::Unknown {
-                    "Outcome unknown; inspect the original work for evidence.".to_owned()
-                } else {
-                    format!("Operation disposition is {}", disposition.as_str())
-                };
-                EarlyWorkOutcome::Respond(IpcResponse::uncertain(
-                    disposition.as_str(),
-                    msg,
-                    Some(data),
-                ))
-            }
-            Err(e) => EarlyWorkOutcome::Respond(IpcResponse::uncertain("storage_error", e, None)),
-            Ok(FastWorkCheck::NotFound | FastWorkCheck::Other) => {
-                EarlyWorkOutcome::Continue(Some((binding_fp, prepared)))
-            }
-        }
-    }
-
-    fn response_for_disposition(
+    fn response_for_disposition_summary(
         &self,
         work_key: &str,
         disposition: WorkDisposition,
-        latest: Option<AttemptRecord>,
+        attempt_ref: Option<String>,
+        revision: Option<u32>,
     ) -> IpcResponse {
         let data = json!({
             "work_key": work_key,
             "disposition": disposition.as_str(),
-            "attempt_ref": latest.as_ref().map(|a| a.attempt_ref.clone()),
-            "revision": latest.as_ref().map(|a| a.intent_revision),
+            "attempt_ref": attempt_ref,
+            "revision": revision,
         });
         match exit_code_for_disposition(disposition) {
             2 => IpcResponse::pending(
@@ -1618,5 +2727,19 @@ impl TargetDaemon {
             }
             _ => IpcResponse::ok(disposition.as_str(), data),
         }
+    }
+
+    fn response_for_disposition(
+        &self,
+        work_key: &str,
+        disposition: WorkDisposition,
+        latest: Option<AttemptRecord>,
+    ) -> IpcResponse {
+        self.response_for_disposition_summary(
+            work_key,
+            disposition,
+            latest.as_ref().map(|a| a.attempt_ref.clone()),
+            latest.as_ref().map(|a| a.revision),
+        )
     }
 }

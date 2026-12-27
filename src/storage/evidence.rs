@@ -156,6 +156,13 @@ impl AuthorityStore {
         .map_err(|e| format!("touch work: {e}"))?;
 
         tx.commit().map_err(|e| format!("evidence commit: {e}"))?;
+        let was_unresolved = matches!(cur_state, AttemptState::Unknown | AttemptState::Disputed);
+        let is_unresolved = matches!(next_state, AttemptState::Unknown | AttemptState::Disputed);
+        if !was_unresolved && is_unresolved {
+            self.committed_unresolved = self.committed_unresolved.saturating_add(1);
+        } else if was_unresolved && !is_unresolved {
+            self.committed_unresolved = self.committed_unresolved.saturating_sub(1);
+        }
         self.note_write_committed();
 
         self.load_attempt_by_ref(attempt_ref)?

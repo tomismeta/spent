@@ -1,9 +1,9 @@
 [package]
 name = "spent"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.96"
-description = "Local API write boundary for agents"
+description = "At-most-once HTTP write dispatch for agents. Optional field bounds, key checks, finite allowances, and operator approval."
 homepage = "https://spent.sh"
 repository = "https://github.com/tomismeta/spent"
 license = "MIT"

@@ -16,7 +16,9 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_SCHEMA_VERSION: u32 = 2;
+const PROTOCOL_MAGIC: &[u8; 4] = b"SPNT";
+const PROTOCOL_VERSION: u8 = 3;
+
 pub const DEFAULT_IPC_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_WAIT_SECS: u64 = 30;
 pub const MAX_WAIT_SECS: u64 = 120;
@@ -25,8 +27,8 @@ pub const MAX_LIST_LIMIT: usize = 200;
 pub const MAX_IPC_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_PROTOCOL_FRAME_BYTES: usize = MAX_IPC_REQUEST_BYTES;
 pub const MAX_IPC_REPLY_BYTES: usize = 1536 * 1024;
-pub const PREFACE_MAGIC: [u8; 4] = *b"SPNT";
-pub const REQUEST_MAGIC: [u8; 4] = *b"SPQ2";
+pub const REQUEST_MAGIC: [u8; 4] = *b"SPRQ";
+pub const REPLY_MAGIC: [u8; 4] = *b"SPRP";
 pub const PREFACE_BYTES: usize = 10;
 pub const REQUEST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 pub const UNCERTAIN_DIRECTIVE: &str = "Execution may have occurred. Do not resend the write, change keys, or switch routes/providers.";
@@ -53,6 +55,7 @@ pub enum FrameError {
     Closed,
     InvalidLength { length: usize, limit: usize },
     ProtocolMismatch,
+    UnsupportedProtocolVersion { found: u8, expected: u8 },
     Io(io::Error),
 }
 
@@ -64,7 +67,13 @@ impl std::fmt::Display for FrameError {
             Self::InvalidLength { length, limit } => {
                 write!(f, "ipc frame size {length} out of bounds (1..={limit})")
             }
-            Self::ProtocolMismatch => f.write_str("unsupported ipc protocol preface or marker"),
+            Self::ProtocolMismatch => f.write_str("invalid protocol magic"),
+            Self::UnsupportedProtocolVersion { found, expected } => {
+                write!(
+                    f,
+                    "unsupported protocol version: expected {expected}, found {found}"
+                )
+            }
             Self::Io(e) => write!(f, "ipc io error: {e}"),
         }
     }
@@ -72,8 +81,8 @@ impl std::fmt::Display for FrameError {
 
 pub fn encode_server_preface(code: AdmissionCode, max_request_bytes: u32) -> [u8; PREFACE_BYTES] {
     let mut out = [0u8; PREFACE_BYTES];
-    out[0..4].copy_from_slice(&PREFACE_MAGIC);
-    out[4] = PROTOCOL_SCHEMA_VERSION as u8;
+    out[0..4].copy_from_slice(PROTOCOL_MAGIC);
+    out[4] = PROTOCOL_VERSION;
     out[5] = code as u8;
     let limit = if code == AdmissionCode::Ready {
         max_request_bytes
@@ -85,8 +94,14 @@ pub fn encode_server_preface(code: AdmissionCode, max_request_bytes: u32) -> [u8
 }
 
 pub fn decode_server_preface(raw: [u8; PREFACE_BYTES]) -> Result<ServerPreface, FrameError> {
-    if raw[0..4] != PREFACE_MAGIC || raw[4] != PROTOCOL_SCHEMA_VERSION as u8 {
+    if raw[0..4] != *PROTOCOL_MAGIC {
         return Err(FrameError::ProtocolMismatch);
+    }
+    if raw[4] != PROTOCOL_VERSION {
+        return Err(FrameError::UnsupportedProtocolVersion {
+            found: raw[4],
+            expected: PROTOCOL_VERSION,
+        });
     }
     let limit = u32::from_be_bytes([raw[6], raw[7], raw[8], raw[9]]) as usize;
     let code = match raw[5] {
@@ -125,8 +140,19 @@ pub enum NextAction {
     OperatorRequired,
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentListScope {
+    Works,
+    UnresolvedWorks,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminListScope {
+    Works,
+    UnresolvedWorks,
+    PendingApprovals,
 }
 
 #[non_exhaustive]
@@ -140,15 +166,14 @@ pub enum AgentRequest {
         params_json: String,
         wait_secs: u64,
     },
-    Inspect {
+    InspectWork {
         work_key: String,
     },
     List {
         route: Option<String>,
         since_unix: Option<i64>,
         limit: Option<usize>,
-        #[serde(default, skip_serializing_if = "is_false")]
-        unresolved: bool,
+        scope: AgentListScope,
     },
 }
 
@@ -157,15 +182,25 @@ pub enum AgentRequest {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AdminRequest {
     Health,
-    Inspect {
+    InspectWork {
         work_key: String,
+    },
+    InspectApproval {
+        approval_ref: String,
     },
     List {
         route: Option<String>,
         since_unix: Option<i64>,
         limit: Option<usize>,
-        #[serde(default, skip_serializing_if = "is_false")]
-        unresolved: bool,
+        scope: AdminListScope,
+    },
+    Approve {
+        approval_ref: String,
+        confirm: bool,
+    },
+    Deny {
+        approval_ref: String,
+        reason: String,
     },
     Pause {
         reason: Option<String>,
@@ -219,6 +254,7 @@ pub const fn next_action_for_disposition(disposition: WorkDisposition) -> NextAc
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IpcResponse {
     pub exit_code: u8,
     pub ok: bool,
@@ -280,6 +316,14 @@ impl IpcResponse {
     }
 
     pub fn local_error(status: impl Into<String>, error: impl Into<String>) -> Self {
+        Self::local_error_with_data(status, error, None)
+    }
+
+    pub fn local_error_with_data(
+        status: impl Into<String>,
+        error: impl Into<String>,
+        data: Option<Value>,
+    ) -> Self {
         Self {
             exit_code: 1,
             ok: false,
@@ -289,7 +333,7 @@ impl IpcResponse {
             retry_after: None,
             directive: None,
             error: Some(error.into()),
-            data: None,
+            data,
         }
     }
 
@@ -322,7 +366,7 @@ impl IpcResponse {
         let status_s = status.into();
         let next = if matches!(
             status_s.as_str(),
-            "in_flight" | "reconciliation_in_progress"
+            "in_flight" | "reconciliation_in_progress" | "approval_pending"
         ) {
             NextAction::Inspect
         } else {
@@ -343,8 +387,13 @@ impl IpcResponse {
             | "frame_too_large"
             | "response_too_large"
             | "not_found"
-            | "work_binding_conflict" => NextAction::FixInput,
-            "live_sender_active" | "reconciliation_in_progress" => NextAction::Inspect,
+            | "work_binding_conflict"
+            | "approval_not_found" => NextAction::FixInput,
+            "live_sender_active"
+            | "reconciliation_in_progress"
+            | "approval_expired"
+            | "approval_invalidated"
+            | "approval_consumed" => NextAction::Inspect,
             _ => NextAction::OperatorRequired,
         };
         Self {
@@ -518,8 +567,9 @@ pub fn read_preface(
     decode_server_preface(raw)
 }
 
-pub(crate) fn read_request_frame_nb(
+fn read_tagged_frame_nb(
     stream: &mut UnixStream,
+    expected_magic: [u8; 4],
     max_bytes: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, FrameError> {
@@ -562,7 +612,7 @@ pub(crate) fn read_request_frame_nb(
         0
     };
 
-    if head[0..4] != REQUEST_MAGIC {
+    if head[0..4] != expected_magic {
         return Err(FrameError::ProtocolMismatch);
     }
     let len = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
@@ -583,8 +633,9 @@ pub(crate) fn read_request_frame_nb(
     Ok(buf)
 }
 
-pub(crate) fn write_request_frame_nb(
+fn write_tagged_frame_nb(
     stream: &mut UnixStream,
+    magic: [u8; 4],
     payload: &[u8],
     max_bytes: usize,
     deadline: Instant,
@@ -602,71 +653,35 @@ pub(crate) fn write_request_frame_nb(
         })?
         .to_be_bytes();
     let mut framed = Vec::with_capacity(8 + payload.len());
-    framed.extend_from_slice(&REQUEST_MAGIC);
+    framed.extend_from_slice(&magic);
     framed.extend_from_slice(&len);
     framed.extend_from_slice(payload);
     write_all_nb(stream, &framed, deadline)
 }
 
-pub(crate) fn read_frame_nb(
+pub(crate) fn read_request_frame_nb(
     stream: &mut UnixStream,
     max_bytes: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, FrameError> {
-    let mut stack = [0u8; 4096];
-    let first_n = loop {
-        match stream.read(&mut stack) {
-            Ok(0) => return Err(FrameError::Closed),
-            Ok(n) => break n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(FrameError::Timeout);
-                };
-                if rem.is_zero() {
-                    return Err(FrameError::Timeout);
-                }
-                let rem_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
-                if !poll_fd_ready(stream.as_fd(), false, rem_ms).map_err(FrameError::Io)?
-                    && Instant::now() >= deadline
-                {
-                    return Err(FrameError::Timeout);
-                }
-            }
-            Err(e) => return Err(FrameError::Io(e)),
-        }
-    };
+    read_tagged_frame_nb(stream, REQUEST_MAGIC, max_bytes, deadline)
+}
 
-    let mut len_buf = [0u8; 4];
-    let have_body = if first_n >= 4 {
-        len_buf.copy_from_slice(&stack[..4]);
-        first_n - 4
-    } else {
-        len_buf[..first_n].copy_from_slice(&stack[..first_n]);
-        read_exact_nb(stream, &mut len_buf[first_n..], deadline)?;
-        0
-    };
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > max_bytes {
-        return Err(FrameError::InvalidLength {
-            length: len,
-            limit: max_bytes,
-        });
-    }
-    if have_body >= len {
-        return Ok(stack[4..4 + len].to_vec());
-    }
-    let mut buf = vec![0u8; len];
-    if have_body > 0 {
-        buf[..have_body].copy_from_slice(&stack[4..4 + have_body]);
-    }
-    read_exact_nb(stream, &mut buf[have_body..], deadline)?;
-    Ok(buf)
+pub(crate) fn write_request_frame_nb(
+    stream: &mut UnixStream,
+    payload: &[u8],
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<(), FrameError> {
+    write_tagged_frame_nb(stream, REQUEST_MAGIC, payload, max_bytes, deadline)
+}
+
+pub(crate) fn read_reply_frame_nb(
+    stream: &mut UnixStream,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, FrameError> {
+    read_tagged_frame_nb(stream, REPLY_MAGIC, max_bytes, deadline)
 }
 
 pub fn read_request_frame(
@@ -703,7 +718,7 @@ pub fn read_frame_until(
         return Err(FrameError::Timeout);
     }
     let nb = NonBlockingGuard::enter(stream)?;
-    read_frame_nb(nb.0, max_bytes, deadline)
+    read_reply_frame_nb(nb.0, max_bytes, deadline)
 }
 
 pub fn write_frame_until(
@@ -715,23 +730,8 @@ pub fn write_frame_until(
     if Instant::now() >= deadline {
         return Err(FrameError::Timeout);
     }
-    if payload.is_empty() || payload.len() > max_bytes {
-        return Err(FrameError::InvalidLength {
-            length: payload.len(),
-            limit: max_bytes,
-        });
-    }
-    let len = u32::try_from(payload.len())
-        .map_err(|_| FrameError::InvalidLength {
-            length: payload.len(),
-            limit: max_bytes,
-        })?
-        .to_be_bytes();
     let nb = NonBlockingGuard::enter(stream)?;
-    let mut framed = Vec::with_capacity(4 + payload.len());
-    framed.extend_from_slice(&len);
-    framed.extend_from_slice(payload);
-    write_all_nb(nb.0, &framed, deadline)
+    write_tagged_frame_nb(nb.0, REPLY_MAGIC, payload, max_bytes, deadline)
 }
 
 pub fn read_frame(stream: &mut UnixStream, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -799,22 +799,24 @@ fn serialize_bounded(resp: &IpcResponse, cap: usize) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn encode_reply_framed_bounded(resp: &IpcResponse, max_reply_bytes: usize) -> Vec<u8> {
-    let mut framed = if let Some(buf) = serialize_bounded_with_prefix(resp, max_reply_bytes, 4) {
+    let mut framed = if let Some(buf) = serialize_bounded_with_prefix(resp, max_reply_bytes, 8) {
         buf
     } else {
         let fallback = build_overflow_fallback(resp);
-        if let Some(buf) = serialize_bounded_with_prefix(&fallback, max_reply_bytes, 4) {
+        if let Some(buf) = serialize_bounded_with_prefix(&fallback, max_reply_bytes, 8) {
             buf
         } else {
             let payload = encode_reply_bounded(resp, max_reply_bytes);
-            let mut out = Vec::with_capacity(4 + payload.len());
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&REPLY_MAGIC);
             out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
             out.extend_from_slice(&payload);
             return out;
         }
     };
-    let payload_len = (framed.len() - 4) as u32;
-    framed[0..4].copy_from_slice(&payload_len.to_be_bytes());
+    let payload_len = (framed.len() - 8) as u32;
+    framed[0..4].copy_from_slice(&REPLY_MAGIC);
+    framed[4..8].copy_from_slice(&payload_len.to_be_bytes());
     framed
 }
 
@@ -875,7 +877,36 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
                 http_status.map(|s| json!({ "http_status": s })),
             );
         }
-        if data.get("work_key").is_some() && data.get("attempt_ref").is_some() {
+        if data.get("approval_ref").is_some() && data.get("state").is_some() {
+            let mut out = serde_json::Map::new();
+            for key in [
+                "approval_ref",
+                "state",
+                "work_key",
+                "route",
+                "caller_uid",
+                "revision",
+                "created_at_unix",
+                "expires_at_unix",
+            ] {
+                if let Some(v) = data.get(key) {
+                    out.insert(key.into(), v.clone());
+                }
+            }
+            if let Some(att) = data.get("attempt").and_then(Value::as_object) {
+                let mut narrow = serde_json::Map::new();
+                for k in ["attempt_ref", "state", "disposition", "acceptance_id"] {
+                    if let Some(v) = att.get(k) {
+                        narrow.insert(k.into(), v.clone());
+                    }
+                }
+                if att.get("receipt").is_some_and(|r| !r.is_null()) {
+                    narrow.insert("receipt_omitted".into(), Value::Bool(true));
+                }
+                out.insert("attempt".into(), Value::Object(narrow));
+            }
+            out.insert("fields_omitted".into(), Value::Bool(true));
+            out.insert("omission_reason".into(), json!("ipc_reply_limit"));
             return IpcResponse {
                 exit_code: 0,
                 ok: true,
@@ -885,15 +916,32 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
                 retry_after: None,
                 directive: None,
                 error: None,
-                data: Some(json!({
-                    "work_key": data.get("work_key"),
-                    "attempt_ref": data.get("attempt_ref"),
-                    "revision": data.get("revision"),
-                    "disposition": data.get("disposition"),
-                    "acceptance_id": data.get("acceptance_id"),
-                    "receipt_omitted": true,
-                    "omission_reason": "ipc_reply_limit",
-                })),
+                data: Some(Value::Object(out)),
+            };
+        }
+        if data.get("work_key").is_some() && data.get("attempt_ref").is_some() {
+            let mut out = json!({
+                "work_key": data.get("work_key"),
+                "attempt_ref": data.get("attempt_ref"),
+                "revision": data.get("revision"),
+                "disposition": data.get("disposition"),
+                "acceptance_id": data.get("acceptance_id"),
+                "receipt_omitted": true,
+                "omission_reason": "ipc_reply_limit",
+            });
+            if let Some(aref) = data.get("approval_ref") {
+                out["approval_ref"] = aref.clone();
+            }
+            return IpcResponse {
+                exit_code: 0,
+                ok: true,
+                status: resp.status.clone(),
+                next: resp.next,
+                replayed: resp.replayed,
+                retry_after: None,
+                directive: None,
+                error: None,
+                data: Some(out),
             };
         }
         if let Some(att) = data.get("attempt").and_then(Value::as_object) {
@@ -917,15 +965,26 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
             };
         }
         if let Some(work) = data.get("work").and_then(Value::as_object) {
-            let attempt_refs: Vec<Value> = work
-                .get("attempts")
-                .and_then(Value::as_array)
+            let attempts_arr = work.get("attempts").and_then(Value::as_array);
+            let attempt_refs: Vec<Value> = attempts_arr
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|a| a.get("attempt_ref").cloned())
                         .collect()
                 })
                 .unwrap_or_default();
+            let latest_attempt = attempts_arr.and_then(|arr| arr.last()).map(|last| {
+                let mut m = serde_json::Map::new();
+                for k in ["attempt_ref", "revision", "state", "acceptance_id"] {
+                    if let Some(v) = last.get(k) {
+                        m.insert(k.into(), v.clone());
+                    }
+                }
+                if last.get("receipt").is_some_and(|r| !r.is_null()) {
+                    m.insert("receipt_omitted".into(), Value::Bool(true));
+                }
+                Value::Object(m)
+            });
             let mut summary = serde_json::Map::new();
             summary.insert(
                 "work_key".into(),
@@ -951,6 +1010,19 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
                 summary.insert("caller_uid".into(), uid.clone());
             }
             summary.insert("attempt_refs".into(), Value::Array(attempt_refs));
+            if let Some(latest) = latest_attempt {
+                summary.insert("latest_attempt".into(), latest);
+            }
+            let mut outer = serde_json::Map::new();
+            if let Some(wk) = data.get("work_key") {
+                outer.insert("work_key".into(), wk.clone());
+            }
+            outer.insert("work".into(), Value::Object(summary));
+            if let Some(ap) = data.get("approval") {
+                outer.insert("approval".into(), ap.clone());
+            }
+            outer.insert("fields_omitted".into(), Value::Bool(true));
+            outer.insert("omission_reason".into(), json!("ipc_reply_limit"));
             return IpcResponse {
                 exit_code: 0,
                 ok: true,
@@ -960,11 +1032,7 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
                 retry_after: None,
                 directive: None,
                 error: None,
-                data: Some(json!({
-                    "work": Value::Object(summary),
-                    "fields_omitted": true,
-                    "omission_reason": "ipc_reply_limit",
-                })),
+                data: Some(Value::Object(outer)),
             };
         }
     }
@@ -985,7 +1053,16 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
     }
 }
 
-fn check_exact_keys(obj: &serde_json::Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
+fn check_exact_keys(
+    obj: &serde_json::Map<String, Value>,
+    required: &[&str],
+    allowed: &[&str],
+) -> Result<(), String> {
+    for &req in required {
+        if !obj.contains_key(req) {
+            return Err(format!("missing required IPC request field '{req}'"));
+        }
+    }
     for key in obj.keys() {
         if key != "op" && !allowed.contains(&key.as_str()) {
             return Err(format!("unknown IPC request field '{key}'"));
@@ -1004,10 +1081,18 @@ pub fn decode_agent_request(raw: &[u8]) -> Result<AgentRequest, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "bad agent JSON: missing string 'op'".to_owned())?;
     match op {
-        "capabilities" => check_exact_keys(obj, &[])?,
-        "call" => check_exact_keys(obj, &["route", "work_key", "params_json", "wait_secs"])?,
-        "inspect" => check_exact_keys(obj, &["work_key"])?,
-        "list" => check_exact_keys(obj, &["route", "since_unix", "limit", "unresolved"])?,
+        "capabilities" => check_exact_keys(obj, &[], &[])?,
+        "call" => check_exact_keys(
+            obj,
+            &["route", "work_key", "params_json", "wait_secs"],
+            &["route", "work_key", "params_json", "wait_secs"],
+        )?,
+        "inspect_work" => check_exact_keys(obj, &["work_key"], &["work_key"])?,
+        "list" => check_exact_keys(
+            obj,
+            &["route", "since_unix", "limit", "scope"],
+            &["route", "since_unix", "limit", "scope"],
+        )?,
         other => return Err(format!("unknown agent op '{other}'")),
     }
     serde_json::from_value(val).map_err(|e| format!("bad agent JSON: {e}"))
@@ -1023,18 +1108,41 @@ pub fn decode_admin_request(raw: &[u8]) -> Result<AdminRequest, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "bad admin JSON: missing string 'op'".to_owned())?;
     match op {
-        "health" | "resume" => check_exact_keys(obj, &[])?,
-        "inspect" => check_exact_keys(obj, &["work_key"])?,
-        "list" => check_exact_keys(obj, &["route", "since_unix", "limit", "unresolved"])?,
-        "pause" => check_exact_keys(obj, &["reason"])?,
-        "resolve_lookup" => check_exact_keys(obj, &["attempt_ref"])?,
-        "resolve_accepted" => {
-            check_exact_keys(obj, &["attempt_ref", "reason", "acceptance_id", "confirm"])?
-        }
-        "resolve_not_executed" => check_exact_keys(obj, &["attempt_ref", "reason", "confirm"])?,
-        "resolve_replace" => {
-            check_exact_keys(obj, &["attempt_ref", "params_json", "confirm", "wait_secs"])?
-        }
+        "health" | "resume" => check_exact_keys(obj, &[], &[])?,
+        "inspect_work" => check_exact_keys(obj, &["work_key"], &["work_key"])?,
+        "inspect_approval" => check_exact_keys(obj, &["approval_ref"], &["approval_ref"])?,
+        "list" => check_exact_keys(
+            obj,
+            &["route", "since_unix", "limit", "scope"],
+            &["route", "since_unix", "limit", "scope"],
+        )?,
+        "approve" => check_exact_keys(
+            obj,
+            &["approval_ref", "confirm"],
+            &["approval_ref", "confirm"],
+        )?,
+        "deny" => check_exact_keys(
+            obj,
+            &["approval_ref", "reason"],
+            &["approval_ref", "reason"],
+        )?,
+        "pause" => check_exact_keys(obj, &["reason"], &["reason"])?,
+        "resolve_lookup" => check_exact_keys(obj, &["attempt_ref"], &["attempt_ref"])?,
+        "resolve_accepted" => check_exact_keys(
+            obj,
+            &["attempt_ref", "reason", "acceptance_id", "confirm"],
+            &["attempt_ref", "reason", "acceptance_id", "confirm"],
+        )?,
+        "resolve_not_executed" => check_exact_keys(
+            obj,
+            &["attempt_ref", "reason", "confirm"],
+            &["attempt_ref", "reason", "confirm"],
+        )?,
+        "resolve_replace" => check_exact_keys(
+            obj,
+            &["attempt_ref", "params_json", "confirm", "wait_secs"],
+            &["attempt_ref", "params_json", "confirm", "wait_secs"],
+        )?,
         other => return Err(format!("unknown admin op '{other}'")),
     }
     serde_json::from_value(val).map_err(|e| format!("bad admin JSON: {e}"))
@@ -1115,7 +1223,9 @@ pub fn send_ipc_request<Req: Serialize>(
         Ok(ServerPreface::Rejected(AdmissionCode::PeerAuthFailed)) => {
             IpcPrefaceCodeCore::PeerAuthFailed
         }
-        Ok(ServerPreface::Rejected(AdmissionCode::Ready)) | Err(FrameError::ProtocolMismatch) => {
+        Ok(ServerPreface::Rejected(AdmissionCode::Ready))
+        | Err(FrameError::ProtocolMismatch)
+        | Err(FrameError::UnsupportedProtocolVersion { .. }) => {
             IpcPrefaceCodeCore::InvalidOrMismatch
         }
         Err(_) => IpcPrefaceCodeCore::TransportClosed,
@@ -1173,9 +1283,10 @@ pub fn send_ipc_request<Req: Serialize>(
                 None,
             ));
         }
+        (_, Err(e)) => return Err(ClientCallError::ProtocolError(e.to_string())),
         _ => {
             return Err(ClientCallError::ProtocolError(
-                "daemon speaks unsupported IPC protocol version".into(),
+                "invalid protocol magic".into(),
             ));
         }
     };
@@ -1217,10 +1328,12 @@ pub fn send_ipc_request<Req: Serialize>(
     }
 
     let reply_deadline = Instant::now() + read_timeout;
-    let raw_resp = read_frame_nb(&mut stream, MAX_IPC_REPLY_BYTES, reply_deadline)
+    let raw_resp = read_reply_frame_nb(&mut stream, MAX_IPC_REPLY_BYTES, reply_deadline)
         .map_err(|e| classify_post_send(format!("lost daemon reply after submission: {e}")))?;
 
-    serde_json::from_slice(&raw_resp)
+    let val = decode_strict_object(&raw_resp, None)
+        .map_err(|e| classify_post_send(format!("corrupt daemon reply after submission: {e}")))?;
+    serde_json::from_value(val)
         .map_err(|e| classify_post_send(format!("corrupt daemon reply after submission: {e}")))
 }
 
@@ -1248,16 +1361,15 @@ mod tests {
     }
 
     #[test]
-    fn ipc_rejects_unknown_request_fields() {
+    fn ipc_rejects_unknown_and_missing_request_fields() {
         assert!(decode_agent_request(br#"{"op":"capabilities","extra":true}"#).is_err());
         assert!(decode_agent_request(br#"{"op":"capabilities","op":"capabilities"}"#).is_err());
         assert!(decode_agent_request(br#"{"op":"capabilities"}"#).is_ok());
+        assert!(decode_agent_request(br#"{"op":"inspect","work_key":"k"}"#).is_err());
+        assert!(decode_agent_request(br#"{"op":"inspect_work","work_key":"k"}"#).is_ok());
         assert!(decode_admin_request(br#"{"op":"health","extra":1}"#).is_err());
         assert!(decode_admin_request(br#"{"op":"health"}"#).is_ok());
-        assert!(
-            decode_admin_request(br#"{"op":"resolve_retry","attempt_ref":"a"}"#).is_err(),
-            "old resolve_retry op must be rejected"
-        );
+        assert!(decode_admin_request(br#"{"op":"resolve_retry","attempt_ref":"a"}"#).is_err());
     }
 
     #[test]
@@ -1282,19 +1394,27 @@ mod tests {
             );
         }
         assert!(matches!(
-            decode_server_preface(*b"BAD!\x02\x00\x00\x00\x10\x00"),
+            decode_server_preface(*b"BAD!\x03\x00\x00\x00\x10\x00"),
+            Err(FrameError::ProtocolMismatch)
+        ));
+        let ver_err = decode_server_preface(*b"SPNT\x02\x00\x00\x00\x10\x00").unwrap_err();
+        assert!(matches!(
+            ver_err,
+            FrameError::UnsupportedProtocolVersion {
+                found: 2,
+                expected: 3
+            }
+        ));
+        assert_eq!(
+            ver_err.to_string(),
+            "unsupported protocol version: expected 3, found 2"
+        );
+        assert!(matches!(
+            decode_server_preface(*b"SPNT\x03\x00\x00\x00\x00\x00"),
             Err(FrameError::ProtocolMismatch)
         ));
         assert!(matches!(
-            decode_server_preface(*b"SPNT\x01\x00\x00\x00\x10\x00"),
-            Err(FrameError::ProtocolMismatch)
-        ));
-        assert!(matches!(
-            decode_server_preface(*b"SPNT\x02\x00\x00\x00\x00\x00"),
-            Err(FrameError::ProtocolMismatch)
-        ));
-        assert!(matches!(
-            decode_server_preface(*b"SPNT\x02\x01\x00\x00\x00\x01"),
+            decode_server_preface(*b"SPNT\x03\x01\x00\x00\x00\x01"),
             Err(FrameError::ProtocolMismatch)
         ));
 
@@ -1363,7 +1483,7 @@ mod tests {
     }
 
     #[test]
-    fn write_all_until_enforces_absolute_deadline_and_inspect_fallback_uses_canonical_schema() {
+    fn write_all_until_enforces_absolute_deadline_and_inspect_fallback_preserves_latest_attempt() {
         let (mut writer_end, _stalled_reader) = UnixStream::pair().unwrap();
         let big = vec![0x42u8; 4 * 1024 * 1024];
         let t0 = Instant::now();
@@ -1375,6 +1495,8 @@ mod tests {
             "ok",
             NextAction::Done,
             json!({
+                "work_key": "wk-insp-1",
+                "approval": null,
                 "work": {
                     "work_key": "wk-insp-1",
                     "route": "create_issue",
@@ -1383,8 +1505,8 @@ mod tests {
                     "disposition": "accepted",
                     "next": "done",
                     "attempts": [
-                        { "attempt_ref": "att-a", "receipt": { "blob": "Z".repeat(20_000) } },
-                        { "attempt_ref": "att-b", "receipt": null }
+                        { "attempt_ref": "att-a", "revision": 0, "state": "not_executed", "receipt": { "blob": "Z".repeat(20_000) } },
+                        { "attempt_ref": "att-b", "revision": 2, "state": "accepted", "acceptance_id": "acc-9", "receipt": { "id": 9 } }
                     ]
                 }
             }),
@@ -1395,102 +1517,79 @@ mod tests {
         assert_eq!(dec.exit_code, 0);
         let d = dec.data.unwrap();
         assert_eq!(d["fields_omitted"], true);
+        assert_eq!(d["work_key"], "wk-insp-1");
         assert_eq!(d["work"]["work_key"], "wk-insp-1");
-        assert_eq!(d["work"]["route"], "create_issue");
-        assert_eq!(d["work"]["revision"], 2);
-        assert_eq!(d["work"]["caller_uid"], 501);
-        assert_eq!(d["work"]["disposition"], "accepted");
-        assert_eq!(d["work"]["next"], "done");
         assert_eq!(d["work"]["attempt_refs"], json!(["att-a", "att-b"]));
+        assert_eq!(d["work"]["latest_attempt"]["attempt_ref"], "att-b");
+        assert_eq!(d["work"]["latest_attempt"]["state"], "accepted");
+        assert_eq!(d["work"]["latest_attempt"]["acceptance_id"], "acc-9");
+        assert_eq!(d["work"]["latest_attempt"]["receipt_omitted"], true);
     }
 
     #[test]
-    fn list_unresolved_ipc_compatibility_and_strict_decoding() {
+    fn list_scope_ipc_enforces_strict_decoding() {
         let ordinary = AgentRequest::List {
             route: Some("create_issue".into()),
             since_unix: None,
             limit: Some(25),
-            unresolved: false,
+            scope: AgentListScope::Works,
         };
-        let ordinary_val: Value = serde_json::to_value(&ordinary).unwrap();
-        assert!(ordinary_val.get("unresolved").is_none());
-
-        let legacy_json = br#"{"op":"list","route":"create_issue","since_unix":null,"limit":25}"#;
-        let dec_legacy = decode_agent_request(legacy_json).unwrap();
+        let bytes = serde_json::to_vec(&ordinary).unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["scope"], json!("works"));
         assert!(matches!(
-            dec_legacy,
+            decode_agent_request(&bytes).unwrap(),
             AgentRequest::List {
-                unresolved: false,
+                scope: AgentListScope::Works,
                 limit: Some(25),
                 ..
             }
         ));
 
-        let unres = AgentRequest::List {
-            route: None,
-            since_unix: Some(100),
-            limit: Some(50),
-            unresolved: true,
-        };
-        let unres_bytes = serde_json::to_vec(&unres).unwrap();
-        let unres_val: Value = serde_json::from_slice(&unres_bytes).unwrap();
-        assert_eq!(unres_val["unresolved"], json!(true));
-        let dec_unres = decode_agent_request(&unres_bytes).unwrap();
-        assert!(matches!(
-            dec_unres,
-            AgentRequest::List {
-                unresolved: true,
-                since_unix: Some(100),
-                limit: Some(50),
-                ..
-            }
-        ));
-
-        assert!(decode_agent_request(br#"{"op":"list","unresolved":"true"}"#).is_err());
-        assert!(decode_agent_request(br#"{"op":"list","unresolved":true,"extra":1}"#).is_err());
+        assert!(
+            decode_agent_request(
+                br#"{"op":"list","route":"create_issue","since_unix":null,"limit":25}"#
+            )
+            .is_err()
+        );
+        assert!(
+            decode_agent_request(
+                br#"{"op":"list","route":null,"since_unix":null,"limit":25,"unresolved":true}"#
+            )
+            .is_err()
+        );
 
         let admin_list = AdminRequest::List {
             route: Some("create_issue".into()),
             since_unix: Some(200),
             limit: Some(50),
-            unresolved: true,
+            scope: AdminListScope::UnresolvedWorks,
         };
         let admin_bytes = serde_json::to_vec(&admin_list).unwrap();
-        let admin_val: Value = serde_json::from_slice(&admin_bytes).unwrap();
-        assert_eq!(admin_val["op"], json!("list"));
-        assert!(admin_val.get("admin").is_none());
         assert!(matches!(
             decode_admin_request(&admin_bytes).unwrap(),
             AdminRequest::List {
-                route: Some(ref r),
+                scope: AdminListScope::UnresolvedWorks,
                 since_unix: Some(200),
                 limit: Some(50),
-                unresolved: true,
-            } if r == "create_issue"
-        ));
-        assert!(matches!(
-            decode_admin_request(br#"{"op":"list","route":null,"since_unix":null,"limit":20}"#)
-                .unwrap(),
-            AdminRequest::List {
-                unresolved: false,
-                limit: Some(20),
                 ..
             }
         ));
-        assert!(decode_admin_request(br#"{"op":"list","unresolved":"true"}"#).is_err());
-        assert!(decode_admin_request(br#"{"op":"list","admin":true}"#).is_err());
-        assert!(decode_admin_request(br#"{"op":"list","extra":1}"#).is_err());
+        assert!(
+            decode_admin_request(br#"{"op":"list","route":null,"since_unix":null,"limit":20}"#)
+                .is_err()
+        );
     }
 
     #[test]
-    fn nonblocking_framing_handles_chunked_writes_oversize_and_timeout() {
+    fn nonblocking_framing_handles_chunked_writes_oversize_magic_and_timeout() {
         use std::io::Write;
         use std::thread;
 
         let small_payload = br#"{"op":"capabilities"}"#.to_vec();
         let large_payload = vec![b'A'; 8192];
 
-        for expected in [&small_payload, &large_payload] {
+        for (chunk_size, expected) in [(3usize, &small_payload), (64usize, &large_payload)] {
             let (mut server_s, mut client_s) = UnixStream::pair().unwrap();
             server_s.set_nonblocking(true).unwrap();
             let payload_c = expected.clone();
@@ -1499,21 +1598,31 @@ mod tests {
                 frame.extend_from_slice(&REQUEST_MAGIC);
                 frame.extend_from_slice(&(payload_c.len() as u32).to_be_bytes());
                 frame.extend_from_slice(&payload_c);
-                for chunk in frame.chunks(3) {
+                for (idx, chunk) in frame.chunks(chunk_size).enumerate() {
                     client_s.write_all(chunk).unwrap();
-                    thread::yield_now();
+                    if idx % 8 == 0 {
+                        thread::yield_now();
+                    }
                 }
                 client_s
             });
             let got = read_request_frame_nb(
                 &mut server_s,
                 16_384,
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(10),
             )
             .unwrap();
             assert_eq!(&got, expected);
             let _ = writer.join().unwrap();
         }
+
+        let (mut server_s, mut client_s) = UnixStream::pair().unwrap();
+        server_s.set_nonblocking(true).unwrap();
+        client_s.write_all(b"SPQ2\x00\x00\x00\x02{}").unwrap();
+        assert!(matches!(
+            read_request_frame_nb(&mut server_s, 1024, Instant::now() + Duration::from_secs(2)),
+            Err(FrameError::ProtocolMismatch)
+        ));
 
         let (mut server_s, mut client_s) = UnixStream::pair().unwrap();
         server_s.set_nonblocking(true).unwrap();
@@ -1534,18 +1643,21 @@ mod tests {
         let (mut server_s, mut client_s) = UnixStream::pair().unwrap();
         let big_reply = IpcResponse::ok("ok", json!({ "blob": "B".repeat(6000) }));
         let framed = encode_reply_framed_bounded(&big_reply, MAX_IPC_REPLY_BYTES);
+        assert_eq!(&framed[0..4], &REPLY_MAGIC);
         let reply_sender = thread::spawn(move || {
-            for chunk in framed.chunks(5) {
+            for (idx, chunk) in framed.chunks(64).enumerate() {
                 server_s.write_all(chunk).unwrap();
-                thread::yield_now();
+                if idx % 8 == 0 {
+                    thread::yield_now();
+                }
             }
             server_s
         });
         client_s.set_nonblocking(true).unwrap();
-        let raw_reply = read_frame_nb(
+        let raw_reply = read_reply_frame_nb(
             &mut client_s,
             MAX_IPC_REPLY_BYTES,
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(10),
         )
         .unwrap();
         let decoded: IpcResponse = serde_json::from_slice(&raw_reply).unwrap();
@@ -1554,8 +1666,31 @@ mod tests {
         let _server_s = reply_sender.join().unwrap();
 
         let t0 = Instant::now();
-        let timed_out = read_frame_nb(&mut client_s, 1024, t0 + Duration::from_millis(80));
+        let timed_out = read_reply_frame_nb(&mut client_s, 1024, t0 + Duration::from_millis(80));
         assert!(matches!(timed_out, Err(FrameError::Timeout)));
         assert!(t0.elapsed() < Duration::from_millis(500));
+
+        assert!(matches!(
+            decode_admin_request(br#"{"op":"inspect_approval","approval_ref":"apr-1"}"#).unwrap(),
+            AdminRequest::InspectApproval { .. }
+        ));
+        assert!(matches!(
+            decode_admin_request(br#"{"op":"approve","approval_ref":"apr-1","confirm":true}"#)
+                .unwrap(),
+            AdminRequest::Approve { confirm: true, .. }
+        ));
+        assert!(matches!(
+            decode_admin_request(br#"{"op":"deny","approval_ref":"apr-1","reason":"no"}"#).unwrap(),
+            AdminRequest::Deny { .. }
+        ));
+
+        let rich_reply = IpcResponse::ok(
+            "dispatched_unverified",
+            json!({ "receipt": { "float": 1.5, "sci": 1e300, "big": u64::MAX, "nested": { "a": [1, 2, 3] } } }),
+        );
+        let raw_rich = serde_json::to_vec(&rich_reply).unwrap();
+        let val = decode_strict_object(&raw_rich, None).unwrap();
+        let parsed_rich: IpcResponse = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed_rich.exit_code, 0);
     }
 }

@@ -1,19 +1,44 @@
 #![forbid(unsafe_code)]
 
-use crate::json_strict::sha256_hex;
+use crate::json_strict::{
+    Sha256Hasher, canonical_json, decode_strict_object, sha256_hex, sha256_hex_parts,
+};
 use crate::os::{
     account_home_for_uid, db_has_moved, euid, mkdirat_mode, now_unix_secs, open_dir_nofollow,
-    openat_create_new, openat_nofollow_rdonly_nonblock, openat_rdwr_nofollow, random_uuid_v4,
-    rename_in_dir, stat_path_identity, try_lock_exclusive, unlink_in_dir, unlock_file,
+    openat_create_new, openat_nofollow_rdonly_nonblock, openat_rdwr_nofollow, rename_in_dir,
+    stat_path_identity, try_lock_exclusive, unlink_in_dir, unlock_file,
 };
-use crate::storage::{AuthorityRow, AuthorityStore, WITNESS_SCHEMA_VERSION, WitnessRecord};
+use crate::storage::approval::ApprovalHealthStats;
+use crate::storage::{AllowanceRow, AuthorityRow, AuthorityStore, load_authority_conn};
 use crate::work::{AttemptState, apply_orphan_scan};
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+const WITNESS_HEADER: &[u8] = b"SPENT-WITNESS-2\n";
+const MAX_WITNESS_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessCheckpoint {
+    pub authority_uuid: String,
+    pub continuity_seq: u64,
+    pub admission_seq: u64,
+    pub authority_digest: String,
+    pub allowance_digest: String,
+    pub approvals_digest: String,
+}
+
+pub fn witness_digest(cp: &WitnessCheckpoint) -> Result<String, String> {
+    let val = serde_json::to_value(cp).map_err(|e| format!("witness serialize: {e}"))?;
+    let canon = canonical_json(&val);
+    Ok(sha256_hex_parts(&[b"spent.witness.v1\0", canon.as_bytes()]))
+}
 
 pub fn default_anchor_dir_path() -> Result<PathBuf, String> {
     let home = account_home_for_uid(euid())
@@ -88,7 +113,7 @@ pub(super) fn acquire_lock_file(
 pub(super) fn read_witness(
     anchor_dir: &File,
     witness_name: &str,
-) -> Result<Option<WitnessRecord>, String> {
+) -> Result<Option<WitnessCheckpoint>, String> {
     let mut file = match openat_nofollow_rdonly_nonblock(anchor_dir, OsStr::new(witness_name)) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -97,47 +122,52 @@ pub(super) fn read_witness(
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot stat witness {witness_name}: {e}"))?;
-    if !meta.is_file() || meta.uid() != euid() || (meta.mode() & 0o077) != 0 || meta.nlink() != 1 {
+    if !meta.is_file() || meta.uid() != euid() || (meta.mode() & 0o7077) != 0 || meta.nlink() != 1 {
         return Err(format!(
             "witness file {witness_name} has invalid ownership, permissions, or hardlinks"
         ));
     }
     let mut raw = Vec::new();
     Read::by_ref(&mut file)
-        .take(16 * 1024)
+        .take((MAX_WITNESS_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|e| format!("cannot read witness: {e}"))?;
-    let rec: WitnessRecord =
-        serde_json::from_slice(&raw).map_err(|e| format!("corrupt witness JSON: {e}"))?;
-    if rec.schema != WITNESS_SCHEMA_VERSION {
-        return Err(format!("unsupported witness schema {}", rec.schema));
+    if raw.len() > MAX_WITNESS_BYTES {
+        return Err(format!("witness file exceeds {MAX_WITNESS_BYTES} bytes"));
     }
-    Ok(Some(rec))
+    if !raw.starts_with(WITNESS_HEADER) {
+        return Err("invalid or unsupported witness header".into());
+    }
+    let body = &raw[WITNESS_HEADER.len()..];
+    let val = decode_strict_object(body, None).map_err(|e| format!("corrupt witness JSON: {e}"))?;
+    let cp: WitnessCheckpoint =
+        serde_json::from_value(val).map_err(|e| format!("corrupt witness JSON: {e}"))?;
+    Ok(Some(cp))
 }
 
 pub(super) fn write_witness_atomic(
     anchor_dir: &File,
     witness_name: &str,
-    rec: &WitnessRecord,
+    tmp_name: &str,
+    cp: &WitnessCheckpoint,
 ) -> Result<(), String> {
-    let rand = random_uuid_v4().map_err(|e| format!("entropy failed: {e}"))?;
-    let tmp_name = format!("{witness_name}.{}.tmp", &rand[..12]);
-    let payload = format!(
-        "{}\n",
-        serde_json::to_string(rec).map_err(|e| format!("witness serialize: {e}"))?
-    );
-    let mut tmp = openat_create_new(anchor_dir, OsStr::new(&tmp_name), 0o600)
+    let val = serde_json::to_value(cp).map_err(|e| format!("witness serialize: {e}"))?;
+    let canon = canonical_json(&val);
+    let mut payload = Vec::with_capacity(WITNESS_HEADER.len() + canon.len() + 1);
+    payload.extend_from_slice(WITNESS_HEADER);
+    payload.extend_from_slice(canon.as_bytes());
+    payload.push(b'\n');
+
+    let _ = unlink_in_dir(anchor_dir, OsStr::new(tmp_name));
+    let mut tmp = openat_create_new(anchor_dir, OsStr::new(tmp_name), 0o600)
         .map_err(|e| format!("cannot create witness temp file: {e}"))?;
-    if let Err(e) = tmp
-        .write_all(payload.as_bytes())
-        .and_then(|()| tmp.sync_all())
-    {
-        let _ = unlink_in_dir(anchor_dir, OsStr::new(&tmp_name));
+    if let Err(e) = tmp.write_all(&payload).and_then(|()| tmp.sync_all()) {
+        let _ = unlink_in_dir(anchor_dir, OsStr::new(tmp_name));
         return Err(format!("cannot write/sync witness temp file: {e}"));
     }
     drop(tmp);
-    if let Err(e) = rename_in_dir(anchor_dir, OsStr::new(&tmp_name), OsStr::new(witness_name)) {
-        let _ = unlink_in_dir(anchor_dir, OsStr::new(&tmp_name));
+    if let Err(e) = rename_in_dir(anchor_dir, OsStr::new(tmp_name), OsStr::new(witness_name)) {
+        let _ = unlink_in_dir(anchor_dir, OsStr::new(tmp_name));
         return Err(format!("cannot atomically replace witness: {e}"));
     }
     anchor_dir
@@ -146,19 +176,213 @@ pub(super) fn write_witness_atomic(
     Ok(())
 }
 
-impl AuthorityStore {
-    pub(super) fn has_admitted_attempt_at_seq(&self, dispatch_seq: u64) -> Result<bool, String> {
-        let count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM attempts WHERE dispatch_seq = ?1 AND state = 'admitted'",
-                params![dispatch_seq],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("admitted seq lookup failed: {e}"))?;
-        Ok(count > 0)
-    }
+#[derive(Clone, Debug)]
+pub(crate) struct HealthContinuitySnapshot {
+    pub auth: AuthorityRow,
+    pub allowance: AllowanceRow,
+    pub approval_stats: ApprovalHealthStats,
+    pub committed_works: u64,
+    pub committed_unresolved: u32,
+    pub continuity_verified: bool,
+    pub continuity_error: Option<String>,
+}
 
+pub(super) fn compute_checkpoint_conn(conn: &Connection) -> Result<WitnessCheckpoint, String> {
+    Ok(compute_checkpoint_with_authority_conn(conn)?.0)
+}
+
+pub(super) fn compute_checkpoint_with_authority_conn(
+    conn: &Connection,
+) -> Result<(WitnessCheckpoint, AuthorityRow), String> {
+    let (cp, auth, _, _) = compute_checkpoint_with_health_conn(conn, |_| 0)?;
+    Ok((cp, auth))
+}
+
+fn compute_checkpoint_with_health_conn(
+    conn: &Connection,
+    effective_now_for_auth: impl FnOnce(i64) -> i64,
+) -> Result<
+    (
+        WitnessCheckpoint,
+        AuthorityRow,
+        AllowanceRow,
+        ApprovalHealthStats,
+    ),
+    String,
+> {
+    let auth = load_authority_conn(conn)?;
+    let effective_now = effective_now_for_auth(auth.clock_high_water_unix);
+    let authority_canon = canonical_json(&json!({
+        "authority_uuid": auth.authority_uuid,
+        "root_path": auth.root_path,
+        "target_origin": auth.target_origin,
+        "principal_id": auth.principal_id,
+        "credential_fp": auth.credential_fp,
+        "binding_fp": auth.binding_fp,
+        "lifecycle_state": auth.lifecycle.as_str(),
+        "pause_reason": auth.pause_reason,
+        "admission_seq": auth.admission_seq,
+        "continuity_seq": auth.continuity_seq,
+        "prev_witness_digest": auth.prev_witness_digest,
+        "policy_digest": auth.policy_digest,
+        "clock_high_water_unix": auth.clock_high_water_unix,
+        "clock_discontinuity": auth.clock_discontinuity,
+    }));
+    let authority_digest = sha256_hex_parts(&[b"spent.authority.v1\0", authority_canon.as_bytes()]);
+
+    let (sum_field, sum_unit_field, sum_unit_value, sum_used): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    ) = conn
+        .query_row(
+            "SELECT sum_field, sum_unit_field, sum_unit_value, sum_used
+             FROM allowance WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|e| format!("failed to load allowance row: {e}"))?;
+    let allowance_canon = canonical_json(&json!({
+        "sum_field": sum_field,
+        "sum_unit_field": sum_unit_field,
+        "sum_unit_value": sum_unit_value,
+        "sum_used": sum_used,
+    }));
+    let allowance_digest = sha256_hex_parts(&[b"spent.allowance.v1\0", allowance_canon.as_bytes()]);
+    let allowance = AllowanceRow {
+        sum_field,
+        sum_unit_field,
+        sum_unit_value,
+        sum_used,
+    };
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT approval_ref, work_key, route, caller_uid, params_digest, policy_digest,
+                    frozen_request_digest, state, created_at_unix, expires_at_unix,
+                    decided_at_unix, operator_uid, reason, octet_length(frozen_request_json)
+             FROM approvals ORDER BY approval_ref ASC",
+        )
+        .map_err(|e| format!("failed to prepare approvals digest query: {e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("failed to query approvals for digest: {e}"))?;
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"spent.approvals.v1\0");
+    let mut pending_count = 0usize;
+    let mut oldest_pending_created: Option<i64> = None;
+    let mut retained_count = 0usize;
+    let mut frozen_bytes_used = 0usize;
+    let mut non_evictable_count = 0usize;
+    let mut non_evictable_bytes = 0usize;
+    while let Some(r) = rows
+        .next()
+        .map_err(|e| format!("failed to read approval row for digest: {e}"))?
+    {
+        let approval_ref = r
+            .get::<_, String>(0)
+            .map_err(|e| format!("approval digest col 0: {e}"))?;
+        let work_key = r
+            .get::<_, String>(1)
+            .map_err(|e| format!("approval digest col 1: {e}"))?;
+        let route = r
+            .get::<_, String>(2)
+            .map_err(|e| format!("approval digest col 2: {e}"))?;
+        let caller_uid = r
+            .get::<_, u32>(3)
+            .map_err(|e| format!("approval digest col 3: {e}"))?;
+        let params_digest = r
+            .get::<_, String>(4)
+            .map_err(|e| format!("approval digest col 4: {e}"))?;
+        let policy_digest = r
+            .get::<_, String>(5)
+            .map_err(|e| format!("approval digest col 5: {e}"))?;
+        let frozen_request_digest = r
+            .get::<_, String>(6)
+            .map_err(|e| format!("approval digest col 6: {e}"))?;
+        let state = r
+            .get::<_, String>(7)
+            .map_err(|e| format!("approval digest col 7: {e}"))?;
+        let created_at_unix = r
+            .get::<_, i64>(8)
+            .map_err(|e| format!("approval digest col 8: {e}"))?;
+        let expires_at_unix = r
+            .get::<_, i64>(9)
+            .map_err(|e| format!("approval digest col 9: {e}"))?;
+        let decided_at_unix = r
+            .get::<_, Option<i64>>(10)
+            .map_err(|e| format!("approval digest col 10: {e}"))?;
+        let operator_uid = r
+            .get::<_, Option<u32>>(11)
+            .map_err(|e| format!("approval digest col 11: {e}"))?;
+        let reason = r
+            .get::<_, Option<String>>(12)
+            .map_err(|e| format!("approval digest col 12: {e}"))?;
+        let frozen_bytes = usize::try_from(
+            r.get::<_, i64>(13)
+                .map_err(|e| format!("approval digest col 13: {e}"))?,
+        )
+        .unwrap_or(0);
+
+        retained_count = retained_count.saturating_add(1);
+        frozen_bytes_used = frozen_bytes_used.saturating_add(frozen_bytes);
+        if expires_at_unix > effective_now {
+            if state == "pending" {
+                pending_count = pending_count.saturating_add(1);
+                oldest_pending_created = Some(
+                    oldest_pending_created.map_or(created_at_unix, |o| o.min(created_at_unix)),
+                );
+                non_evictable_count = non_evictable_count.saturating_add(1);
+                non_evictable_bytes = non_evictable_bytes.saturating_add(frozen_bytes);
+            } else if state == "denied" {
+                non_evictable_count = non_evictable_count.saturating_add(1);
+                non_evictable_bytes = non_evictable_bytes.saturating_add(frozen_bytes);
+            }
+        }
+
+        let row_canon = canonical_json(&json!({
+            "approval_ref": approval_ref,
+            "work_key": work_key,
+            "route": route,
+            "caller_uid": caller_uid,
+            "params_digest": params_digest,
+            "policy_digest": policy_digest,
+            "frozen_request_digest": frozen_request_digest,
+            "state": state,
+            "created_at_unix": created_at_unix,
+            "expires_at_unix": expires_at_unix,
+            "decided_at_unix": decided_at_unix,
+            "operator_uid": operator_uid,
+            "reason": reason,
+        }));
+        hasher.update(row_canon.as_bytes());
+        hasher.update(b"\n");
+    }
+    let approvals_digest = hasher.finish_hex();
+
+    let cp = WitnessCheckpoint {
+        authority_uuid: auth.authority_uuid.clone(),
+        continuity_seq: auth.continuity_seq,
+        admission_seq: auth.admission_seq,
+        authority_digest,
+        allowance_digest,
+        approvals_digest,
+    };
+    let oldest_pending_age_secs = oldest_pending_created
+        .map(|c| u64::try_from(effective_now.saturating_sub(c).max(0)).unwrap_or(0));
+    let stats = ApprovalHealthStats {
+        pending_count,
+        oldest_pending_age_secs,
+        retained_count,
+        frozen_bytes_used,
+        non_evictable_count,
+        non_evictable_bytes,
+    };
+    Ok((cp, auth, allowance, stats))
+}
+
+impl AuthorityStore {
     pub(super) fn has_any_admitted_attempt(&self) -> Result<bool, String> {
         let count: i64 = self
             .conn
@@ -171,7 +395,7 @@ impl AuthorityStore {
         Ok(count > 0)
     }
 
-    pub fn verify_continuity(&self) -> Result<AuthorityRow, String> {
+    pub(super) fn verify_file_identity(&self) -> Result<(), String> {
         let cur_path_id = stat_path_identity(&self.root_path)
             .map_err(|e| format!("root path disappeared or unstatable: {e}"))?;
         if cur_path_id != self.root_dev_ino {
@@ -182,22 +406,79 @@ impl AuthorityStore {
                 "effects.sqlite3 moved or unlinked during operation; failing closed".into(),
             );
         }
-        let auth = self.load_authority()?;
+        Ok(())
+    }
+
+    pub fn verify_continuity(&self) -> Result<AuthorityRow, String> {
+        self.verify_file_identity()?;
         let witness = read_witness(&self.anchor_dir, &self.witness_filename)?.ok_or_else(|| {
             "external witness disappeared during operation; failing closed".to_owned()
         })?;
-        if witness.authority_uuid != auth.authority_uuid
-            || witness.dispatch_seq != auth.dispatch_seq
-        {
+        let (db_cp, auth) = compute_checkpoint_with_authority_conn(&self.conn)?;
+        if witness != db_cp {
             return Err(format!(
-                "witness mismatch during operation (db={}/{}, witness={}/{})",
-                auth.authority_uuid,
-                auth.dispatch_seq,
+                "witness mismatch during operation (db={}/c{}/a{}, witness={}/c{}/a{})",
+                db_cp.authority_uuid,
+                db_cp.continuity_seq,
+                db_cp.admission_seq,
                 witness.authority_uuid,
-                witness.dispatch_seq
+                witness.continuity_seq,
+                witness.admission_seq
             ));
         }
         Ok(auth)
+    }
+
+    pub(crate) fn verify_continuity_for_health(
+        &self,
+        effective_now_for_auth: impl FnOnce(i64) -> i64,
+    ) -> Result<HealthContinuitySnapshot, String> {
+        let pre_err = match self.verify_file_identity() {
+            Ok(()) => match read_witness(&self.anchor_dir, &self.witness_filename) {
+                Ok(Some(w)) => Ok(w),
+                Ok(None) => {
+                    Err("external witness disappeared during operation; failing closed".to_owned())
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        let (db_cp, auth, allowance, approval_stats) =
+            compute_checkpoint_with_health_conn(&self.conn, effective_now_for_auth).map_err(
+                |load_err| match pre_err {
+                    Err(ref cont_err) => format!("{cont_err}; authority load failed: {load_err}"),
+                    Ok(_) => load_err,
+                },
+            )?;
+        let (continuity_verified, continuity_error) = match pre_err {
+            Ok(witness) if witness == db_cp => (true, None),
+            Ok(witness) => (
+                false,
+                Some(format!(
+                    "witness mismatch during operation (db={}/c{}/a{}, witness={}/c{}/a{})",
+                    db_cp.authority_uuid,
+                    db_cp.continuity_seq,
+                    db_cp.admission_seq,
+                    witness.authority_uuid,
+                    witness.continuity_seq,
+                    witness.admission_seq
+                )),
+            ),
+            Err(err) => (false, Some(err)),
+        };
+        let committed_works = match self.committed_works {
+            Some(n) => n,
+            None => self.count_works()?,
+        };
+        Ok(HealthContinuitySnapshot {
+            auth,
+            allowance,
+            approval_stats,
+            committed_works,
+            committed_unresolved: self.committed_unresolved,
+            continuity_verified,
+            continuity_error,
+        })
     }
 
     pub(super) fn recover_orphans(&mut self) -> Result<u64, String> {

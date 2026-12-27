@@ -266,7 +266,7 @@ impl BlindWireOracle {
         self.actions.lock().unwrap().clear();
     }
 
-    fn assert_at_most_once_per_revision(&self, seed: u64, trace: &[String]) {
+    fn assert_at_most_once_per_idem_key(&self, seed: u64, trace: &[String]) {
         let idem_map = self.writes_by_idem_key.lock().unwrap();
         for (idem_key, &count) in idem_map.iter() {
             assert!(
@@ -274,6 +274,10 @@ impl BlindWireOracle {
                 "VIOLATION seed={seed}: Idempotency-Key '{idem_key}' dispatched {count} times! trace={trace:?}"
             );
         }
+    }
+
+    fn assert_at_most_once_per_revision(&self, seed: u64, trace: &[String]) {
+        self.assert_at_most_once_per_idem_key(seed, trace);
         let item_map = self.writes_by_wire_item.lock().unwrap();
         for (wire_item, &count) in item_map.iter() {
             assert!(
@@ -309,8 +313,7 @@ fn run_seed(seed: u64, steps: usize) -> usize {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let toml = format!(
-        r#"schema = 1
-[target]
+        r#"[target]
 origin = "https://api.example.com"
 identity_path = "/user"
 identity_pointer = "/id"
@@ -369,11 +372,14 @@ receipt_pointer = "/id"
     );
     std::fs::write(root.join("target.toml"), toml).unwrap();
     let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    let pd = "0".repeat(64);
     drop(
         AuthorityStore::init(
             &canon.path,
             "https://api.example.com",
             "unbound",
+            &pd,
+            None,
             Some(&anchor),
         )
         .unwrap(),
@@ -706,11 +712,8 @@ fn seeded_blind_oracle_stateful_fault_simulation() {
     let anchor = base.join("a");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(
-        root.join("target.toml"),
-        format!(
-            r#"schema = 1
-[target]
+    let toml = format!(
+        r#"[target]
 origin = "https://api.example.com"
 identity_path = "/user"
 identity_pointer = "/id"
@@ -740,16 +743,18 @@ success_statuses = [201]
 response = "json"
 receipt_pointer = "/id"
 "#,
-            addr = oracle.addr
-        ),
-    )
-    .unwrap();
+        addr = oracle.addr
+    );
+    std::fs::write(root.join("target.toml"), toml).unwrap();
     let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    let pd = "0".repeat(64);
     drop(
         AuthorityStore::init(
             &canon.path,
             "https://api.example.com",
             "unbound",
+            &pd,
+            None,
             Some(&anchor),
         )
         .unwrap(),
@@ -810,4 +815,353 @@ receipt_pointer = "/id"
     drop(d2);
     drop(oracle);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn seeded_c1_c4_bounds_templates_allowance_and_approval_simulation() {
+    use rusqlite::Connection;
+    use spent::ipc::AdminListScope;
+    use spent::os::{egid, lchown_gid};
+    use std::process::Command;
+
+    let groups_out = Command::new("id").arg("-G").output().unwrap();
+    let my_gid = egid();
+    let alt_gid = String::from_utf8_lossy(&groups_out.stdout)
+        .split_whitespace()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .find(|&g| g != my_gid)
+        .expect("need supplementary group");
+
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(200).max(2000);
+
+    for seed_idx in 1..=6u64 {
+        let mut rng = XorShift64::new(seed_idx * 0x517c_c1b7 + 19);
+        let oracle = BlindWireOracle::start();
+        let id = random_uuid_v4().unwrap();
+        let base = PathBuf::from(format!("/tmp/spent-sim-c4-{seed_idx}-{}", &id[..8]));
+        let root = base.join("r");
+        let anchor = base.join("a");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&anchor).unwrap();
+        lchown_gid(&root, alt_gid).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o710)).unwrap();
+        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let make_toml = |adm_lim: i64, sum_lim: i64| {
+            format!(
+                r#"[target]
+origin = "https://api.example.com"
+identity_path = "/user"
+identity_pointer = "/id"
+loopback_relay = "http://{addr}"
+operator_uid = {op_uid}
+
+[allowance.admissions]
+limit = {adm_lim}
+
+[allowance.sum]
+field = "amount"
+unit_field = "currency"
+unit_value = "usd"
+limit = {sum_lim}
+
+[routes.pay]
+kind = "mutation"
+method = "POST"
+path = "/pay"
+body_required = ["item", "amount", "currency"]
+body_allowed = ["item", "amount", "currency"]
+idempotency_key_header = "Idempotency-Key"
+work_key_template = "sim:{{item}}"
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+
+[routes.pay.body_bounds]
+item = {{ max_bytes = 64 }}
+amount = {{ min_int = 0, max_int = 1000 }}
+currency = {{ enum = ["usd"] }}
+
+[routes.pay.approval]
+above = {{ field = "amount", value = 200 }}
+ttl_secs = 600
+"#,
+                addr = oracle.addr
+            )
+        };
+
+        let mut adm_lim = 6i64;
+        let mut sum_lim = 1500i64;
+        let toml = make_toml(adm_lim, sum_lim);
+        std::fs::write(root.join("target.toml"), &toml).unwrap();
+        std::fs::set_permissions(
+            root.join("target.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let pd = "0".repeat(64);
+        let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+        drop(
+            AuthorityStore::init(
+                &canon.path,
+                "https://api.example.com",
+                "unbound",
+                &pd,
+                Some(("amount", "currency", "usd")),
+                Some(&anchor),
+            )
+            .unwrap(),
+        );
+        std::fs::set_permissions(
+            root.join("effects.sqlite3"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        let mut daemon = TargetDaemon::open(canon.clone(), Some(&anchor)).unwrap();
+        assert_eq!(
+            daemon
+                .handle_admin_request(op_uid, AdminRequest::Resume)
+                .exit_code,
+            0
+        );
+
+        let mut prev_adm_seq = 0i64;
+        let mut prev_sum_used = 0i64;
+        let mut consumed_approvals: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut pending_refs: Vec<String> = Vec::new();
+        let mut unknown_attempts: Vec<(String, String)> = Vec::new();
+        let mut trace = Vec::new();
+        let items = ["k0", "k1", "k2", "k3", "k4", "k5"];
+
+        for step in 0..36usize {
+            let item = items[rng.range(items.len())];
+            let wk = format!("sim:{item}");
+            let op = rng.range(10);
+            match op {
+                0 | 1 => {
+                    let amt = [0i64, 100, 200, 350, 500][rng.range(5)];
+                    let act = match rng.range(3) {
+                        0 => SimUpstreamAction::CommitRespond201,
+                        1 => SimUpstreamAction::Reject500,
+                        _ => SimUpstreamAction::CommitAndDrop,
+                    };
+                    oracle.set_step_action(act);
+                    let resp = daemon.handle_agent_request(
+                        agent_uid,
+                        AgentRequest::Call {
+                            route: "pay".into(),
+                            work_key: Some(wk.clone()),
+                            params_json: format!(
+                                r#"{{"item":"{item}","amount":{amt},"currency":"usd"}}"#
+                            ),
+                            wait_secs: 5,
+                        },
+                    );
+                    oracle.clear_pending_actions();
+                    trace.push(format!("{step}:call({wk},amt={amt},st={})", resp.status));
+                    if resp.status == "approval_pending"
+                        && let Some(aref) = resp
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("approval_ref"))
+                            .and_then(Value::as_str)
+                    {
+                        if !pending_refs.iter().any(|p| p == aref) {
+                            pending_refs.push(aref.to_owned());
+                        }
+                    } else if resp.exit_code == 4
+                        && let Some(att) = resp
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("attempt_ref"))
+                            .and_then(Value::as_str)
+                    {
+                        unknown_attempts.push((wk, att.to_owned()));
+                    }
+                }
+                2 => {
+                    let bad_bound = daemon.handle_agent_request(
+                        agent_uid,
+                        AgentRequest::Call {
+                            route: "pay".into(),
+                            work_key: Some(wk.clone()),
+                            params_json: format!(
+                                r#"{{"item":"{item}","amount":9999,"currency":"usd"}}"#
+                            ),
+                            wait_secs: 5,
+                        },
+                    );
+                    assert!(matches!(bad_bound.exit_code, 0..=4));
+                    let bad_tpl = daemon.handle_agent_request(
+                        agent_uid,
+                        AgentRequest::Call {
+                            route: "pay".into(),
+                            work_key: Some(format!("wrong:{item}")),
+                            params_json: format!(
+                                r#"{{"item":"{item}","amount":100,"currency":"usd"}}"#
+                            ),
+                            wait_secs: 5,
+                        },
+                    );
+                    assert_eq!(bad_tpl.exit_code, 1);
+                    assert_eq!(bad_tpl.status, "work_key_mismatch");
+                }
+                3 | 4 => {
+                    if let Some(aref) = pending_refs.first().cloned() {
+                        oracle.set_step_action(SimUpstreamAction::CommitRespond201);
+                        let resp = daemon.handle_admin_request(
+                            op_uid,
+                            AdminRequest::Approve {
+                                approval_ref: aref.clone(),
+                                confirm: true,
+                            },
+                        );
+                        trace.push(format!("{step}:approve({aref},st={})", resp.status));
+                        if resp.status == "in_flight" {
+                            assert!(
+                                consumed_approvals.insert(aref.clone()),
+                                "approval {aref} consumed twice! seed={seed_idx} trace={trace:?}"
+                            );
+                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                            while std::time::Instant::now() < deadline {
+                                let i = daemon.handle_admin_request(
+                                    op_uid,
+                                    AdminRequest::InspectApproval {
+                                        approval_ref: aref.clone(),
+                                    },
+                                );
+                                if i.data
+                                    .as_ref()
+                                    .and_then(|d| d.get("attempt"))
+                                    .and_then(|a| a.get("state"))
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| s != "admitted")
+                                {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(15));
+                            }
+                            pending_refs.retain(|p| p != &aref);
+                        } else if matches!(
+                            resp.status.as_str(),
+                            "approval_consumed"
+                                | "approval_denied"
+                                | "approval_invalidated"
+                                | "approval_expired"
+                                | "approval_not_found"
+                        ) {
+                            pending_refs.retain(|p| p != &aref);
+                        }
+                        oracle.clear_pending_actions();
+                    }
+                }
+                5 => {
+                    if let Some(aref) = pending_refs.pop() {
+                        let resp = daemon.handle_admin_request(
+                            op_uid,
+                            AdminRequest::Deny {
+                                approval_ref: aref.clone(),
+                                reason: format!("sim-deny-{step}"),
+                            },
+                        );
+                        trace.push(format!("{step}:deny({aref},st={})", resp.status));
+                    }
+                }
+                6 => {
+                    adm_lim += 2;
+                    sum_lim += 500;
+                    std::fs::write(root.join("target.toml"), make_toml(adm_lim, sum_lim)).unwrap();
+                    drop(daemon);
+                    daemon = TargetDaemon::open(canon.clone(), Some(&anchor)).unwrap();
+                    let _ = daemon.handle_admin_request(op_uid, AdminRequest::Resume);
+                    trace.push(format!("{step}:bump_restart({adm_lim},{sum_lim})"));
+                }
+                7 => {
+                    if let Some((u_wk, u_att)) = unknown_attempts.pop() {
+                        let ne = daemon.handle_admin_request(
+                            op_uid,
+                            AdminRequest::ResolveNotExecuted {
+                                attempt_ref: u_att.clone(),
+                                reason: "sim-nonexec".into(),
+                                confirm: true,
+                            },
+                        );
+                        if ne.exit_code == 0 {
+                            let u_item = u_wk.strip_prefix("sim:").unwrap();
+                            oracle.set_step_action(SimUpstreamAction::CommitRespond201);
+                            let rep = daemon.handle_admin_request(
+                                op_uid,
+                                AdminRequest::ResolveReplace {
+                                    attempt_ref: u_att,
+                                    params_json: format!(
+                                        r#"{{"item":"{u_item}","amount":0,"currency":"usd"}}"#
+                                    ),
+                                    confirm: true,
+                                    wait_secs: 5,
+                                },
+                            );
+                            oracle.clear_pending_actions();
+                            trace.push(format!("{step}:gated_replace({u_wk},st={})", rep.status));
+                        }
+                    }
+                }
+                8 => {
+                    let _ = daemon.handle_admin_request(
+                        op_uid,
+                        AdminRequest::List {
+                            route: None,
+                            since_unix: None,
+                            limit: Some(50),
+                            scope: AdminListScope::PendingApprovals,
+                        },
+                    );
+                }
+                _ => {
+                    let _ = daemon.handle_admin_request(
+                        op_uid,
+                        AdminRequest::Pause {
+                            reason: Some("sim-pause".into()),
+                        },
+                    );
+                    let _ = daemon.handle_admin_request(op_uid, AdminRequest::Resume);
+                }
+            }
+
+            let db = Connection::open(root.join("effects.sqlite3")).unwrap();
+            let (cur_adm, cur_sum, att_sum, overlap): (i64, i64, i64, i64) = db
+                .query_row(
+                    "SELECT
+                        (SELECT admission_seq FROM authority WHERE id = 1),
+                        (SELECT sum_used FROM allowance WHERE id = 1),
+                        (SELECT COALESCE(SUM(sum_debit), 0) FROM attempts),
+                        (SELECT COUNT(*) FROM approvals a JOIN attempts t ON a.approval_ref = t.approval_ref)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert!(
+                cur_adm >= prev_adm_seq,
+                "admission_seq regressed: {cur_adm} < {prev_adm_seq}"
+            );
+            assert!(
+                cur_sum >= prev_sum_used,
+                "sum_used regressed: {cur_sum} < {prev_sum_used}"
+            );
+            assert_eq!(cur_sum, att_sum, "sum_used != SUM(attempts.sum_debit)");
+            assert_eq!(
+                overlap, 0,
+                "approval_ref overlap between approvals and attempts"
+            );
+            prev_adm_seq = cur_adm;
+            prev_sum_used = cur_sum;
+            oracle.assert_at_most_once_per_idem_key(seed_idx, &trace);
+        }
+
+        drop(daemon);
+        drop(oracle);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

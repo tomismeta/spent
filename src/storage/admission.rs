@@ -1,16 +1,30 @@
 #![forbid(unsafe_code)]
 
 use crate::os::{available_bytes, now_unix_secs, random_uuid_v4};
-use crate::route::{PreparedRequest, RouteConfig, TargetLimits, derive_idempotency_key};
-use crate::storage::query::{load_attempts_tx, summarize_work};
-use crate::storage::witness::write_witness_atomic;
-use crate::storage::{
-    AdmissionDecision, AdmissionError, AttemptRecord, AuthorityRow, AuthorityStore, LifecycleState,
-    ReplacementError, WITNESS_SCHEMA_VERSION, WitnessRecord,
+use crate::policy_core::{
+    AllowanceCheckCore, check_allowance_debit_core, is_approval_expired_core,
 };
-use crate::work::{AttemptStateKind, WorkDisposition, evaluate_work_disposition};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::route::{
+    IdempotencyKeyInput, PreparedRequest, RouteConfig, TargetLimits, derive_idempotency_key,
+};
+use crate::storage::approval::{
+    ApprovalRow, FrozenRequest, consumed_approval_metadata_json, decode_and_verify_frozen_request,
+    load_approval_by_ref, load_approval_by_work_key, lookup_consumed_approval,
+};
+use crate::storage::query::{load_attempts_tx, summarize_work};
+use crate::storage::{
+    AdmissionDecision, AdmissionError, AttemptRecord, AuthorityRow, AuthorityStore,
+    ClockWaterUpdate, LifecycleState, ReplacementError, WitnessedAction, WitnessedError,
+    apply_failed_evidence_overlay,
+};
+use crate::work::{
+    ApprovalActionCore, ApprovalLifecycleCore, ApprovalTransitionInputCore, AttemptStateKind,
+    WorkDisposition, apply_approval_transition_core, evaluate_work_disposition,
+};
+use rusqlite::{OptionalExtension, Transaction, params};
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct DispatchPermit {
@@ -28,6 +42,94 @@ impl DispatchPermit {
 
     pub fn consume(self) -> AttemptRecord {
         self.attempt
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AllowanceLimits {
+    pub admissions: Option<i64>,
+    pub sum: Option<i64>,
+}
+
+pub(crate) struct OrdinaryAdmissionRequest<'a> {
+    pub work_key: &'a str,
+    pub caller_uid: u32,
+    pub effective_now: i64,
+    pub binding_fp: &'a str,
+    pub policy_digest: &'a str,
+    pub allowance: AllowanceLimits,
+    pub sum_debit: i64,
+    pub prepared: &'a PreparedRequest,
+    pub route: &'a RouteConfig,
+    pub limits: &'a TargetLimits,
+    pub traffic_deferral: Option<(u64, String)>,
+    pub active_senders_at_limit: bool,
+    pub reconciling_works: &'a HashSet<String>,
+}
+
+pub(crate) struct ReplacementAdmissionRequest<'a> {
+    pub prior_attempt_ref: &'a str,
+    pub operator_uid: u32,
+    pub configured_operator_uid: Option<u32>,
+    pub binding_fp: &'a str,
+    pub policy_digest: &'a str,
+    pub allowance: AllowanceLimits,
+    pub sum_debit: i64,
+    pub approved_by_uid: Option<u32>,
+    pub prepared: &'a PreparedRequest,
+    pub route: &'a RouteConfig,
+    pub limits: &'a TargetLimits,
+    pub traffic_deferral: Option<(u64, String)>,
+    pub active_senders_at_limit: bool,
+}
+
+pub(crate) struct ApprovedAdmissionRequest<'a> {
+    pub approval_ref: &'a str,
+    pub operator_uid: u32,
+    pub configured_operator_uid: Option<u32>,
+    pub effective_now: i64,
+    pub live_binding_fp: &'a str,
+    pub live_credential_fp: &'a str,
+    pub loaded_policy_digest: &'a str,
+    pub allowance: AllowanceLimits,
+    pub limits: &'a TargetLimits,
+    pub traffic_deferral: Option<(u64, String)>,
+    pub active_senders_at_limit: bool,
+    pub reconciling_works: &'a HashSet<String>,
+    pub failed_evidence_attempts: &'a HashSet<String>,
+}
+
+struct AttemptInsert<'a> {
+    attempt_ref: &'a str,
+    work_id: &'a str,
+    work_key: Cow<'a, str>,
+    route: Cow<'a, str>,
+    revision: u32,
+    next_seq: u64,
+    route_snapshot_json: Cow<'a, str>,
+    request_canonical_json: Cow<'a, str>,
+    resolved_path: Cow<'a, str>,
+    method: Cow<'a, str>,
+    idempotency_key: Option<String>,
+    policy_digest: &'a str,
+    sum_debit: i64,
+    approval_ref: Option<&'a str>,
+    approved_by_uid: Option<u32>,
+    now: i64,
+}
+
+fn map_witnessed_admission_error(err: WitnessedError<String>) -> AdmissionError {
+    match err {
+        WitnessedError::PreCommit(m) | WitnessedError::Continuity(m) => {
+            AdmissionError::PreCommit(m)
+        }
+        WitnessedError::PostCommit {
+            detail,
+            attempt_ref,
+        } => AdmissionError::PostCommitWitnessFailed {
+            attempt_ref: attempt_ref.unwrap_or_default(),
+            message: detail,
+        },
     }
 }
 
@@ -89,503 +191,1135 @@ fn check_target_admission_gates(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) fn check_allowance_gate_tx(
+    tx: &Transaction<'_>,
+    auth: &AuthorityRow,
+    allowance: AllowanceLimits,
+    sum_debit: i64,
+) -> Result<Option<(&'static str, String)>, String> {
+    let adm_seq = i64::try_from(auth.admission_seq)
+        .map_err(|_| "authority.admission_seq exceeds i64::MAX".to_owned())?;
+    let sum_used: i64 = tx
+        .query_row("SELECT sum_used FROM allowance WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| format!("allowance sum_used lookup: {e}"))?;
+    match check_allowance_debit_core(
+        adm_seq,
+        allowance.admissions,
+        sum_used,
+        allowance.sum,
+        sum_debit,
+    ) {
+        AllowanceCheckCore::Allowed { .. } => Ok(None),
+        AllowanceCheckCore::AdmissionLimitExceeded => Ok(Some((
+            "admission_limit_exceeded",
+            format!(
+                "admission allowance exhausted (used={adm_seq}, limit={})",
+                allowance.admissions.unwrap_or(i64::MAX)
+            ),
+        ))),
+        AllowanceCheckCore::SumLimitExceeded => Ok(Some((
+            "sum_limit_exceeded",
+            format!(
+                "sum allowance exceeded (used={sum_used}, debit={sum_debit}, limit={})",
+                allowance.sum.unwrap_or(i64::MAX)
+            ),
+        ))),
+    }
+}
+
 fn insert_admitted_attempt_tx(
     tx: &Transaction<'_>,
-    attempt_ref: &str,
-    work_id: &str,
-    intent_revision: u32,
-    next_seq: u64,
-    prepared: &PreparedRequest,
-    idempotency_key: Option<&str>,
-    now: i64,
-) -> Result<(), String> {
+    ins: AttemptInsert<'_>,
+) -> Result<AttemptRecord, String> {
+    let next_seq_i64 =
+        i64::try_from(ins.next_seq).map_err(|_| "admission_seq exceeds i64::MAX".to_owned())?;
     tx.execute(
-        "UPDATE authority SET dispatch_seq = ?1 WHERE id = 1",
-        params![next_seq],
+        "UPDATE authority SET admission_seq = ?1 WHERE id = 1",
+        params![next_seq_i64],
     )
-    .map_err(|e| format!("dispatch_seq advance: {e}"))?;
+    .map_err(|e| format!("admission_seq advance: {e}"))?;
+
+    if ins.sum_debit > 0 {
+        tx.execute(
+            "UPDATE allowance SET sum_used = sum_used + ?1 WHERE id = 1",
+            params![ins.sum_debit],
+        )
+        .map_err(|e| format!("allowance sum_used advance: {e}"))?;
+    }
 
     tx.execute(
         "INSERT INTO attempts (
-            attempt_ref, work_id, intent_revision, dispatch_seq, state,
+            attempt_ref, work_id, revision, admission_seq, state,
             route_snapshot_json, request_canonical_json, resolved_path, method,
-            idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id,
+            idempotency_key, policy_digest, sum_debit, approval_ref, approved_by_uid,
+            receipt_fp, receipt_json, acceptance_id, nonexec_id,
             lookup_count, created_at_unix, updated_at_unix
-         ) VALUES (?1, ?2, ?3, ?4, 'admitted', ?5, ?6, ?7, ?8, ?9, NULL, NULL, NULL, NULL, 0, ?10, ?10)",
+         ) VALUES (?1, ?2, ?3, ?4, 'admitted', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, NULL, NULL, NULL, 0, ?14, ?14)",
         params![
-            attempt_ref,
-            work_id,
-            intent_revision,
-            next_seq,
-            prepared.route_snapshot_json,
-            prepared.canonical_body,
-            prepared.resolved_path,
-            prepared.method,
-            idempotency_key,
-            now
+            ins.attempt_ref,
+            ins.work_id,
+            ins.revision,
+            next_seq_i64,
+            ins.route_snapshot_json.as_ref(),
+            ins.request_canonical_json.as_ref(),
+            ins.resolved_path.as_ref(),
+            ins.method.as_ref(),
+            ins.idempotency_key.as_deref(),
+            ins.policy_digest,
+            ins.sum_debit,
+            ins.approval_ref,
+            ins.approved_by_uid,
+            ins.now
         ],
     )
     .map_err(|e| format!("attempt insert: {e}"))?;
-    Ok(())
+
+    Ok(AttemptRecord {
+        attempt_ref: ins.attempt_ref.to_owned(),
+        work_id: ins.work_id.to_owned(),
+        work_key: ins.work_key.into_owned(),
+        route: ins.route.into_owned(),
+        revision: ins.revision,
+        admission_seq: ins.next_seq,
+        state: "admitted".into(),
+        route_snapshot_json: ins.route_snapshot_json.into_owned(),
+        request_canonical_json: ins.request_canonical_json.into_owned(),
+        resolved_path: ins.resolved_path.into_owned(),
+        method: ins.method.into_owned(),
+        idempotency_key: ins.idempotency_key,
+        policy_digest: ins.policy_digest.to_owned(),
+        sum_debit: ins.sum_debit,
+        approval_ref: ins.approval_ref.map(str::to_owned),
+        approved_by_uid: ins.approved_by_uid,
+        receipt_fp: None,
+        receipt_json: None,
+        acceptance_id: None,
+        nonexec_id: None,
+        lookup_count: 0,
+        created_at_unix: ins.now,
+        updated_at_unix: ins.now,
+    })
 }
 
 impl AuthorityStore {
-    #[allow(clippy::too_many_arguments)]
-    pub fn admit_ordinary_mutation(
+    pub(crate) fn admit_ordinary_mutation(
         &mut self,
-        work_key: &str,
-        caller_uid: u32,
-        binding_fp: &str,
-        prepared: &PreparedRequest,
-        route: &RouteConfig,
-        limits: &TargetLimits,
-        traffic_deferral: Option<(u64, String)>,
-        active_senders_at_limit: bool,
-        reconciling_works: &HashSet<String>,
+        req: OrdinaryAdmissionRequest<'_>,
     ) -> Result<AdmissionDecision, AdmissionError> {
-        let auth = self
-            .verify_continuity()
-            .map_err(AdmissionError::PreCommit)?;
+        let root_path = self.root_path.clone();
+        enum Outcome {
+            Admitted {
+                attempt: AttemptRecord,
+                work_id: String,
+                inserted_new_work: bool,
+            },
+            Other(AdmissionDecision),
+        }
 
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| AdmissionError::PreCommit(format!("admission txn: {e}")))?;
+        let res = self.run_witnessed_tx::<Outcome, String, _>(|tx, auth| {
+            let existing: Option<(String, String, String, String, String, u32, u32)> = tx
+                .query_row(
+                    "SELECT work_id, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid
+                     FROM works WHERE work_key = ?1",
+                    params![req.work_key],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| format!("work lookup: {e}"))?;
 
-        let existing: Option<(String, String, String, String, u32, u32)> = tx
-            .query_row(
-                "SELECT work_id, route_name, binding_fp, intent_digest, current_revision, revisions_used
-                 FROM works WHERE work_key = ?1",
-                params![work_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .optional()
-            .map_err(|e| AdmissionError::PreCommit(format!("work lookup: {e}")))?;
-
-        let (summary, work_id_opt, attempts_for_work) = if let Some((
-            wid,
-            ref rname,
-            ref bfp,
-            ref idig,
-            cur_rev,
-            revs_used,
-        )) = existing
-        {
-            if rname != &prepared.route_name || bfp != binding_fp || idig != &prepared.intent_digest
+            let (summary, work_id_opt, attempts_for_work, stored_intent) = if let Some((
+                wid,
+                ref rname,
+                ref bfp,
+                ref idig,
+                ref pdig,
+                cur_rev,
+                stored_uid,
+            )) = existing
             {
-                return Ok(AdmissionDecision::WorkBindingConflict(format!(
-                    "work_key '{work_key}' already bound to route '{rname}' with different binding or intent; inspect the original work before changing intent"
+                if stored_uid != req.caller_uid {
+                    return Ok(WitnessedAction::NoChange(Outcome::Other(
+                        AdmissionDecision::Unauthorized,
+                    )));
+                }
+                if rname != &req.prepared.route || pdig != &req.prepared.params_digest {
+                    return Ok(WitnessedAction::NoChange(Outcome::Other(
+                        AdmissionDecision::WorkBindingConflict(format!(
+                            "work_key '{}' already bound to route '{rname}' with different parameters; inspect the original work before changing intent",
+                            req.work_key
+                        )),
+                    )));
+                }
+                let atts = load_attempts_tx(tx, &wid, req.work_key, rname)?;
+                let sum = summarize_work(true, cur_rev, &atts, req.limits)?;
+                (
+                    sum,
+                    Some((wid, cur_rev)),
+                    atts,
+                    Some((bfp.clone(), idig.clone())),
+                )
+            } else {
+                let sum = summarize_work(false, 0, &[], req.limits)?;
+                (sum, None, Vec::new(), None)
+            };
+
+            let disposition = evaluate_work_disposition(summary);
+
+            if matches!(
+                disposition,
+                WorkDisposition::Accepted | WorkDisposition::DispatchedUnverified
+            ) {
+                let winning = attempts_for_work
+                    .into_iter()
+                    .rev()
+                    .find(|a| {
+                        a.state == "accepted"
+                            || (disposition == WorkDisposition::DispatchedUnverified
+                                && a.state == "dispatched_unverified")
+                    })
+                    .ok_or_else(|| "missing positive attempt for settled work".to_owned())?;
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::ReplayedSuccess {
+                        disposition,
+                        attempt: winning,
+                    },
                 )));
             }
-            let atts =
-                load_attempts_tx(&tx, &wid, work_key, rname).map_err(AdmissionError::PreCommit)?;
-            let sum = summarize_work(true, cur_rev, revs_used, &atts, limits)
-                .map_err(AdmissionError::PreCommit)?;
-            (sum, Some((wid, cur_rev)), atts)
-        } else {
-            let sum =
-                summarize_work(false, 0, 0, &[], limits).map_err(AdmissionError::PreCommit)?;
-            (sum, None, Vec::new())
-        };
 
-        let disposition = evaluate_work_disposition(summary);
+            if !crate::work::permits_ordinary_admission(disposition) {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::BlockedDisposition {
+                        disposition,
+                        latest_attempt: attempts_for_work.into_iter().last(),
+                    },
+                )));
+            }
 
-        if matches!(
-            disposition,
-            WorkDisposition::Accepted | WorkDisposition::DispatchedUnverified
-        ) {
-            let winning = attempts_for_work
-                .into_iter()
-                .rev()
-                .find(|a| {
-                    a.state == "accepted"
-                        || (disposition == WorkDisposition::DispatchedUnverified
-                            && a.state == "dispatched_unverified")
+            if let Some((ref stored_bfp, ref stored_idig)) = stored_intent
+                && (stored_bfp != req.binding_fp || stored_idig != &req.prepared.intent_digest)
+            {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::WorkIntentMismatch(format!(
+                        "current route projection for work_key '{}' no longer matches the prior revision's intent",
+                        req.work_key
+                    )),
+                )));
+            }
+
+            if let Some(existing_app) = load_approval_by_work_key(tx, req.work_key)? {
+                let expired =
+                    is_approval_expired_core(req.effective_now, existing_app.expires_at_unix);
+                match existing_app.state.as_str() {
+                    "pending" if !expired => {
+                        if existing_app.caller_uid != req.caller_uid {
+                            return Ok(WitnessedAction::NoChange(Outcome::Other(
+                                AdmissionDecision::Unauthorized,
+                            )));
+                        }
+                        return Ok(WitnessedAction::NoChange(Outcome::Other(
+                            AdmissionDecision::WorkBindingConflict(format!(
+                                "work_key '{}' already has a pending approval for route '{}' with different parameters",
+                                req.work_key, existing_app.route
+                            )),
+                        )));
+                    }
+                    "denied" if !expired => {
+                        if existing_app.caller_uid != req.caller_uid {
+                            return Ok(WitnessedAction::NoChange(Outcome::Other(
+                                AdmissionDecision::Unauthorized,
+                            )));
+                        }
+                        return Ok(WitnessedAction::NoChange(Outcome::Other(
+                            AdmissionDecision::ApprovalDenied {
+                                approval_ref: existing_app.approval_ref,
+                                expires_at_unix: existing_app.expires_at_unix,
+                            },
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(ref disc) = auth.clock_discontinuity {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::ClockDiscontinuity(disc.clone()),
+                )));
+            }
+
+            if let Some((ref wid, _)) = work_id_opt
+                && req.reconciling_works.contains(wid)
+            {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::TargetGated {
+                        status: "reconciliation_in_progress".into(),
+                        detail: None,
+                        retry_after_secs: 1,
+                    },
+                )));
+            }
+
+            if auth.lifecycle == LifecycleState::Running
+                && auth.binding_fp.as_deref() == Some(req.binding_fp)
+                && let Some((status, detail)) =
+                    check_allowance_gate_tx(tx, auth, req.allowance, req.sum_debit)?
+            {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::AllowanceExceeded { status, detail },
+                )));
+            }
+
+            let free_bytes = available_bytes(&root_path)
+                .map_err(|e| format!("statvfs free disk check failed: {e}"))?;
+
+            if let Some((status, detail, retry_after_secs)) = check_target_admission_gates(
+                tx,
+                AdmissionGateContext {
+                    auth,
+                    binding_fp: req.binding_fp,
+                    limits: req.limits,
+                    traffic_deferral: req.traffic_deferral,
+                    free_bytes,
+                    check_new_work_capacity: work_id_opt.is_none(),
+                    active_senders_at_limit: req.active_senders_at_limit,
+                },
+            )? {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::TargetGated {
+                        status,
+                        detail,
+                        retry_after_secs,
+                    },
+                )));
+            }
+
+            let now = req.effective_now;
+            let next_seq = auth
+                .admission_seq
+                .checked_add(1)
+                .ok_or_else(|| "admission_seq overflow".to_owned())?;
+            let attempt_ref = format!(
+                "att-{}",
+                random_uuid_v4().map_err(|e| format!("entropy: {e}"))?
+            );
+
+            let inserted_new_work = work_id_opt.is_none();
+            let (work_id, revision) = match work_id_opt {
+                Some((wid, rev)) => {
+                    tx.execute(
+                        "UPDATE works SET updated_at_unix = ?1 WHERE work_id = ?2",
+                        params![now, wid],
+                    )
+                    .map_err(|e| format!("work touch: {e}"))?;
+                    (wid, rev)
+                }
+                None => {
+                    let wid = format!(
+                        "wrk-{}",
+                        random_uuid_v4().map_err(|e| format!("entropy: {e}"))?
+                    );
+                    tx.execute(
+                        "INSERT INTO works (
+                            work_id, work_key, route, binding_fp, intent_digest, params_digest,
+                            current_revision, caller_uid, created_at_unix, updated_at_unix
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?8)",
+                        params![
+                            wid,
+                            req.work_key,
+                            req.prepared.route,
+                            req.binding_fp,
+                            req.prepared.intent_digest,
+                            req.prepared.params_digest,
+                            req.caller_uid,
+                            now
+                        ],
+                    )
+                    .map_err(|e| format!("work insert: {e}"))?;
+                    (wid, 0)
+                }
+            };
+
+            let idempotency_key = req.route.idempotency_key_header.as_ref().map(|_| {
+                derive_idempotency_key(IdempotencyKeyInput {
+                    authority_uuid: &auth.authority_uuid,
+                    work_id: &work_id,
+                    revision,
                 })
-                .ok_or_else(|| {
-                    AdmissionError::PreCommit("missing positive attempt for settled work".into())
-                })?;
-            return Ok(AdmissionDecision::ReplayedSuccess {
-                disposition,
-                attempt: winning,
             });
-        }
 
-        if !crate::work::permits_ordinary_admission(disposition) {
-            return Ok(AdmissionDecision::BlockedDisposition {
-                disposition,
-                latest_attempt: attempts_for_work.into_iter().last(),
-            });
-        }
+            let attempt = insert_admitted_attempt_tx(
+                tx,
+                AttemptInsert {
+                    attempt_ref: &attempt_ref,
+                    work_id: &work_id,
+                    work_key: Cow::Borrowed(req.work_key),
+                    route: Cow::Borrowed(&req.prepared.route),
+                    revision,
+                    next_seq,
+                    route_snapshot_json: Cow::Borrowed(&req.prepared.route_snapshot_json),
+                    request_canonical_json: Cow::Borrowed(&req.prepared.canonical_body),
+                    resolved_path: Cow::Borrowed(&req.prepared.resolved_path),
+                    method: Cow::Borrowed(&req.prepared.method),
+                    idempotency_key,
+                    policy_digest: req.policy_digest,
+                    sum_debit: req.sum_debit,
+                    approval_ref: None,
+                    approved_by_uid: None,
+                    now,
+                },
+            )?;
 
-        if let Some((ref wid, _)) = work_id_opt
-            && reconciling_works.contains(wid)
-        {
-            return Ok(AdmissionDecision::TargetGated {
-                status: "reconciliation_in_progress".into(),
-                detail: None,
-                retry_after_secs: 1,
-            });
-        }
+            Ok(WitnessedAction::Commit {
+                value: Outcome::Admitted {
+                    attempt,
+                    work_id,
+                    inserted_new_work,
+                },
+                clock: ClockWaterUpdate::Max(now),
+                attempt_ref: Some(attempt_ref),
+            })
+        });
 
-        let free_bytes = available_bytes(&self.root_path).map_err(|e| {
-            AdmissionError::PreCommit(format!("statvfs free disk check failed: {e}"))
-        })?;
-
-        if let Some((status, detail, retry_after_secs)) = check_target_admission_gates(
-            &tx,
-            AdmissionGateContext {
-                auth: &auth,
-                binding_fp,
-                limits,
-                traffic_deferral,
-                free_bytes,
-                check_new_work_capacity: work_id_opt.is_none(),
-                active_senders_at_limit,
-            },
-        )
-        .map_err(AdmissionError::PreCommit)?
-        {
-            return Ok(AdmissionDecision::TargetGated {
-                status,
-                detail,
-                retry_after_secs,
-            });
-        }
-
-        let now = now_unix_secs();
-        let next_seq = auth
-            .dispatch_seq
-            .checked_add(1)
-            .ok_or_else(|| AdmissionError::PreCommit("dispatch_seq overflow".into()))?;
-        let attempt_ref = format!(
-            "att-{}",
-            random_uuid_v4().map_err(|e| AdmissionError::PreCommit(format!("entropy: {e}")))?
-        );
-
-        let (work_id, intent_revision) = match work_id_opt {
-            Some((wid, rev)) => {
-                tx.execute(
-                    "UPDATE works SET updated_at_unix = ?1 WHERE work_id = ?2",
-                    params![now, wid],
-                )
-                .map_err(|e| AdmissionError::PreCommit(format!("work touch: {e}")))?;
-                (wid, rev)
+        match res {
+            Ok(Outcome::Admitted {
+                attempt,
+                work_id,
+                inserted_new_work,
+            }) => {
+                if inserted_new_work && let Some(ref mut n) = self.committed_works {
+                    *n = n.saturating_add(1);
+                }
+                Ok(AdmissionDecision::Admitted {
+                    permit: DispatchPermit::issue_after_durable_commit_and_witness(attempt),
+                    work_id,
+                })
             }
-            None => {
-                let wid = format!(
-                    "wrk-{}",
-                    random_uuid_v4()
-                        .map_err(|e| AdmissionError::PreCommit(format!("entropy: {e}")))?
-                );
-                tx.execute(
-                    "INSERT INTO works (
-                        work_id, work_key, route_name, binding_fp, intent_digest,
-                        current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6, ?7, ?7)",
-                    params![
-                        wid,
-                        work_key,
-                        prepared.route_name,
-                        binding_fp,
-                        prepared.intent_digest,
-                        caller_uid,
-                        now
-                    ],
-                )
-                .map_err(|e| AdmissionError::PreCommit(format!("work insert: {e}")))?;
-                (wid, 0)
+            Ok(Outcome::Other(dec)) => Ok(dec),
+            Err(err) => {
+                if matches!(err, WitnessedError::PostCommit { .. }) {
+                    self.committed_works = self.count_works().ok();
+                }
+                Err(map_witnessed_admission_error(err))
             }
-        };
-
-        let idempotency_key = route
-            .idempotency_key_header
-            .as_ref()
-            .map(|_| derive_idempotency_key(&auth.authority_uuid, &work_id, intent_revision));
-
-        insert_admitted_attempt_tx(
-            &tx,
-            &attempt_ref,
-            &work_id,
-            intent_revision,
-            next_seq,
-            prepared,
-            idempotency_key.as_deref(),
-            now,
-        )
-        .map_err(AdmissionError::PreCommit)?;
-
-        tx.commit()
-            .map_err(|e| AdmissionError::PostCommitWitnessFailed {
-                attempt_ref: attempt_ref.clone(),
-                message: format!("admission commit: {e}"),
-            })?;
-
-        write_witness_atomic(
-            &self.anchor_dir,
-            &self.witness_filename,
-            &WitnessRecord {
-                schema: WITNESS_SCHEMA_VERSION,
-                authority_uuid: auth.authority_uuid,
-                dispatch_seq: next_seq,
-            },
-        )
-        .map_err(|message| AdmissionError::PostCommitWitnessFailed {
-            attempt_ref: attempt_ref.clone(),
-            message,
-        })?;
-        self.note_write_committed();
-
-        let attempt = AttemptRecord {
-            attempt_ref,
-            work_id: work_id.clone(),
-            work_key: work_key.to_owned(),
-            route_name: prepared.route_name.clone(),
-            intent_revision,
-            dispatch_seq: next_seq,
-            state: "admitted".into(),
-            route_snapshot_json: prepared.route_snapshot_json.clone(),
-            request_canonical_json: prepared.canonical_body.clone(),
-            resolved_path: prepared.resolved_path.clone(),
-            method: prepared.method.clone(),
-            idempotency_key,
-            receipt_fp: None,
-            receipt_json: None,
-            acceptance_id: None,
-            nonexec_id: None,
-            lookup_count: 0,
-            created_at_unix: now,
-            updated_at_unix: now,
-        };
-
-        Ok(AdmissionDecision::Admitted {
-            permit: DispatchPermit::issue_after_durable_commit_and_witness(attempt),
-            work_id,
-        })
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn admit_operator_replacement(
+    pub(crate) fn admit_operator_replacement(
         &mut self,
-        prior_attempt_ref: &str,
-        operator_uid: u32,
-        binding_fp: &str,
-        prepared: &PreparedRequest,
-        route: &RouteConfig,
-        limits: &TargetLimits,
-        traffic_deferral: Option<(u64, String)>,
-        active_senders_at_limit: bool,
+        req: ReplacementAdmissionRequest<'_>,
     ) -> Result<AdmissionDecision, ReplacementError> {
-        let auth =
-            self.verify_continuity()
-                .map_err(|message| ReplacementError::PostCommitUncertain {
-                    attempt_ref: None,
-                    message,
-                })?;
         let free_bytes = available_bytes(&self.root_path).map_err(|e| {
             ReplacementError::Refused(format!("statvfs free disk check failed: {e}"))
         })?;
 
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| ReplacementError::Refused(format!("replacement txn: {e}")))?;
+        enum Outcome {
+            Admitted {
+                attempt: AttemptRecord,
+                work_id: String,
+            },
+            Other(AdmissionDecision),
+        }
 
-        let (work_id, work_key, route_name, cur_rev, revs_used, prior_state, prior_rev): (
-            String,
-            String,
-            String,
-            u32,
-            u32,
-            String,
-            u32,
-        ) = tx
-            .query_row(
-                "SELECT w.work_id, w.work_key, w.route_name, w.current_revision, w.revisions_used, a.state, a.intent_revision
-                 FROM attempts a JOIN works w ON a.work_id = w.work_id
-                 WHERE a.attempt_ref = ?1",
-                params![prior_attempt_ref],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
+        let res = self.run_witnessed_tx::<Outcome, ReplacementError, _>(|tx, auth| {
+            let (work_id, work_key, route_name, cur_rev, work_caller_uid, prior_state, prior_rev): (
+                String,
+                String,
+                String,
+                u32,
+                u32,
+                String,
+                u32,
+            ) = tx
+                .query_row(
+                    "SELECT w.work_id, w.work_key, w.route, w.current_revision, w.caller_uid, a.state, a.revision
+                     FROM attempts a JOIN works w ON a.work_id = w.work_id
+                     WHERE a.attempt_ref = ?1",
+                    params![req.prior_attempt_ref],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| ReplacementError::Refused(format!("lookup attempt for replace: {e}")))?
+                .ok_or_else(|| {
+                    ReplacementError::Refused(format!(
+                        "attempt '{}' not found",
+                        req.prior_attempt_ref
                     ))
-                },
-            )
-            .optional()
-            .map_err(|e| ReplacementError::Refused(format!("lookup attempt for replace: {e}")))?
-            .ok_or_else(|| {
-                ReplacementError::Refused(format!("attempt '{prior_attempt_ref}' not found"))
-            })?;
+                })?;
 
-        let parsed_prior = AttemptStateKind::parse(&prior_state).map_err(|message| {
-            ReplacementError::PostCommitUncertain {
-                attempt_ref: None,
-                message,
+            if req.route.approval.is_some() {
+                if req.operator_uid == work_caller_uid || req.approved_by_uid == Some(work_caller_uid)
+                {
+                    return Err(ReplacementError::Refused(
+                        "operator cannot replace their own work on an approval-gated route".into(),
+                    ));
+                }
+                if req.operator_uid == 0
+                    || req.configured_operator_uid != Some(req.operator_uid)
+                    || req.approved_by_uid != Some(req.operator_uid)
+                {
+                    return Err(ReplacementError::Refused(
+                        "replacement on an approval-gated route requires configured non-zero operator_uid distinct from the original caller".into(),
+                    ));
+                }
+            } else if let Some(op_uid) = req.approved_by_uid {
+                if op_uid == work_caller_uid {
+                    return Err(ReplacementError::Refused(
+                        "operator cannot replace their own work on an approval-gated route".into(),
+                    ));
+                }
+                if op_uid == 0 || req.configured_operator_uid != Some(op_uid) {
+                    return Err(ReplacementError::Refused(
+                        "replacement approval metadata requires configured non-zero operator_uid"
+                            .into(),
+                    ));
+                }
             }
-        })?;
-        if prior_rev != cur_rev || parsed_prior != AttemptStateKind::NotExecuted {
-            return Err(ReplacementError::Refused(format!(
-                "stale_attempt_for_replace: attempt '{prior_attempt_ref}' (rev {prior_rev}, state '{prior_state}') is not the current revision ({cur_rev}) not_executed attempt"
-            )));
-        }
-
-        if route_name != prepared.route_name {
-            return Err(ReplacementError::Refused(format!(
-                "replacement route mismatch: work bound to '{route_name}', got '{}'",
-                prepared.route_name
-            )));
-        }
-
-        let atts = load_attempts_tx(&tx, &work_id, &work_key, &route_name).map_err(|message| {
-            ReplacementError::PostCommitUncertain {
-                attempt_ref: None,
-                message,
+            if let Some(ref disc) = auth.clock_discontinuity {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::ClockDiscontinuity(disc.clone()),
+                )));
             }
-        })?;
-        let summary =
-            summarize_work(true, cur_rev, revs_used, &atts, limits).map_err(|message| {
+
+            let parsed_prior = AttemptStateKind::parse(&prior_state).map_err(|message| {
                 ReplacementError::PostCommitUncertain {
                     attempt_ref: None,
                     message,
                 }
             })?;
-        let disposition = evaluate_work_disposition(summary);
+            if prior_rev != cur_rev || parsed_prior != AttemptStateKind::NotExecuted {
+                return Err(ReplacementError::Refused(format!(
+                    "stale_attempt_for_replace: attempt '{}' (rev {prior_rev}, state '{prior_state}') is not the current revision ({cur_rev}) not_executed attempt",
+                    req.prior_attempt_ref
+                )));
+            }
 
-        if !crate::work::permits_replacement_admission(disposition, true) {
-            return Ok(AdmissionDecision::BlockedDisposition {
-                disposition,
-                latest_attempt: atts.into_iter().last(),
-            });
-        }
+            if route_name != req.prepared.route {
+                return Err(ReplacementError::Refused(format!(
+                    "replacement route mismatch: work bound to '{route_name}', got '{}'",
+                    req.prepared.route
+                )));
+            }
 
-        if let Some((status, detail, retry_after_secs)) = check_target_admission_gates(
-            &tx,
-            AdmissionGateContext {
-                auth: &auth,
-                binding_fp,
-                limits,
-                traffic_deferral,
-                free_bytes,
-                check_new_work_capacity: false,
-                active_senders_at_limit,
-            },
-        )
-        .map_err(ReplacementError::Refused)?
-        {
-            return Ok(AdmissionDecision::TargetGated {
-                status,
-                detail,
-                retry_after_secs,
-            });
-        }
-
-        let now = now_unix_secs();
-        let next_seq = auth
-            .dispatch_seq
-            .checked_add(1)
-            .ok_or_else(|| ReplacementError::Refused("dispatch_seq overflow".to_owned()))?;
-        let next_rev = cur_rev
-            .checked_add(1)
-            .ok_or_else(|| ReplacementError::Refused("intent_revision overflow".to_owned()))?;
-        let next_revs_used = revs_used.saturating_add(1);
-        let attempt_ref = format!(
-            "att-{}",
-            random_uuid_v4().map_err(|e| ReplacementError::Refused(format!("entropy: {e}")))?
-        );
-
-        let idempotency_key = route
-            .idempotency_key_header
-            .as_ref()
-            .map(|_| derive_idempotency_key(&auth.authority_uuid, &work_id, next_rev));
-
-        tx.execute(
-            "UPDATE works
-             SET binding_fp = ?1, intent_digest = ?2, current_revision = ?3,
-                 revisions_used = ?4, updated_at_unix = ?5
-             WHERE work_id = ?6",
-            params![
-                binding_fp,
-                prepared.intent_digest,
-                next_rev,
-                next_revs_used,
-                now,
-                work_id
-            ],
-        )
-        .map_err(|e| ReplacementError::Refused(format!("work replacement update: {e}")))?;
-
-        insert_admitted_attempt_tx(
-            &tx,
-            &attempt_ref,
-            &work_id,
-            next_rev,
-            next_seq,
-            prepared,
-            idempotency_key.as_deref(),
-            now,
-        )
-        .map_err(ReplacementError::Refused)?;
-
-        tx.execute(
-            "INSERT INTO evidence (attempt_ref, kind, value_id, source, provenance, operator_uid, reason, observed_at_unix, metadata_json)
-             VALUES (?1, 'replacement_admitted', ?2, 'operator_replace', 'operator_attestation', ?3, 'operator_confirmed_replacement', ?4, '{}')",
-            params![prior_attempt_ref, attempt_ref, operator_uid, now],
-        )
-        .map_err(|e| ReplacementError::Refused(format!("replacement audit insert: {e}")))?;
-
-        tx.commit()
-            .map_err(|e| ReplacementError::PostCommitUncertain {
-                attempt_ref: Some(attempt_ref.clone()),
-                message: format!("replacement commit: {e}"),
+            let atts = load_attempts_tx(tx, &work_id, &work_key, &route_name).map_err(
+                |message| ReplacementError::PostCommitUncertain {
+                    attempt_ref: None,
+                    message,
+                },
+            )?;
+            let summary = summarize_work(true, cur_rev, &atts, req.limits).map_err(|message| {
+                ReplacementError::PostCommitUncertain {
+                    attempt_ref: None,
+                    message,
+                }
             })?;
+            let disposition = evaluate_work_disposition(summary);
 
-        write_witness_atomic(
-            &self.anchor_dir,
-            &self.witness_filename,
-            &WitnessRecord {
-                schema: WITNESS_SCHEMA_VERSION,
-                authority_uuid: auth.authority_uuid,
-                dispatch_seq: next_seq,
-            },
-        )
-        .map_err(|message| ReplacementError::PostCommitUncertain {
-            attempt_ref: Some(attempt_ref.clone()),
-            message,
-        })?;
-        self.note_write_committed();
+            if !crate::work::permits_replacement_admission(disposition, true) {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::BlockedDisposition {
+                        disposition,
+                        latest_attempt: atts.into_iter().last(),
+                    },
+                )));
+            }
 
-        let attempt = AttemptRecord {
-            attempt_ref,
-            work_id: work_id.clone(),
-            work_key,
-            route_name,
-            intent_revision: next_rev,
-            dispatch_seq: next_seq,
-            state: "admitted".into(),
-            route_snapshot_json: prepared.route_snapshot_json.clone(),
-            request_canonical_json: prepared.canonical_body.clone(),
-            resolved_path: prepared.resolved_path.clone(),
-            method: prepared.method.clone(),
-            idempotency_key,
-            receipt_fp: None,
-            receipt_json: None,
-            acceptance_id: None,
-            nonexec_id: None,
-            lookup_count: 0,
-            created_at_unix: now,
-            updated_at_unix: now,
-        };
+            if auth.lifecycle == LifecycleState::Running
+                && auth.binding_fp.as_deref() == Some(req.binding_fp)
+                && let Some((status, detail)) =
+                    check_allowance_gate_tx(tx, auth, req.allowance, req.sum_debit)
+                        .map_err(ReplacementError::Refused)?
+            {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::AllowanceExceeded { status, detail },
+                )));
+            }
 
-        Ok(AdmissionDecision::Admitted {
-            permit: DispatchPermit::issue_after_durable_commit_and_witness(attempt),
-            work_id,
-        })
+            if let Some((status, detail, retry_after_secs)) = check_target_admission_gates(
+                tx,
+                AdmissionGateContext {
+                    auth,
+                    binding_fp: req.binding_fp,
+                    limits: req.limits,
+                    traffic_deferral: req.traffic_deferral,
+                    free_bytes,
+                    check_new_work_capacity: false,
+                    active_senders_at_limit: req.active_senders_at_limit,
+                },
+            )
+            .map_err(ReplacementError::Refused)?
+            {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::TargetGated {
+                        status,
+                        detail,
+                        retry_after_secs,
+                    },
+                )));
+            }
+
+            let now = now_unix_secs();
+            let next_seq = auth
+                .admission_seq
+                .checked_add(1)
+                .ok_or_else(|| ReplacementError::Refused("admission_seq overflow".to_owned()))?;
+            let next_rev = cur_rev
+                .checked_add(1)
+                .ok_or_else(|| ReplacementError::Refused("revision overflow".to_owned()))?;
+            let attempt_ref = format!(
+                "att-{}",
+                random_uuid_v4()
+                    .map_err(|e| ReplacementError::Refused(format!("entropy: {e}")))?
+            );
+
+            let idempotency_key = req.route.idempotency_key_header.as_ref().map(|_| {
+                derive_idempotency_key(IdempotencyKeyInput {
+                    authority_uuid: &auth.authority_uuid,
+                    work_id: &work_id,
+                    revision: next_rev,
+                })
+            });
+
+            tx.execute(
+                "UPDATE works
+                 SET binding_fp = ?1, intent_digest = ?2, params_digest = ?3,
+                     current_revision = ?4, updated_at_unix = ?5
+                 WHERE work_id = ?6",
+                params![
+                    req.binding_fp,
+                    req.prepared.intent_digest,
+                    req.prepared.params_digest,
+                    next_rev,
+                    now,
+                    work_id
+                ],
+            )
+            .map_err(|e| ReplacementError::Refused(format!("work replacement update: {e}")))?;
+
+            let attempt = insert_admitted_attempt_tx(
+                tx,
+                AttemptInsert {
+                    attempt_ref: &attempt_ref,
+                    work_id: &work_id,
+                    work_key: Cow::Owned(work_key),
+                    route: Cow::Owned(route_name),
+                    revision: next_rev,
+                    next_seq,
+                    route_snapshot_json: Cow::Borrowed(&req.prepared.route_snapshot_json),
+                    request_canonical_json: Cow::Borrowed(&req.prepared.canonical_body),
+                    resolved_path: Cow::Borrowed(&req.prepared.resolved_path),
+                    method: Cow::Borrowed(&req.prepared.method),
+                    idempotency_key,
+                    policy_digest: req.policy_digest,
+                    sum_debit: req.sum_debit,
+                    approval_ref: None,
+                    approved_by_uid: req.approved_by_uid,
+                    now,
+                },
+            )
+            .map_err(ReplacementError::Refused)?;
+
+            tx.execute(
+                "INSERT INTO evidence (attempt_ref, kind, value_id, source, provenance, operator_uid, reason, observed_at_unix, metadata_json)
+                 VALUES (?1, 'replacement_admitted', ?2, 'operator_replace', 'operator_attestation', ?3, 'operator_confirmed_replacement', ?4, '{}')",
+                params![req.prior_attempt_ref, attempt_ref, req.operator_uid, now],
+            )
+            .map_err(|e| ReplacementError::Refused(format!("replacement audit insert: {e}")))?;
+
+            Ok(WitnessedAction::Commit {
+                value: Outcome::Admitted { attempt, work_id },
+                clock: ClockWaterUpdate::Max(now),
+                attempt_ref: Some(attempt_ref),
+            })
+        });
+
+        match res {
+            Ok(Outcome::Admitted { attempt, work_id }) => Ok(AdmissionDecision::Admitted {
+                permit: DispatchPermit::issue_after_durable_commit_and_witness(attempt),
+                work_id,
+            }),
+            Ok(Outcome::Other(dec)) => Ok(dec),
+            Err(WitnessedError::PreCommit(e)) => Err(e),
+            Err(WitnessedError::Continuity(message)) => {
+                Err(ReplacementError::PostCommitUncertain {
+                    attempt_ref: None,
+                    message,
+                })
+            }
+            Err(WitnessedError::PostCommit {
+                detail,
+                attempt_ref,
+            }) => Err(ReplacementError::PostCommitUncertain {
+                attempt_ref,
+                message: detail,
+            }),
+        }
     }
+
+    pub(crate) fn admit_approved_mutation<F>(
+        &mut self,
+        req: ApprovedAdmissionRequest<'_>,
+        reverify: F,
+    ) -> Result<ApprovalConsumeOutcome, AdmissionError>
+    where
+        F: FnOnce(
+            &ApprovalRow,
+            &FrozenRequest,
+        ) -> Result<Option<(PreparedRequest, Arc<RouteConfig>)>, String>,
+    {
+        let root_path = self.root_path.clone();
+        let mut reverify_opt = Some(reverify);
+
+        enum Outcome {
+            Admitted {
+                attempt: Box<AttemptRecord>,
+                work_id: String,
+                route: Arc<RouteConfig>,
+                wire_body: Option<Vec<u8>>,
+                inserted_new_work: bool,
+            },
+            Other(ApprovalConsumeOutcome),
+        }
+
+        let res = self.run_witnessed_tx::<Outcome, String, _>(|tx, auth| {
+            if req.operator_uid == 0 || req.configured_operator_uid != Some(req.operator_uid) {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    ApprovalConsumeOutcome::Unauthorized,
+                )));
+            }
+
+            let Some(row) = load_approval_by_ref(tx, req.approval_ref)? else {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    match lookup_consumed_approval(tx, req.approval_ref)? {
+                        Some((attempt_ref, work_key)) => ApprovalConsumeOutcome::AlreadyConsumed {
+                            approval_ref: req.approval_ref.to_owned(),
+                            work_key,
+                            attempt_ref,
+                        },
+                        None => ApprovalConsumeOutcome::NotFound,
+                    },
+                )));
+            };
+
+            if row.caller_uid == req.operator_uid {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    ApprovalConsumeOutcome::Unauthorized,
+                )));
+            }
+
+            if let Some(ref disc) = auth.clock_discontinuity {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    ApprovalConsumeOutcome::ClockDiscontinuity(disc.clone()),
+                )));
+            }
+
+            match row.state.as_str() {
+                "invalidated" => {
+                    return Ok(WitnessedAction::NoChange(Outcome::Other(
+                        ApprovalConsumeOutcome::Invalidated {
+                            work_key: row.work_key,
+                        },
+                    )));
+                }
+                "denied" => {
+                    if is_approval_expired_core(req.effective_now, row.expires_at_unix) {
+                        return Ok(WitnessedAction::Commit {
+                            value: Outcome::Other(ApprovalConsumeOutcome::Expired {
+                                work_key: row.work_key,
+                            }),
+                            clock: ClockWaterUpdate::Max(req.effective_now),
+                            attempt_ref: None,
+                        });
+                    }
+                    return Ok(WitnessedAction::NoChange(Outcome::Other(
+                        ApprovalConsumeOutcome::Denied {
+                            work_key: row.work_key,
+                        },
+                    )));
+                }
+                "pending" => {}
+                other => return Err(format!("invalid approval state '{other}'")),
+            }
+
+            if is_approval_expired_core(req.effective_now, row.expires_at_unix) {
+                return Ok(WitnessedAction::Commit {
+                    value: Outcome::Other(ApprovalConsumeOutcome::Expired {
+                        work_key: row.work_key,
+                    }),
+                    clock: ClockWaterUpdate::Max(req.effective_now),
+                    attempt_ref: None,
+                });
+            }
+
+            if auth.lifecycle != LifecycleState::Running {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    ApprovalConsumeOutcome::TargetGated {
+                        status: auth.lifecycle.as_str().to_owned(),
+                        detail: auth.pause_reason.clone(),
+                        retry_after_secs: 5,
+                        work_key: row.work_key,
+                    },
+                )));
+            }
+            if auth.binding_fp.as_deref() != Some(req.live_binding_fp)
+                || auth.credential_fp != req.live_credential_fp
+            {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    ApprovalConsumeOutcome::TargetGated {
+                        status: "binding_unverified".into(),
+                        detail: None,
+                        retry_after_secs: 1,
+                        work_key: row.work_key,
+                    },
+                )));
+            }
+
+            let frozen =
+                decode_and_verify_frozen_request(&row.frozen_request_json, &row.frozen_request_digest)?;
+
+            let mut drift = row.policy_digest != req.loaded_policy_digest
+                || frozen.binding_fp != req.live_binding_fp
+                || frozen.credential_fp != req.live_credential_fp;
+
+            let mut verified_prep: Option<(PreparedRequest, Arc<RouteConfig>)> = None;
+            if !drift {
+                let f = reverify_opt
+                    .take()
+                    .ok_or_else(|| "reverify callback exhausted".to_owned())?;
+                match f(&row, &frozen)? {
+                    Some(pair) => verified_prep = Some(pair),
+                    None => drift = true,
+                }
+            }
+
+            let existing_work: Option<(String, String, u32, u32)> = tx
+                .query_row(
+                    "SELECT work_id, route, current_revision, caller_uid FROM works WHERE work_key = ?1",
+                    params![row.work_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| format!("approve work check: {e}"))?;
+
+            if !drift {
+                match (&frozen.prior_attempt_ref, &existing_work) {
+                    (None, None) => {}
+                    (Some(prior_att), Some((wid, rname, cur_rev, w_uid))) => {
+                        if wid != &frozen.work_id
+                            || rname != &row.route
+                            || *w_uid != row.caller_uid
+                            || i64::from(*cur_rev) != frozen.revision
+                        {
+                            drift = true;
+                        } else {
+                            let mut atts = load_attempts_tx(tx, wid, &row.work_key, rname)?;
+                            apply_failed_evidence_overlay(&mut atts, req.failed_evidence_attempts);
+                            let sum = summarize_work(true, *cur_rev, &atts, req.limits)?;
+                            let disp = evaluate_work_disposition(sum);
+                            let latest_ok =
+                                atts.last().is_some_and(|a| a.attempt_ref == *prior_att);
+                            if disp != WorkDisposition::Eligible || !latest_ok {
+                                drift = true;
+                            }
+                        }
+                    }
+                    _ => drift = true,
+                }
+            }
+
+            if drift {
+                let tr = apply_approval_transition_core(ApprovalTransitionInputCore {
+                    state: ApprovalLifecycleCore::Pending,
+                    expired: false,
+                    operator_distinct: row.caller_uid != req.operator_uid,
+                    policy_and_digest_match: false,
+                    allowance_ok: true,
+                    lifecycle_running: auth.lifecycle == LifecycleState::Running,
+                    clock_discontinuity: auth.clock_discontinuity.is_some(),
+                    action: ApprovalActionCore::InvalidateDrift,
+                });
+                if !tr.mutated {
+                    return Err("drift invalidation transition guard failed".into());
+                }
+                tx.execute(
+                    "UPDATE approvals
+                     SET state = 'invalidated', decided_at_unix = ?1, operator_uid = NULL, reason = 'drift_invalidated'
+                     WHERE approval_ref = ?2 AND state = 'pending'",
+                    params![req.effective_now, req.approval_ref],
+                )
+                .map_err(|e| format!("invalidate drifted approval: {e}"))?;
+                return Ok(WitnessedAction::Commit {
+                    value: Outcome::Other(ApprovalConsumeOutcome::Invalidated {
+                        work_key: row.work_key,
+                    }),
+                    clock: ClockWaterUpdate::Max(req.effective_now),
+                    attempt_ref: None,
+                });
+            }
+
+            let (prepared, route_arc) = verified_prep
+                .ok_or_else(|| "missing verified prepared request after drift check".to_owned())?;
+
+            if req.reconciling_works.contains(&frozen.work_id) {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    ApprovalConsumeOutcome::TargetGated {
+                        status: "reconciliation_in_progress".into(),
+                        detail: None,
+                        retry_after_secs: 1,
+                        work_key: row.work_key,
+                    },
+                )));
+            }
+
+            if let Some((status, detail)) =
+                check_allowance_gate_tx(tx, auth, req.allowance, frozen.sum_debit)?
+            {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    ApprovalConsumeOutcome::AllowanceExceeded {
+                        status,
+                        detail,
+                        work_key: row.work_key,
+                    },
+                )));
+            }
+
+            let free_bytes = available_bytes(&root_path)
+                .map_err(|e| format!("statvfs free disk check failed: {e}"))?;
+            if let Some((status, detail, retry_after_secs)) = check_target_admission_gates(
+                tx,
+                AdmissionGateContext {
+                    auth,
+                    binding_fp: req.live_binding_fp,
+                    limits: req.limits,
+                    traffic_deferral: req.traffic_deferral,
+                    free_bytes,
+                    check_new_work_capacity: existing_work.is_none(),
+                    active_senders_at_limit: req.active_senders_at_limit,
+                },
+            )? {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    ApprovalConsumeOutcome::TargetGated {
+                        status,
+                        detail,
+                        retry_after_secs,
+                        work_key: row.work_key,
+                    },
+                )));
+            }
+
+            let transition = apply_approval_transition_core(ApprovalTransitionInputCore {
+                state: ApprovalLifecycleCore::Pending,
+                expired: is_approval_expired_core(req.effective_now, row.expires_at_unix),
+                operator_distinct: row.caller_uid != req.operator_uid,
+                policy_and_digest_match: !drift,
+                allowance_ok: true,
+                lifecycle_running: auth.lifecycle == LifecycleState::Running,
+                clock_discontinuity: auth.clock_discontinuity.is_some(),
+                action: ApprovalActionCore::Approve,
+            });
+            if !transition.permitted_consumption {
+                return Err("approval transition guard rejected consumption".into());
+            }
+
+            let deleted = tx
+                .execute(
+                    "DELETE FROM approvals
+                     WHERE approval_ref = ?1
+                       AND state = 'pending'
+                       AND policy_digest = ?2
+                       AND frozen_request_digest = ?3
+                       AND caller_uid <> ?4
+                       AND expires_at_unix > ?5",
+                    params![
+                        req.approval_ref,
+                        req.loaded_policy_digest,
+                        row.frozen_request_digest,
+                        req.operator_uid,
+                        req.effective_now
+                    ],
+                )
+                .map_err(|e| format!("guarded approval consumption delete: {e}"))?;
+            if deleted != 1 {
+                return Err("guarded approval consumption affected unexpected row count".into());
+            }
+
+            let next_seq = auth
+                .admission_seq
+                .checked_add(1)
+                .ok_or_else(|| "admission_seq overflow".to_owned())?;
+            let attempt_ref = format!(
+                "att-{}",
+                random_uuid_v4().map_err(|e| format!("entropy: {e}"))?
+            );
+            let revision = u32::try_from(frozen.revision)
+                .map_err(|_| format!("invalid revision {}", frozen.revision))?;
+            let work_id = frozen.work_id.clone();
+
+            let inserted_new_work = existing_work.is_none();
+            if existing_work.is_some() {
+                tx.execute(
+                    "UPDATE works SET updated_at_unix = ?1 WHERE work_id = ?2",
+                    params![req.effective_now, work_id],
+                )
+                .map_err(|e| format!("approved work touch: {e}"))?;
+            } else {
+                tx.execute(
+                    "INSERT INTO works (
+                        work_id, work_key, route, binding_fp, intent_digest, params_digest,
+                        current_revision, caller_uid, created_at_unix, updated_at_unix
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                    params![
+                        work_id,
+                        row.work_key,
+                        row.route,
+                        req.live_binding_fp,
+                        prepared.intent_digest,
+                        prepared.params_digest,
+                        revision,
+                        row.caller_uid,
+                        req.effective_now
+                    ],
+                )
+                .map_err(|e| format!("approved work insert: {e}"))?;
+            }
+
+            let meta_json = consumed_approval_metadata_json(&row, &frozen)?;
+            let idempotency_key = frozen.projection.idempotency_key;
+            let attempt = insert_admitted_attempt_tx(
+                tx,
+                AttemptInsert {
+                    attempt_ref: &attempt_ref,
+                    work_id: &work_id,
+                    work_key: Cow::Owned(row.work_key),
+                    route: Cow::Owned(row.route),
+                    revision,
+                    next_seq,
+                    route_snapshot_json: Cow::Owned(prepared.route_snapshot_json),
+                    request_canonical_json: Cow::Owned(prepared.canonical_body),
+                    resolved_path: Cow::Owned(prepared.resolved_path),
+                    method: Cow::Owned(prepared.method),
+                    idempotency_key,
+                    policy_digest: req.loaded_policy_digest,
+                    sum_debit: frozen.sum_debit,
+                    approval_ref: Some(req.approval_ref),
+                    approved_by_uid: Some(req.operator_uid),
+                    now: req.effective_now,
+                },
+            )?;
+
+            tx.execute(
+                "INSERT INTO evidence (
+                    attempt_ref, kind, value_id, source, provenance, operator_uid,
+                    reason, observed_at_unix, metadata_json
+                 ) VALUES (?1, 'approval_consumed', ?2, 'operator_approve', 'operator_attestation', ?3, NULL, ?4, ?5)",
+                params![
+                    attempt_ref,
+                    req.approval_ref,
+                    req.operator_uid,
+                    req.effective_now,
+                    meta_json
+                ],
+            )
+            .map_err(|e| format!("approval_consumed evidence insert: {e}"))?;
+
+            Ok(WitnessedAction::Commit {
+                value: Outcome::Admitted {
+                    attempt: Box::new(attempt),
+                    work_id,
+                    route: route_arc,
+                    wire_body: prepared.wire_body,
+                    inserted_new_work,
+                },
+                clock: ClockWaterUpdate::Max(req.effective_now),
+                attempt_ref: Some(attempt_ref),
+            })
+        });
+
+        match res {
+            Ok(Outcome::Admitted {
+                attempt,
+                work_id,
+                route,
+                wire_body,
+                inserted_new_work,
+            }) => {
+                if inserted_new_work && let Some(ref mut n) = self.committed_works {
+                    *n = n.saturating_add(1);
+                }
+                Ok(ApprovalConsumeOutcome::Admitted {
+                    permit: Box::new(DispatchPermit::issue_after_durable_commit_and_witness(
+                        *attempt,
+                    )),
+                    work_id,
+                    route,
+                    wire_body,
+                })
+            }
+            Ok(Outcome::Other(outcome)) => Ok(outcome),
+            Err(err) => {
+                if matches!(err, WitnessedError::PostCommit { .. }) {
+                    self.committed_works = self.count_works().ok();
+                }
+                Err(map_witnessed_admission_error(err))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ApprovalConsumeOutcome {
+    Admitted {
+        permit: Box<DispatchPermit>,
+        work_id: String,
+        route: Arc<RouteConfig>,
+        wire_body: Option<Vec<u8>>,
+    },
+    NotFound,
+    AlreadyConsumed {
+        approval_ref: String,
+        work_key: String,
+        attempt_ref: String,
+    },
+    Denied {
+        work_key: String,
+    },
+    Invalidated {
+        work_key: String,
+    },
+    Expired {
+        work_key: String,
+    },
+    Unauthorized,
+    ClockDiscontinuity(String),
+    AllowanceExceeded {
+        status: &'static str,
+        detail: String,
+        work_key: String,
+    },
+    TargetGated {
+        status: String,
+        detail: Option<String>,
+        retry_after_secs: u64,
+        work_key: String,
+    },
 }

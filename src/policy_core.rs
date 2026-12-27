@@ -222,6 +222,314 @@ pub const fn evaluate_binding_activation(input: ActivationCheckInput) -> Activat
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundScalarKindCore {
+    Integer,
+    Boolean,
+    String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundConfigCore {
+    pub min_int: Option<i64>,
+    pub max_int: Option<i64>,
+    pub max_bytes: Option<usize>,
+    pub enum_present: bool,
+    pub enum_kind: Option<BoundScalarKindCore>,
+    pub enum_len: usize,
+    pub enum_has_mixed_types: bool,
+    pub enum_has_duplicates: bool,
+    pub enum_all_in_range: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundInputCore {
+    StrictInt(i64),
+    FloatOrOutOfRangeNumber,
+    Bool(bool),
+    StrLen(usize),
+    Null,
+    Compound,
+}
+
+pub const fn validate_body_bound_config_core(
+    cfg: BoundConfigCore,
+    max_frame_bytes: usize,
+) -> Result<BoundScalarKindCore, &'static str> {
+    let has_int = cfg.min_int.is_some() || cfg.max_int.is_some();
+    let has_max_bytes = cfg.max_bytes.is_some();
+    if !has_int && !has_max_bytes && !cfg.enum_present {
+        return Err("empty_body_bound");
+    }
+    if let (Some(lo), Some(hi)) = (cfg.min_int, cfg.max_int)
+        && lo > hi
+    {
+        return Err("invalid_int_range");
+    }
+    if let Some(mb) = cfg.max_bytes
+        && (mb == 0 || mb > max_frame_bytes)
+    {
+        return Err("invalid_max_bytes");
+    }
+    if has_int && has_max_bytes {
+        return Err("contradictory_body_bound");
+    }
+    if cfg.enum_present {
+        if cfg.enum_len == 0 {
+            return Err("empty_enum");
+        }
+        if cfg.enum_has_mixed_types {
+            return Err("mixed_type_enum");
+        }
+        if cfg.enum_has_duplicates {
+            return Err("duplicate_enum_value");
+        }
+        let Some(kind) = cfg.enum_kind else {
+            return Err("empty_enum");
+        };
+        if has_int && !matches!(kind, BoundScalarKindCore::Integer) {
+            return Err("contradictory_body_bound");
+        }
+        if has_max_bytes && !matches!(kind, BoundScalarKindCore::String) {
+            return Err("contradictory_body_bound");
+        }
+        if !cfg.enum_all_in_range {
+            return match kind {
+                BoundScalarKindCore::Integer => Err("enum_outside_int_bounds"),
+                BoundScalarKindCore::String => Err("enum_exceeds_max_bytes"),
+                BoundScalarKindCore::Boolean => Err("contradictory_body_bound"),
+            };
+        }
+        return Ok(kind);
+    }
+    if has_int {
+        Ok(BoundScalarKindCore::Integer)
+    } else {
+        Ok(BoundScalarKindCore::String)
+    }
+}
+
+pub const fn check_body_bound_value_core(
+    kind: BoundScalarKindCore,
+    min_int: Option<i64>,
+    max_int: Option<i64>,
+    max_bytes: Option<usize>,
+    enum_present: bool,
+    enum_matched: bool,
+    input: BoundInputCore,
+) -> bool {
+    match (kind, input) {
+        (BoundScalarKindCore::Integer, BoundInputCore::StrictInt(v)) => {
+            if let Some(lo) = min_int
+                && v < lo
+            {
+                return false;
+            }
+            if let Some(hi) = max_int
+                && v > hi
+            {
+                return false;
+            }
+            !enum_present || enum_matched
+        }
+        (BoundScalarKindCore::String, BoundInputCore::StrLen(len)) => {
+            if let Some(mb) = max_bytes
+                && len > mb
+            {
+                return false;
+            }
+            !enum_present || enum_matched
+        }
+        (BoundScalarKindCore::Boolean, BoundInputCore::Bool(_)) => enum_present && enum_matched,
+        _ => false,
+    }
+}
+
+pub const fn is_template_terminator_byte(b: u8) -> bool {
+    b >= 0x21 && b <= 0x7e && !b.is_ascii_alphanumeric() && b != b'{' && b != b'}'
+}
+
+pub fn is_valid_template_value_bytes(bytes: &[u8], terminator: Option<u8>) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    for &b in bytes {
+        if b < 0x20 || b == 0x7f {
+            return false;
+        }
+        if let Some(t) = terminator
+            && b == t
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllowanceCheckCore {
+    Allowed {
+        next_admission_seq: i64,
+        next_sum_used: i64,
+    },
+    AdmissionLimitExceeded,
+    SumLimitExceeded,
+}
+
+pub const fn check_allowance_debit_core(
+    admission_seq: i64,
+    admissions_limit: Option<i64>,
+    sum_used: i64,
+    sum_limit: Option<i64>,
+    sum_debit: i64,
+) -> AllowanceCheckCore {
+    if admission_seq < 0 || sum_used < 0 || sum_debit < 0 {
+        return AllowanceCheckCore::SumLimitExceeded;
+    }
+    let Some(next_adm) = admission_seq.checked_add(1) else {
+        return AllowanceCheckCore::AdmissionLimitExceeded;
+    };
+    if let Some(lim) = admissions_limit
+        && (lim < 0 || next_adm > lim)
+    {
+        return AllowanceCheckCore::AdmissionLimitExceeded;
+    }
+    let Some(next_sum) = sum_used.checked_add(sum_debit) else {
+        return AllowanceCheckCore::SumLimitExceeded;
+    };
+    if let Some(lim) = sum_limit
+        && (lim < 0 || next_sum > lim)
+    {
+        return AllowanceCheckCore::SumLimitExceeded;
+    }
+    AllowanceCheckCore::Allowed {
+        next_admission_seq: next_adm,
+        next_sum_used: next_sum,
+    }
+}
+
+pub const fn allowance_remaining_core(used: i64, limit: i64) -> i64 {
+    if limit <= used { 0 } else { limit - used }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalRequirementCore {
+    NotRequired,
+    RequiredUnconditional,
+    RequiredThreshold,
+    MissingThresholdValue,
+}
+
+pub const fn evaluate_approval_requirement_core(
+    has_approval_config: bool,
+    above_threshold: Option<i64>,
+    field_value: Option<i64>,
+) -> ApprovalRequirementCore {
+    if !has_approval_config {
+        return ApprovalRequirementCore::NotRequired;
+    }
+    match above_threshold {
+        None => ApprovalRequirementCore::RequiredUnconditional,
+        Some(threshold) => match field_value {
+            None => ApprovalRequirementCore::MissingThresholdValue,
+            Some(v) if v > threshold => ApprovalRequirementCore::RequiredThreshold,
+            Some(_) => ApprovalRequirementCore::NotRequired,
+        },
+    }
+}
+
+pub const fn authorize_approval_decision_core(
+    configured_operator_uid: Option<u32>,
+    peer_uid: u32,
+    caller_uid: u32,
+    two_uid_custody: bool,
+    credential_custody: bool,
+) -> bool {
+    if !two_uid_custody || !credential_custody || peer_uid == 0 || peer_uid == caller_uid {
+        return false;
+    }
+    matches!(configured_operator_uid, Some(op) if op == peer_uid)
+}
+
+pub const fn agent_mutation_allowed_on_approval_authority_core(
+    has_any_approval_route: bool,
+    controller_uid: u32,
+    operator_uid: Option<u32>,
+    peer_uid: u32,
+) -> bool {
+    if !has_any_approval_route {
+        return true;
+    }
+    if peer_uid == controller_uid {
+        return false;
+    }
+    !matches!(operator_uid, Some(op) if op == peer_uid)
+}
+
+pub const fn effective_now_core(
+    wall_now: i64,
+    durable_high_water: i64,
+    anchor_unix: i64,
+    elapsed_mono_secs: u64,
+) -> i64 {
+    let elapsed_i64 = if elapsed_mono_secs > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        elapsed_mono_secs as i64
+    };
+    let mono_now = anchor_unix.saturating_add(elapsed_i64);
+    let m1 = if wall_now >= durable_high_water {
+        wall_now
+    } else {
+        durable_high_water
+    };
+    if m1 >= mono_now { m1 } else { mono_now }
+}
+
+pub const fn is_approval_expired_core(effective_now: i64, expires_at_unix: i64) -> bool {
+    effective_now >= expires_at_unix
+}
+
+pub const fn detect_backward_clock_step_core(prev_ref_unix: i64, wall_now: i64) -> bool {
+    wall_now <= 0 || (prev_ref_unix > wall_now && prev_ref_unix.saturating_sub(wall_now) > 5)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredApprovalStateCore {
+    Pending,
+    Denied,
+    Invalidated,
+}
+
+impl StoredApprovalStateCore {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Denied => "denied",
+            Self::Invalidated => "invalidated",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "denied" => Ok(Self::Denied),
+            "invalidated" => Ok(Self::Invalidated),
+            other => Err(format!("invalid approval state '{other}'")),
+        }
+    }
+}
+
+pub const fn resume_stored_approval_state_core(
+    stored: StoredApprovalStateCore,
+) -> StoredApprovalStateCore {
+    match stored {
+        StoredApprovalStateCore::Pending => StoredApprovalStateCore::Invalidated,
+        StoredApprovalStateCore::Denied => StoredApprovalStateCore::Denied,
+        StoredApprovalStateCore::Invalidated => StoredApprovalStateCore::Invalidated,
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -396,5 +704,453 @@ mod kani_proofs {
         kani::cover!(dec == ActivationDecision::ActivatePromoteRunning);
         kani::cover!(dec == ActivationDecision::ActivateInitialPaused);
         kani::cover!(dec == ActivationDecision::Discard);
+    }
+
+    #[kani::proof]
+    fn b_body_bounds_strict_i64_and_scalar_rules() {
+        let min_int: Option<i64> = if kani::any() { Some(kani::any()) } else { None };
+        let max_int: Option<i64> = if kani::any() { Some(kani::any()) } else { None };
+        let max_bytes: Option<usize> = if kani::any() {
+            let v: usize = kani::any();
+            kani::assume(v <= 2 * 1024 * 1024);
+            Some(v)
+        } else {
+            None
+        };
+        let enum_present: bool = kani::any();
+        let kind_sel: u8 = kani::any();
+        kani::assume(kind_sel < 4);
+        let enum_kind = match kind_sel {
+            0 => None,
+            1 => Some(BoundScalarKindCore::Integer),
+            2 => Some(BoundScalarKindCore::Boolean),
+            _ => Some(BoundScalarKindCore::String),
+        };
+        let enum_len: usize = kani::any();
+        kani::assume(enum_len <= 8);
+        let cfg = BoundConfigCore {
+            min_int,
+            max_int,
+            max_bytes,
+            enum_present,
+            enum_kind,
+            enum_len,
+            enum_has_mixed_types: kani::any(),
+            enum_has_duplicates: kani::any(),
+            enum_all_in_range: kani::any(),
+        };
+        let max_frame = 1024 * 1024;
+        let validated = validate_body_bound_config_core(cfg, max_frame);
+        if let Ok(kind) = validated {
+            let has_int = min_int.is_some() || max_int.is_some();
+            assert!(has_int || max_bytes.is_some() || enum_present);
+            assert!(!(has_int && max_bytes.is_some()));
+            if let (Some(lo), Some(hi)) = (min_int, max_int) {
+                assert!(lo <= hi);
+            }
+            if let Some(mb) = max_bytes {
+                assert!(mb >= 1 && mb <= max_frame);
+                assert_eq!(kind, BoundScalarKindCore::String);
+            }
+            if has_int {
+                assert_eq!(kind, BoundScalarKindCore::Integer);
+            }
+            if enum_present {
+                assert!(enum_len > 0);
+                assert!(!cfg.enum_has_mixed_types);
+                assert!(!cfg.enum_has_duplicates);
+                assert!(cfg.enum_all_in_range);
+                assert_eq!(enum_kind, Some(kind));
+            }
+            let enum_matched: bool = kani::any();
+            let in_sel: u8 = kani::any();
+            kani::assume(in_sel < 6);
+            let input = match in_sel {
+                0 => BoundInputCore::StrictInt(kani::any()),
+                1 => BoundInputCore::FloatOrOutOfRangeNumber,
+                2 => BoundInputCore::Bool(kani::any()),
+                3 => {
+                    let sl: usize = kani::any();
+                    kani::assume(sl <= 2 * 1024 * 1024);
+                    BoundInputCore::StrLen(sl)
+                }
+                4 => BoundInputCore::Null,
+                _ => BoundInputCore::Compound,
+            };
+            let ok = check_body_bound_value_core(
+                kind,
+                min_int,
+                max_int,
+                max_bytes,
+                enum_present,
+                enum_matched,
+                input,
+            );
+            if matches!(
+                input,
+                BoundInputCore::FloatOrOutOfRangeNumber
+                    | BoundInputCore::Null
+                    | BoundInputCore::Compound
+            ) {
+                assert!(!ok);
+            }
+            match (kind, input) {
+                (BoundScalarKindCore::Integer, BoundInputCore::StrictInt(v)) => {
+                    let exp = min_int.is_none_or(|lo| v >= lo)
+                        && max_int.is_none_or(|hi| v <= hi)
+                        && (!enum_present || enum_matched);
+                    assert_eq!(ok, exp);
+                }
+                (BoundScalarKindCore::String, BoundInputCore::StrLen(len)) => {
+                    let exp =
+                        max_bytes.is_none_or(|mb| len <= mb) && (!enum_present || enum_matched);
+                    assert_eq!(ok, exp);
+                }
+                (BoundScalarKindCore::Boolean, BoundInputCore::Bool(_)) => {
+                    assert_eq!(ok, enum_present && enum_matched);
+                }
+                _ => {
+                    assert!(!ok);
+                }
+            }
+            kani::cover!(ok && kind == BoundScalarKindCore::Integer);
+            kani::cover!(ok && kind == BoundScalarKindCore::String);
+            kani::cover!(ok && kind == BoundScalarKindCore::Boolean);
+            kani::cover!(!ok);
+        } else {
+            kani::cover!(validated.is_err());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn b_work_key_template_injective_under_terminators() {
+        let p_len: usize = kani::any();
+        kani::assume(p_len <= 2);
+        let p_buf: [u8; 2] = kani::any();
+        let s_len: usize = kani::any();
+        kani::assume((1..=2).contains(&s_len));
+        let s_buf: [u8; 2] = kani::any();
+        kani::assume(is_template_terminator_byte(s_buf[0]));
+        let q_len: usize = kani::any();
+        kani::assume(q_len <= 2);
+        let q_buf: [u8; 2] = kani::any();
+        let q_term = if q_len > 0 {
+            kani::assume(is_template_terminator_byte(q_buf[0]));
+            Some(q_buf[0])
+        } else {
+            None
+        };
+
+        let a1_len: usize = kani::any();
+        let a2_len: usize = kani::any();
+        let b1_len: usize = kani::any();
+        let b2_len: usize = kani::any();
+        kani::assume((1..=3).contains(&a1_len));
+        kani::assume((1..=3).contains(&a2_len));
+        kani::assume((1..=3).contains(&b1_len));
+        kani::assume((1..=3).contains(&b2_len));
+        let a1_buf: [u8; 3] = kani::any();
+        let a2_buf: [u8; 3] = kani::any();
+        let b1_buf: [u8; 3] = kani::any();
+        let b2_buf: [u8; 3] = kani::any();
+
+        let a1 = &a1_buf[..a1_len];
+        let a2 = &a2_buf[..a2_len];
+        let b1 = &b1_buf[..b1_len];
+        let b2 = &b2_buf[..b2_len];
+        kani::assume(is_valid_template_value_bytes(a1, Some(s_buf[0])));
+        kani::assume(is_valid_template_value_bytes(a2, Some(s_buf[0])));
+        kani::assume(is_valid_template_value_bytes(b1, q_term));
+        kani::assume(is_valid_template_value_bytes(b2, q_term));
+
+        let mut out1 = [0u8; 12];
+        let mut n1 = 0usize;
+        for &b in &p_buf[..p_len] {
+            out1[n1] = b;
+            n1 += 1;
+        }
+        for &b in a1 {
+            out1[n1] = b;
+            n1 += 1;
+        }
+        for &b in &s_buf[..s_len] {
+            out1[n1] = b;
+            n1 += 1;
+        }
+        for &b in b1 {
+            out1[n1] = b;
+            n1 += 1;
+        }
+        for &b in &q_buf[..q_len] {
+            out1[n1] = b;
+            n1 += 1;
+        }
+
+        let mut out2 = [0u8; 12];
+        let mut n2 = 0usize;
+        for &b in &p_buf[..p_len] {
+            out2[n2] = b;
+            n2 += 1;
+        }
+        for &b in a2 {
+            out2[n2] = b;
+            n2 += 1;
+        }
+        for &b in &s_buf[..s_len] {
+            out2[n2] = b;
+            n2 += 1;
+        }
+        for &b in b2 {
+            out2[n2] = b;
+            n2 += 1;
+        }
+        for &b in &q_buf[..q_len] {
+            out2[n2] = b;
+            n2 += 1;
+        }
+
+        let rendered_equal = n1 == n2 && out1[..n1] == out2[..n2];
+        if rendered_equal {
+            assert_eq!(a1, a2);
+            assert_eq!(b1, b2);
+        }
+        kani::cover!(rendered_equal && q_len == 0);
+        kani::cover!(rendered_equal && q_len > 0);
+        kani::cover!(!rendered_equal);
+    }
+
+    #[kani::proof]
+    fn b_allowance_checked_debit_monotonic_and_ceiling_delta() {
+        let admission_seq: i64 = kani::any();
+        let sum_used: i64 = kani::any();
+        let sum_debit: i64 = kani::any();
+        kani::assume(admission_seq >= 0);
+        kani::assume(sum_used >= 0);
+        kani::assume(sum_debit >= 0);
+
+        let adm_limit: Option<i64> = if kani::any() {
+            let l: i64 = kani::any();
+            kani::assume(l >= 0);
+            Some(l)
+        } else {
+            None
+        };
+        let sum_limit: Option<i64> = if kani::any() {
+            let l: i64 = kani::any();
+            kani::assume(l >= 0);
+            Some(l)
+        } else {
+            None
+        };
+
+        let res =
+            check_allowance_debit_core(admission_seq, adm_limit, sum_used, sum_limit, sum_debit);
+        match res {
+            AllowanceCheckCore::Allowed {
+                next_admission_seq,
+                next_sum_used,
+            } => {
+                assert!(next_admission_seq > admission_seq);
+                assert_eq!(next_admission_seq, admission_seq + 1);
+                assert!(next_sum_used >= sum_used);
+                assert_eq!(next_sum_used, sum_used + sum_debit);
+                if let Some(lim) = adm_limit {
+                    assert!(next_admission_seq <= lim);
+                }
+                if let Some(lim) = sum_limit {
+                    assert!(next_sum_used <= lim);
+                }
+            }
+            AllowanceCheckCore::AdmissionLimitExceeded => {
+                let overflow_or_exceeded = admission_seq
+                    .checked_add(1)
+                    .is_none_or(|n| adm_limit.is_some_and(|l| n > l));
+                assert!(overflow_or_exceeded);
+            }
+            AllowanceCheckCore::SumLimitExceeded => {
+                let adm_ok = admission_seq
+                    .checked_add(1)
+                    .is_some_and(|n| adm_limit.is_none_or(|l| n <= l));
+                assert!(adm_ok);
+                let sum_bad = sum_used
+                    .checked_add(sum_debit)
+                    .is_none_or(|n| sum_limit.is_some_and(|l| n > l));
+                assert!(sum_bad);
+            }
+        }
+
+        assert_eq!(
+            check_allowance_debit_core(0, None, 100, Some(100), 0),
+            AllowanceCheckCore::Allowed {
+                next_admission_seq: 1,
+                next_sum_used: 100
+            }
+        );
+        assert_eq!(
+            check_allowance_debit_core(0, None, 100, Some(100), 1),
+            AllowanceCheckCore::SumLimitExceeded
+        );
+        assert_eq!(
+            check_allowance_debit_core(0, None, 101, Some(100), 0),
+            AllowanceCheckCore::SumLimitExceeded
+        );
+        assert_eq!(
+            check_allowance_debit_core(0, None, 0, Some(0), 0),
+            AllowanceCheckCore::Allowed {
+                next_admission_seq: 1,
+                next_sum_used: 0
+            }
+        );
+        assert_eq!(
+            check_allowance_debit_core(0, Some(0), 0, Some(0), 0),
+            AllowanceCheckCore::AdmissionLimitExceeded
+        );
+        assert_eq!(
+            check_allowance_debit_core(0, None, i64::MAX, Some(i64::MAX), 1),
+            AllowanceCheckCore::SumLimitExceeded
+        );
+
+        let lim_a: i64 = kani::any();
+        let lim_b: i64 = kani::any();
+        kani::assume(lim_a >= 0 && lim_b >= lim_a);
+        assert!(
+            allowance_remaining_core(sum_used, lim_b) >= allowance_remaining_core(sum_used, lim_a)
+        );
+        if lim_a <= sum_used {
+            assert_eq!(allowance_remaining_core(sum_used, lim_a), 0);
+        }
+
+        kani::cover!(matches!(res, AllowanceCheckCore::Allowed { .. }));
+        kani::cover!(res == AllowanceCheckCore::AdmissionLimitExceeded);
+        kani::cover!(res == AllowanceCheckCore::SumLimitExceeded);
+        kani::cover!(
+            matches!(res, AllowanceCheckCore::Allowed { .. })
+                && sum_debit == 0
+                && sum_limit == Some(sum_used)
+        );
+    }
+
+    #[kani::proof]
+    fn b_approval_threshold_strictly_greater() {
+        let has_cfg: bool = kani::any();
+        let has_above: bool = kani::any();
+        let thresh: i64 = kani::any();
+        let val_present: bool = kani::any();
+        let val: i64 = kani::any();
+        let above = has_above.then_some(thresh);
+        let field_val = val_present.then_some(val);
+        let req = evaluate_approval_requirement_core(has_cfg, above, field_val);
+        if !has_cfg {
+            assert_eq!(req, ApprovalRequirementCore::NotRequired);
+        } else if !has_above {
+            assert_eq!(req, ApprovalRequirementCore::RequiredUnconditional);
+        } else if !val_present {
+            assert_eq!(req, ApprovalRequirementCore::MissingThresholdValue);
+        } else if val > thresh {
+            assert_eq!(req, ApprovalRequirementCore::RequiredThreshold);
+        } else {
+            assert_eq!(req, ApprovalRequirementCore::NotRequired);
+        }
+        assert_eq!(
+            evaluate_approval_requirement_core(true, Some(2500), Some(2500)),
+            ApprovalRequirementCore::NotRequired
+        );
+        assert_eq!(
+            evaluate_approval_requirement_core(true, Some(2500), Some(2501)),
+            ApprovalRequirementCore::RequiredThreshold
+        );
+        kani::cover!(req == ApprovalRequirementCore::NotRequired && has_cfg && has_above);
+        kani::cover!(req == ApprovalRequirementCore::RequiredUnconditional);
+        kani::cover!(req == ApprovalRequirementCore::RequiredThreshold);
+        kani::cover!(req == ApprovalRequirementCore::MissingThresholdValue);
+    }
+
+    #[kani::proof]
+    fn b_approval_requires_distinct_authenticated_operator() {
+        let has_op: bool = kani::any();
+        let op_val: u32 = kani::any();
+        let op_uid = has_op.then_some(op_val);
+        let peer_uid: u32 = kani::any();
+        let caller_uid: u32 = kani::any();
+        let controller_uid: u32 = kani::any();
+        let two_uid: bool = kani::any();
+        let cred_custody: bool = kani::any();
+
+        let allowed =
+            authorize_approval_decision_core(op_uid, peer_uid, caller_uid, two_uid, cred_custody);
+        if allowed {
+            assert!(two_uid);
+            assert!(cred_custody);
+            assert_eq!(op_uid, Some(peer_uid));
+            assert_ne!(peer_uid, 0);
+            assert_ne!(peer_uid, caller_uid);
+        }
+        if peer_uid == caller_uid || peer_uid == 0 || !two_uid || !cred_custody {
+            assert!(!allowed);
+        }
+
+        let agent_ok = agent_mutation_allowed_on_approval_authority_core(
+            true,
+            controller_uid,
+            op_uid,
+            peer_uid,
+        );
+        if peer_uid == controller_uid || op_uid == Some(peer_uid) {
+            assert!(!agent_ok);
+        } else {
+            assert!(agent_ok);
+        }
+        kani::cover!(allowed);
+        kani::cover!(!allowed && peer_uid == caller_uid);
+        kani::cover!(!allowed && !two_uid);
+        kani::cover!(agent_ok);
+        kani::cover!(!agent_ok);
+    }
+
+    #[kani::proof]
+    fn b_approval_clock_monotonic_and_expiry_inclusive() {
+        let wall_now: i64 = kani::any();
+        let durable_hw: i64 = kani::any();
+        let anchor_unix: i64 = kani::any();
+        let e1: u64 = kani::any();
+        let e2: u64 = kani::any();
+        kani::assume(durable_hw >= 0 && anchor_unix >= 0);
+        kani::assume(e2 >= e1);
+
+        let t1 = effective_now_core(wall_now, durable_hw, anchor_unix, e1);
+        let t2 = effective_now_core(wall_now, durable_hw, anchor_unix, e2);
+        assert!(t1 >= wall_now);
+        assert!(t1 >= durable_hw);
+        assert!(t1 >= anchor_unix);
+        assert!(t2 >= t1);
+
+        let expires_at: i64 = kani::any();
+        kani::assume(expires_at > 0);
+        assert!(is_approval_expired_core(expires_at, expires_at));
+        assert!(!is_approval_expired_core(expires_at - 1, expires_at));
+
+        let prev_wall: i64 = kani::any();
+        kani::assume(prev_wall > 0);
+        let disc = detect_backward_clock_step_core(prev_wall, wall_now);
+        if wall_now <= 0 {
+            assert!(disc);
+        } else if prev_wall > wall_now && prev_wall - wall_now > 5 {
+            assert!(disc);
+        } else {
+            assert!(!disc);
+        }
+
+        let is_derived_expired = is_approval_expired_core(t1, expires_at);
+        let post_resume = resume_stored_approval_state_core(StoredApprovalStateCore::Pending);
+        assert_eq!(post_resume, StoredApprovalStateCore::Invalidated);
+        let reset_wall: i64 = kani::any();
+        kani::assume(reset_wall > 0 && reset_wall < expires_at);
+        assert_ne!(post_resume, StoredApprovalStateCore::Pending);
+
+        kani::cover!(disc);
+        kani::cover!(!disc);
+        kani::cover!(is_derived_expired);
+        kani::cover!(!is_derived_expired);
     }
 }

@@ -2,16 +2,17 @@
 
 use crate::daemon::{CustodyMode, CustodyReport, DrainOutcome, TargetDaemon};
 use crate::ipc::{
-    AdminRequest, AdmissionCode, AgentRequest, DEFAULT_IPC_TIMEOUT_SECS, FrameError, IpcResponse,
-    MAX_IPC_REPLY_BYTES, MAX_IPC_REQUEST_BYTES, REQUEST_FRAME_TIMEOUT, decode_admin_request,
-    decode_agent_request, encode_reply_framed_bounded, encode_server_preface,
-    read_request_frame_nb, write_all_nb,
+    AdminListScope, AdminRequest, AdmissionCode, AgentListScope, AgentRequest,
+    DEFAULT_IPC_TIMEOUT_SECS, FrameError, IpcResponse, MAX_IPC_REPLY_BYTES, MAX_IPC_REQUEST_BYTES,
+    REQUEST_FRAME_TIMEOUT, decode_admin_request, decode_agent_request, encode_reply_framed_bounded,
+    encode_server_preface, read_request_frame_nb, write_all_nb,
 };
 use crate::os::{
     egid, euid, fchmod_fd, fchown_gid, harden_process, lchown_gid, mkdirat_mode,
     openat_dir_nofollow, peer_credentials, unlink_in_dir, wait_readable_fd,
 };
-use crate::storage::LifecycleState;
+use crate::route::{ConfigError, TargetConfig};
+use crate::storage::{LifecycleState, default_anchor_dir_path};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -91,6 +92,7 @@ impl ReadyNotifier {
     }
 }
 
+pub(crate) const ADMIN_MAX_CONNECTIONS: usize = 8;
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKER_STACK_BYTES: usize = 512 * 1024;
 
@@ -496,6 +498,53 @@ pub fn inspect_custody_mode(
     }
 }
 
+pub fn verify_approval_custody(
+    canonical_root: &Path,
+    config: &TargetConfig,
+    anchor_base: Option<&Path>,
+) -> Result<(), ConfigError> {
+    if !config.has_approval_routes() {
+        return Ok(());
+    }
+    if config.target.operator_uid.is_none_or(|u| u == 0) {
+        return Err(ConfigError::new(
+            "target.operator_uid",
+            "approval_requires_operator_uid",
+            "routes declaring [approval] require a non-zero target.operator_uid",
+        ));
+    }
+    let custody = inspect_custody_mode(
+        canonical_root,
+        config.target.operator_uid,
+        config.target.auth.credential_file.as_deref(),
+    );
+    if !matches!(custody.mode, CustodyMode::TwoUid { .. }) || !custody.credential_custody {
+        return Err(ConfigError::new(
+            "target",
+            "approval_requires_distinct_agent_uid",
+            "routes declaring [approval] require two-UID custody (controller-owned 0710 root with distinct agent group and 0600/0400 config, database, and credential files)",
+        ));
+    }
+    let anchor_dir = match anchor_base {
+        Some(p) => p.to_path_buf(),
+        None => default_anchor_dir_path()
+            .map_err(|e| ConfigError::new("target", "approval_requires_distinct_agent_uid", e))?,
+    };
+    if let Ok(meta) = fs::symlink_metadata(&anchor_dir)
+        && (!meta.is_dir() || meta.uid() != euid() || (meta.mode() & 0o077) != 0)
+    {
+        return Err(ConfigError::new(
+            "target",
+            "approval_requires_distinct_agent_uid",
+            format!(
+                "witness anchor directory {} must be controller-owned mode 0700",
+                anchor_dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl TargetDaemon {
     pub(super) fn peer_is_authorized_admin(&self, peer_uid: u32) -> bool {
         peer_uid == self.controller_uid || self.config.target.operator_uid == Some(peer_uid)
@@ -686,7 +735,7 @@ impl TargetDaemon {
         let (counter, max_conns, pool_name) = if is_admin {
             (
                 &self.active_admin_connections,
-                self.config.target.limits.max_connections.max(8),
+                ADMIN_MAX_CONNECTIONS,
                 "spent-admin-conn",
             )
         } else {
@@ -877,18 +926,18 @@ impl TargetDaemon {
                 &params_json,
                 wait_secs,
             ),
-            AgentRequest::Inspect { work_key } => self.op_inspect(peer_uid, &work_key),
+            AgentRequest::InspectWork { work_key } => self.op_inspect(peer_uid, &work_key),
             AgentRequest::List {
                 route,
                 since_unix,
                 limit,
-                unresolved,
+                scope,
             } => self.op_list(
                 peer_uid,
                 route.as_deref(),
                 since_unix,
                 limit.unwrap_or(50),
-                unresolved,
+                scope == AgentListScope::UnresolvedWorks,
             ),
         }
     }
@@ -896,24 +945,60 @@ impl TargetDaemon {
     pub fn handle_admin_request(self: &Arc<Self>, peer_uid: u32, req: AdminRequest) -> IpcResponse {
         match req {
             AdminRequest::Health => self.op_health(),
-            AdminRequest::Inspect { work_key } => self.op_admin_inspect(&work_key),
+            AdminRequest::InspectWork { work_key } => self.op_admin_inspect(&work_key),
+            AdminRequest::InspectApproval { approval_ref } => {
+                self.op_admin_inspect_approval(&approval_ref)
+            }
             AdminRequest::List {
                 route,
                 since_unix,
                 limit,
-                unresolved,
-            } => self.op_list(
-                peer_uid,
-                route.as_deref(),
-                since_unix,
-                limit.unwrap_or(50),
-                unresolved,
-            ),
+                scope,
+            } => {
+                if scope == AdminListScope::PendingApprovals {
+                    self.op_admin_list_pending_approvals(
+                        route.as_deref(),
+                        since_unix,
+                        limit.unwrap_or(50),
+                    )
+                } else {
+                    self.op_list(
+                        peer_uid,
+                        route.as_deref(),
+                        since_unix,
+                        limit.unwrap_or(50),
+                        scope == AdminListScope::UnresolvedWorks,
+                    )
+                }
+            }
+            AdminRequest::Approve {
+                approval_ref,
+                confirm,
+            } => self.op_approve(peer_uid, &approval_ref, confirm),
+            AdminRequest::Deny {
+                approval_ref,
+                reason,
+            } => self.op_deny(peer_uid, &approval_ref, &reason),
             AdminRequest::Pause { reason } => {
                 let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let why = reason.as_deref().unwrap_or("operator_paused");
+                let echo_cred = match self.resolve_echo_credential(&inner) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if reason.is_some() {
+                            return IpcResponse::refused(
+                                "credential_unreadable",
+                                format!(
+                                    "cannot verify credential echo policy for pause reason: {e}"
+                                ),
+                                None,
+                            );
+                        }
+                        None
+                    }
+                };
                 if let Err(resp) =
-                    Self::reject_if_input_echoes_secret(inner.credential.as_deref(), &[why], None)
+                    Self::reject_if_input_echoes_secret(echo_cred.as_deref(), &[why], None)
                 {
                     return *resp;
                 }

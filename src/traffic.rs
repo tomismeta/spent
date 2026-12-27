@@ -410,7 +410,9 @@ impl TrafficGateState {
         }
         if now_unix < self.last_wall_unix {
             let delta = self.last_wall_unix - now_unix;
-            self.clock_discontinuity = Some(format!("wall_clock_backward_{delta}s"));
+            if delta > 5 {
+                self.clock_discontinuity = Some(format!("wall_clock_backward_{delta}s"));
+            }
         } else {
             self.last_wall_unix = now_unix;
         }
@@ -517,7 +519,6 @@ pub struct CategoryCounts {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestActivitySummary {
-    pub schema: u32,
     pub started_at_unix: i64,
     pub sampled_at_unix: i64,
     pub breaker_state: PersistedBreakerState,
@@ -574,7 +575,6 @@ impl RequestActivity {
             })
             .collect();
         let summary = RequestActivitySummary {
-            schema: 1,
             started_at_unix: self.started_at_unix,
             sampled_at_unix: now_unix,
             breaker_state: gate.breaker.state.into(),

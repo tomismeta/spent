@@ -221,6 +221,14 @@ pub fn decode_strict(
     Ok(decoded.value)
 }
 
+pub fn strict_i64(value: &Value) -> Option<i64> {
+    let n = value.as_number()?;
+    if n.is_f64() {
+        return None;
+    }
+    n.as_i64()
+}
+
 pub fn decode_strict_object(
     bytes: &[u8],
     guard: Option<SecretGuard<'_>>,
@@ -271,6 +279,34 @@ fn write_canonical(value: &Value, out: &mut String) {
             }
             out.push('}');
         }
+    }
+}
+
+pub struct Sha256Hasher(Context);
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self(Context::new(&SHA256))
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish_hex(self) -> String {
+        let hash = self.0.finish();
+        let mut s = String::with_capacity(64);
+        for b in hash.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -530,5 +566,29 @@ mod tests {
             .is_ok()
         );
         assert!(decode_strict(br#"{"id":"18446744073709551617","f":1.5,"s":1e20}"#, None).is_ok());
+    }
+
+    #[test]
+    fn strict_i64_rejects_floats_exponents_overflow_and_non_numbers() {
+        for (raw, expected) in [
+            (r#"0"#, Some(0i64)),
+            (r#"42"#, Some(42)),
+            (r#"-7"#, Some(-7)),
+            (r#"9223372036854775807"#, Some(i64::MAX)),
+            (r#"-9223372036854775808"#, Some(i64::MIN)),
+            (r#"9223372036854775808"#, None),
+            (r#"18446744073709551615"#, None),
+            (r#"1.0"#, None),
+            (r#"1e0"#, None),
+            (r#"-0.0"#, None),
+            (r#""1""#, None),
+            (r#"true"#, None),
+            (r#"null"#, None),
+            (r#"[]"#, None),
+            (r#"{}"#, None),
+        ] {
+            let v = decode_strict(raw.as_bytes(), None).unwrap();
+            assert_eq!(strict_i64(&v), expected, "input={raw}");
+        }
     }
 }

@@ -239,9 +239,7 @@ fn make_target_custom(relay_addr: SocketAddr, extra_limits: &str) -> (PathBuf, P
     let anchor = base.join("a");
     std::fs::create_dir_all(&root).unwrap();
     let toml = format!(
-        r#"schema = 1
-
-[target]
+        r#"[target]
 origin = "https://api.github.com"
 traffic = "github"
 identity_path = "/user"
@@ -340,10 +338,13 @@ response = "empty"
     );
     std::fs::write(root.join("target.toml"), toml).unwrap();
     let canonical = canonicalize_root_and_check_sockets(&root).unwrap();
+    let pd = "0".repeat(64);
     let store = AuthorityStore::init(
         &canonical.path,
         "https://api.github.com",
         "none",
+        &pd,
+        None,
         Some(&anchor),
     )
     .unwrap();
@@ -870,8 +871,7 @@ fn mutation_only_target_resume_recovers_open_breaker() {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let toml = format!(
-        r#"schema = 1
-[target]
+        r#"[target]
 origin = "https://api.example.com"
 loopback_relay = "http://{}"
 [routes.fire]
@@ -888,11 +888,14 @@ receipt_pointer = "/id"
     );
     std::fs::write(root.join("target.toml"), toml).unwrap();
     let canonical = canonicalize_root_and_check_sockets(&root).unwrap();
+    let pd = "0".repeat(64);
     drop(
         AuthorityStore::init(
             &canonical.path,
             "https://api.example.com",
             "none",
+            &pd,
+            None,
             Some(&anchor),
         )
         .unwrap(),
@@ -1104,8 +1107,7 @@ fn bodyless_writes_json_delete_typed_query_and_frozen_lookup_query() {
 
     let make_toml = |lookup_view: &str| {
         format!(
-            r#"schema = 1
-[target]
+            r#"[target]
 origin = "https://api.example.com"
 loopback_relay = "http://{}"
 identity_path = "/user"
@@ -1201,11 +1203,14 @@ view = "{lookup_view}"
 
     std::fs::write(root.join("target.toml"), make_toml("v1_frozen")).unwrap();
     let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    let pd = "0".repeat(64);
     drop(
         AuthorityStore::init(
             &canon.path,
             "https://api.example.com",
             "none",
+            &pd,
+            None,
             Some(&anchor),
         )
         .unwrap(),

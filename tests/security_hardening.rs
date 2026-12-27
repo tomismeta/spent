@@ -321,9 +321,7 @@ fn make_sec_target(
     };
 
     let toml = format!(
-        r#"schema = 1
-
-[target]
+        r#"[target]
 origin = "https://api.github.com"
 traffic = "github"
 identity_path = "/user"
@@ -387,13 +385,28 @@ max_lookups = 10
     );
     std::fs::write(root.join("target.toml"), toml).unwrap();
     let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    let pd = "0".repeat(64);
     let fp = if let Some(secret) = with_cred {
-        sha256_hex(format!("spent-cred-v1:authorization:Bearer :{secret}").as_bytes())
+        spent::json_strict::sha256_hex_parts(&[
+            b"spent.credential.header.v1\0",
+            b"authorization",
+            b"\0",
+            b"Bearer ",
+            b"\0",
+            secret.as_bytes(),
+        ])
     } else {
         "none".into()
     };
-    let store =
-        AuthorityStore::init(&canon.path, "https://api.github.com", &fp, Some(&anchor)).unwrap();
+    let store = AuthorityStore::init(
+        &canon.path,
+        "https://api.github.com",
+        &fp,
+        &pd,
+        None,
+        Some(&anchor),
+    )
+    .unwrap();
     drop(store);
     (base, canon.path, anchor)
 }
@@ -791,8 +804,7 @@ fn per_work_reconcile_lock_blocks_concurrent_ops_and_crash_preserves_lookup_budg
     std::fs::write(
         croot.join("target.toml"),
         format!(
-            "schema = 1\n\
-             [target]\n\
+            "[target]\n\
              origin = \"https://api.github.com\"\n\
              identity_path = \"/user\"\n\
              identity_pointer = \"/id\"\n\
@@ -974,17 +986,24 @@ fn symlink_subdir_credential_custody_drift_and_secret_echo_controls() {
     let cred_path = cred_root.join("token.secret");
     std::fs::write(&cred_path, secret).unwrap();
     std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    std::fs::write(
-        cred_root.join("target.toml"),
-        "schema = 1\n[target]\norigin = \"https://api.github.com\"\n[target.auth]\nheader = \"Authorization\"\nprefix = \"Bearer \"\ncredential_file = \"token.secret\"\n[routes.fire]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/fire\"\nbody_required = [\"x\"]\nbody_allowed = [\"x\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n",
-    )
-    .unwrap();
+    let cred_cfg = "[target]\norigin = \"https://api.github.com\"\n[target.auth]\nheader = \"Authorization\"\nprefix = \"Bearer \"\ncredential_file = \"token.secret\"\n[routes.fire]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/fire\"\nbody_required = [\"x\"]\nbody_allowed = [\"x\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n";
+    let cred_pd = "0".repeat(64);
+    std::fs::write(cred_root.join("target.toml"), cred_cfg).unwrap();
     let cred_canon = canonicalize_root_and_check_sockets(&cred_root).unwrap();
-    let fp = sha256_hex(format!("spent-cred-v1:authorization:Bearer :{secret}").as_bytes());
+    let fp = spent::json_strict::sha256_hex_parts(&[
+        b"spent.credential.header.v1\0",
+        b"authorization",
+        b"\0",
+        b"Bearer ",
+        b"\0",
+        secret.as_bytes(),
+    ]);
     let store = AuthorityStore::init(
         &cred_canon.path,
         "https://api.github.com",
         &fp,
+        &cred_pd,
+        None,
         Some(&cred_anchor),
     )
     .unwrap();
@@ -1204,7 +1223,7 @@ fn pre_send_spacing_enforced_across_concurrent_callers_and_cli_init_readback() {
     std::fs::write(
         init_root.join("target.toml"),
         format!(
-            "schema = 1\n[target]\norigin = \"https://api.github.com\"\nidentity_path = \"/user\"\nidentity_pointer = \"/id\"\nloopback_relay = \"http://{}\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.github.com\"\nidentity_path = \"/user\"\nidentity_pointer = \"/id\"\nloopback_relay = \"http://{}\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
             mock.addr
         ),
     )
@@ -1257,36 +1276,39 @@ fn waiter_attempt_consistency_does_not_substitute_newer_attempt_on_aborted_local
 
     let now = now_unix_secs();
     let db = Connection::open(root.join("effects.sqlite3")).unwrap();
-    let bfp: String = db
-        .query_row("SELECT binding_fp FROM authority WHERE id = 1", [], |r| {
-            r.get(0)
-        })
+    let (bfp, pd): (String, String) = db
+        .query_row(
+            "SELECT binding_fp, policy_digest FROM authority WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .unwrap();
+    let dummy_dig = "a".repeat(64);
     db.execute(
-        "INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix)
-         VALUES ('w-cons', 'cons-wk', 'fire', ?1, 'dig', 1, 1, ?2, ?3, ?3)",
-        rusqlite::params![bfp, i64::from(euid()), now],
+        "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix)
+         VALUES ('w-cons', 'cons-wk', 'fire', ?1, ?2, ?2, 0, ?3, ?4, ?4)",
+        rusqlite::params![bfp, dummy_dig, i64::from(euid()), now],
     )
     .unwrap();
     db.execute(
-        "INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, created_at_unix, updated_at_unix)
-         VALUES ('att-old-abort', 'w-cons', 1, 1, 'aborted_local', '{}', '{\"x\":1}', '/fire', 'POST', ?1, ?1)",
-        rusqlite::params![now],
+        "INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, policy_digest, sum_debit, created_at_unix, updated_at_unix)
+         VALUES ('att-old-abort', 'w-cons', 0, 1, 'aborted_local', '{}', '{\"x\":1}', '/fire', 'POST', ?1, 0, ?2, ?2)",
+        rusqlite::params![pd, now],
     )
     .unwrap();
     db.execute(
-        "INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, receipt_json, created_at_unix, updated_at_unix)
-         VALUES ('att-new-ok', 'w-cons', 1, 2, 'dispatched_unverified', '{}', '{\"x\":1}', '/fire', 'POST', '{\"id\":999}', ?1, ?1)",
-        rusqlite::params![now],
+        "INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, policy_digest, sum_debit, receipt_json, created_at_unix, updated_at_unix)
+         VALUES ('att-new-ok', 'w-cons', 0, 2, 'dispatched_unverified', '{}', '{\"x\":1}', '/fire', 'POST', ?1, 0, '{\"id\":999}', ?2, ?2)",
+        rusqlite::params![pd, now],
     )
     .unwrap();
-    db.execute("UPDATE authority SET dispatch_seq = 2 WHERE id = 1", [])
+    db.execute("UPDATE authority SET admission_seq = 2 WHERE id = 1", [])
         .unwrap();
     drop(db);
 
     let insp = daemon.handle_agent_request(
         euid(),
-        AgentRequest::Inspect {
+        AgentRequest::InspectWork {
             work_key: "cons-wk".into(),
         },
     );
@@ -1423,8 +1445,7 @@ fn systemd_credential_init_check_hides_fingerprint_and_operator_uid_admin_socket
     std::fs::write(
         root.join("target.toml"),
         format!(
-            "schema = 1\n\
-             [target]\n\
+            "[target]\n\
              origin = \"https://api.github.com\"\n\
              operator_uid = {op_uid}\n\
              [target.auth]\n\
@@ -1509,10 +1530,21 @@ fn systemd_credential_init_check_hides_fingerprint_and_operator_uid_admin_socket
             .spawn()
             .unwrap();
         let dl = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < dl && !canon.admin_socket.exists() {
+        let h = loop {
+            if canon.admin_socket.exists()
+                && let Ok(resp) = send_ipc_request(
+                    &canon.admin_socket,
+                    &AdminRequest::Health,
+                    256 * 1024,
+                    Duration::from_secs(5),
+                    IpcCallKind::ReadOnly,
+                )
+            {
+                break resp;
+            }
+            assert!(Instant::now() < dl, "admin socket did not become ready");
             thread::sleep(Duration::from_millis(20));
-        }
-        assert!(canon.admin_socket.exists());
+        };
         assert_eq!(
             std::fs::symlink_metadata(root.join("admin"))
                 .unwrap()
@@ -1527,14 +1559,6 @@ fn systemd_credential_init_check_hides_fingerprint_and_operator_uid_admin_socket
                 & 0o777,
             0o660
         );
-        let h = send_ipc_request(
-            &canon.admin_socket,
-            &AdminRequest::Health,
-            256 * 1024,
-            Duration::from_secs(5),
-            IpcCallKind::ReadOnly,
-        )
-        .unwrap();
         assert_eq!(h.exit_code, 0);
         let hdata = h.data.unwrap();
         assert_eq!(hdata["credential_source"], "systemd_credential");
@@ -1724,7 +1748,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
     assert_eq!(cap_str.lines().count(), 1);
     let cap: Value = serde_json::from_str(cap_str.trim()).unwrap();
     assert_eq!(cap["next"], "done");
-    assert_eq!(cap["data"]["protocol_schema"], 2);
+    assert!(cap["data"].get("protocol_schema").is_none());
     assert_eq!(cap["data"]["cli"]["max_reply_bytes"], MAX_IPC_REPLY_BYTES);
     assert_eq!(cap["data"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(cap["data"]["ready"], true);
@@ -1762,7 +1786,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
     let other_uid = euid().saturating_add(4242);
     let hidden = daemon.handle_agent_request(
         other_uid,
-        AgentRequest::Inspect {
+        AgentRequest::InspectWork {
             work_key: "proj-wk".into(),
         },
     );
@@ -1772,7 +1796,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
     // Agent inspect & admin inspect emit narrow views without raw internal storage fields.
     let agent_insp = daemon.handle_agent_request(
         euid(),
-        AgentRequest::Inspect {
+        AgentRequest::InspectWork {
             work_key: "proj-wk".into(),
         },
     );
@@ -1835,7 +1859,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
             route: None,
             since_unix: None,
             limit: Some(201),
-            unresolved: false,
+            scope: spent::ipc::AgentListScope::Works,
         },
     );
     assert_eq!(bad_list.exit_code, 3);
@@ -1853,7 +1877,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
             route: None,
             since_unix: None,
             limit: Some(50),
-            unresolved: false,
+            scope: spent::ipc::AgentListScope::Works,
         },
         4096,
         Duration::from_secs(2),
@@ -1880,7 +1904,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
             route: None,
             since_unix: None,
             limit: Some(50),
-            unresolved: false,
+            scope: spent::ipc::AdminListScope::Works,
         },
         4096,
         Duration::from_secs(2),
@@ -1902,7 +1926,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
             route: None,
             since_unix: None,
             limit: Some(50),
-            unresolved: false,
+            scope: spent::ipc::AgentListScope::Works,
         },
     );
     assert_eq!(other_agent_list.exit_code, 0);
@@ -1984,8 +2008,7 @@ fn cli_binary_credential_sentinel_never_leaks_to_stdout_stderr_or_storage() {
     std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o400)).unwrap();
     std::fs::write(
         root.join("target.toml"),
-        "schema = 1\n\
-         [target]\n\
+        "[target]\n\
          origin = \"https://invalid.test\"\n\
          identity_path = \"/user\"\n\
          identity_pointer = \"/id\"\n\
@@ -2162,7 +2185,7 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
     assert_eq!(r_17.exit_code, 0);
     let adm_17 = daemon.handle_admin_request(
         euid(),
-        AdminRequest::Inspect {
+        AdminRequest::InspectWork {
             work_key: "r1-17-wk".into(),
         },
     );
@@ -2178,10 +2201,12 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
     let now = now_unix_secs();
     {
         let db = Connection::open(root.join("effects.sqlite3")).unwrap();
-        let bfp: String = db
-            .query_row("SELECT binding_fp FROM authority WHERE id = 1", [], |r| {
-                r.get(0)
-            })
+        let (bfp, pd): (String, String) = db
+            .query_row(
+                "SELECT binding_fp, policy_digest FROM authority WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         let snap: String = db
             .query_row(
@@ -2190,23 +2215,23 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
                 |r| r.get(0),
             )
             .unwrap();
-        let idig: String = db
+        let (idig, pdig): (String, String) = db
             .query_row(
-                "SELECT intent_digest FROM works WHERE work_key = 'r1-17-wk'",
+                "SELECT intent_digest, params_digest FROM works WHERE work_key = 'r1-17-wk'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         db.execute(
-            "INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix)
-             VALUES ('w-r103', 'r1-03-wk', 'fire_strict', ?1, ?2, 0, 1, ?3, ?4, ?4)",
-            rusqlite::params![bfp, idig, i64::from(euid()), now],
+            "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix)
+             VALUES ('w-r103', 'r1-03-wk', 'fire_strict', ?1, ?2, ?3, 0, ?4, ?5, ?5)",
+            rusqlite::params![bfp, idig, pdig, i64::from(euid()), now],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, created_at_unix, updated_at_unix)
-             VALUES ('att-r103', 'w-r103', 0, 99, 'aborted_local', ?1, '{\"x\":2}', '/fire-strict', 'POST', ?2, ?2)",
-            rusqlite::params![snap, now],
+            "INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, policy_digest, sum_debit, created_at_unix, updated_at_unix)
+             VALUES ('att-r103', 'w-r103', 0, 99, 'aborted_local', ?1, '{\"x\":2}', '/fire-strict', 'POST', ?2, 0, ?3, ?3)",
+            rusqlite::params![snap, pd, now],
         )
         .unwrap();
     }
@@ -2240,6 +2265,15 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
     assert_eq!(blocked_call.next, spent::ipc::NextAction::Inspect);
     let _ = tx_rel.send(());
     let _ = h_lk.join().unwrap();
+    {
+        let db = Connection::open(root.join("effects.sqlite3")).unwrap();
+        db.execute("DELETE FROM evidence WHERE attempt_ref = 'att-r103'", [])
+            .unwrap();
+        db.execute("DELETE FROM attempts WHERE attempt_ref = 'att-r103'", [])
+            .unwrap();
+        db.execute("DELETE FROM works WHERE work_id = 'w-r103'", [])
+            .unwrap();
+    }
 
     // Repeated call for unknown work after restart during 429 Retry-After returns exit 4 (not exit 2).
     mock.push(SecAction::Respond {
@@ -2294,8 +2328,7 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
     );
     drop(d2);
     let mutated_toml = format!(
-        "schema = 1\n\
-         [target]\n\
+        "[target]\n\
          origin = \"https://api.github.com\"\n\
          traffic = \"github\"\n\
          identity_path = \"/user\"\n\
@@ -2379,7 +2412,7 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
     }
     let insp7 = d7.handle_agent_request(
         euid(),
-        AgentRequest::Inspect {
+        AgentRequest::InspectWork {
             work_key: "r1-07-wk".into(),
         },
     );
@@ -2392,7 +2425,7 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
             route: None,
             since_unix: None,
             limit: Some(10),
-            unresolved: false,
+            scope: spent::ipc::AgentListScope::Works,
         },
     );
     assert_eq!(list7.data.unwrap()["works"][0]["disposition"], "unknown");
@@ -2402,7 +2435,7 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
             route: None,
             since_unix: None,
             limit: Some(10),
-            unresolved: true,
+            scope: spent::ipc::AgentListScope::UnresolvedWorks,
         },
     );
     assert_eq!(
@@ -2469,8 +2502,7 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let toml = format!(
-        "schema = 1\n\
-         [target]\n\
+        "[target]\n\
          origin = \"https://api.example.com\"\n\
          loopback_relay = \"http://{}\"\n\
          identity_path = \"/user\"\n\
@@ -2485,6 +2517,7 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
          assert_json = {{ \"/ok\" = true }}\n",
         mock.addr
     );
+    let pd = "0".repeat(64);
     std::fs::write(root.join("target.toml"), toml).unwrap();
     let canon = canonicalize_root_and_check_sockets(&root).unwrap();
     drop(
@@ -2492,6 +2525,8 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
             &canon.path,
             "https://api.example.com",
             "unbound",
+            &pd,
+            None,
             Some(&anchor),
         )
         .unwrap(),
@@ -2727,8 +2762,7 @@ fn oversubscribed_cli_and_ipc_zero_false_exit4_and_zero_broken_pipe() {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let toml = format!(
-        "schema = 1\n\
-         [target]\n\
+        "[target]\n\
          origin = \"https://api.example.com\"\n\
          loopback_relay = \"http://{}\"\n\
          identity_path = \"/user\"\n\
@@ -2746,6 +2780,7 @@ fn oversubscribed_cli_and_ipc_zero_false_exit4_and_zero_broken_pipe() {
          receipt_pointer = \"/id\"\n",
         mock.addr
     );
+    let pd = "0".repeat(64);
     std::fs::write(root.join("target.toml"), toml).unwrap();
     let canon = canonicalize_root_and_check_sockets(&root).unwrap();
     drop(
@@ -2753,6 +2788,8 @@ fn oversubscribed_cli_and_ipc_zero_false_exit4_and_zero_broken_pipe() {
             &canon.path,
             "https://api.example.com",
             "unbound",
+            &pd,
+            None,
             Some(&anchor),
         )
         .unwrap(),
@@ -2950,8 +2987,7 @@ fn cli_check_reports_candid_query_param_transport_warning() {
     std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o400)).unwrap();
     std::fs::write(
         root.join("target.toml"),
-        r#"schema = 1
-[target]
+        r#"[target]
 origin = "https://api.example.com"
 [target.auth]
 scheme = "query_param"
@@ -3050,8 +3086,7 @@ fn cli_check_health_next_recovery_and_lifecycle_stderr_contract() {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let cfg = format!(
-        r#"schema = 1
-[target]
+        r#"[target]
 origin = "https://api.axox.example"
 loopback_relay = "http://{addr}"
 identity_path = "/user"
@@ -3169,7 +3204,7 @@ response = "json"
     assert_eq!(jh_unb["data"]["capacity"]["max_connections"], json!(12));
     assert_eq!(
         jh_unb["data"]["capacity"]["max_admin_connections"],
-        json!(12)
+        json!(8)
     );
 
     let (cm_unb, jm_unb) = run_cli(&[
@@ -3377,25 +3412,41 @@ response = "json"
     assert!(!stderr_str.contains("wk-"), "stderr: {stderr_str}");
     assert!(!stderr_str.contains("127.0.0.1"), "stderr: {stderr_str}");
 
+    let home = account_home_for_uid(euid()).unwrap();
+    let anchor_dir = home.join(".spent-targets");
+    let prefix = sha256_hex(canon.path.to_string_lossy().as_bytes())[..32].to_owned();
+    let witness_raw = std::fs::read(anchor_dir.join(format!("{prefix}.witness"))).unwrap();
+    let witness_json_str = std::str::from_utf8(&witness_raw[b"SPENT-WITNESS-2\n".len()..])
+        .unwrap()
+        .trim_end();
+    let prev_witness_digest =
+        spent::json_strict::sha256_hex_parts(&[b"spent.witness.v1\0", witness_json_str.as_bytes()]);
+
     let db = rusqlite::Connection::open(root.join("effects.sqlite3")).unwrap();
     let now_u = spent::os::now_unix_secs();
-    let bfp: String = db
-        .query_row("SELECT binding_fp FROM authority WHERE id = 1", [], |r| {
-            r.get(0)
-        })
+    let (bfp, pd, cur_adm, cur_cont): (String, String, i64, i64) = db
+        .query_row(
+            "SELECT binding_fp, policy_digest, admission_seq, continuity_seq FROM authority WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .unwrap();
+    let dummy_dig = "a".repeat(64);
     db.execute(
-        "INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix)
-         VALUES ('w-orph', 'wk-orph-rec', 'fire', ?1, 'd', 1, 1, ?2, ?3, ?3)",
-        rusqlite::params![bfp, i64::from(spent::os::euid()), now_u],
+        "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix)
+         VALUES ('w-orph', 'wk-orph-rec', 'fire', ?1, ?2, ?2, 0, ?3, ?4, ?4)",
+        rusqlite::params![bfp, dummy_dig, i64::from(spent::os::euid()), now_u],
     )
     .unwrap();
-    db.execute("UPDATE authority SET dispatch_seq = 2 WHERE id = 1", [])
-        .unwrap();
     db.execute(
-        "INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, created_at_unix, updated_at_unix)
-         VALUES ('att-orph-1', 'w-orph', 1, 2, 'admitted', '{}', '{\"x\":1}', '/fire', 'POST', ?1, ?1)",
-        rusqlite::params![now_u],
+        "UPDATE authority SET admission_seq = ?1, continuity_seq = ?2, prev_witness_digest = ?3 WHERE id = 1",
+        rusqlite::params![cur_adm + 1, cur_cont + 1, prev_witness_digest],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, policy_digest, sum_debit, created_at_unix, updated_at_unix)
+         VALUES ('att-orph-1', 'w-orph', 0, ?1, 'admitted', '{}', '{\"x\":1}', '/fire', 'POST', ?2, 0, ?3, ?3)",
+        rusqlite::params![cur_adm + 1, pd, now_u],
     )
     .unwrap();
     drop(db);
@@ -3408,10 +3459,22 @@ response = "json"
         .spawn()
         .unwrap();
     let dl2 = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < dl2 && !canon.admin_socket.exists() {
+    let mut ready2 = false;
+    while Instant::now() < dl2 {
+        if let Ok(resp) = send_ipc_request(
+            &canon.admin_socket,
+            &AdminRequest::Health,
+            spent::ipc::MAX_IPC_REQUEST_BYTES,
+            Duration::from_secs(2),
+            IpcCallKind::ReadOnly,
+        ) && resp.exit_code == 0
+        {
+            ready2 = true;
+            break;
+        }
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(canon.admin_socket.exists());
+    assert!(ready2, "daemon2 did not become ready on admin.sock");
     // SAFETY: child2.id() is our live child process; sending SIGINT tests recovery + SIGINT logging.
     let rc2 = unsafe { libc::kill(child2.id() as libc::pid_t, libc::SIGINT) };
     assert_eq!(rc2, 0);
@@ -3662,7 +3725,7 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
 
     let qp_root = write_root(
         "qp",
-        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\nsystemd_credential = \"tok\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.del]\nkind = \"mutation\"\nmethod = \"DELETE\"\npath = \"/items/{id}\"\npath_params = { id = \"positive_integer\" }\nbody_encoding = \"none\"\nsuccess_statuses = [204]\nresponse = \"empty\"\n[routes.del.query_params]\nforce = \"boolean\"\n[routes.del.lookup]\npath = \"/events\"\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
+        "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\nsystemd_credential = \"tok\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.del]\nkind = \"mutation\"\nmethod = \"DELETE\"\npath = \"/items/{id}\"\npath_params = { id = \"positive_integer\" }\nbody_encoding = \"none\"\nsuccess_statuses = [204]\nresponse = \"empty\"\n[routes.del.query_params]\nforce = \"boolean\"\n[routes.del.lookup]\npath = \"/events\"\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
     );
     let (rc_qp1, v_qp1) = run_prev(&qp_root, &["del", "--json", r#"{"id":5}"#], None);
     assert_eq!(rc_qp1, 0);
@@ -3696,7 +3759,7 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
     let relay_name = "a".repeat(95);
     let relay_root = write_root(
         &relay_name,
-        "schema = 1\n[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:18080\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        "[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:18080\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
     );
     let (rc_rel, v_rel) = run_prev(&relay_root, &["ping"], None);
     assert_eq!(rc_rel, 0);
@@ -3705,7 +3768,7 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
 
     let hdr_root = write_root(
         "hdr",
-        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"header\"\nheader = \"X-Api-Key\"\nprefix = \"\"\ncredential_file = \"credential\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"header\"\nheader = \"X-Api-Key\"\nprefix = \"\"\ncredential_file = \"credential\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
     );
     assert_eq!(
         run_prev(&hdr_root, &["ping"], None).1["data"]["headers"]["X-Api-Key"],
@@ -3785,7 +3848,7 @@ fn linux_notify_socket_readiness_stopping_and_failure_cleanup() {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(
         root.join("target.toml"),
-        "schema = 1\n[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:1\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        "[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:1\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
     )
     .unwrap();
     std::fs::set_permissions(
@@ -3953,4 +4016,622 @@ fn linux_notify_socket_readiness_stopping_and_failure_cleanup() {
         Some(0)
     );
     let _ = ok_guard.0.take();
+}
+
+#[test]
+fn approval_custody_cli_privacy_stderr_hygiene_and_capacity() {
+    use spent::ipc::AdminListScope;
+    use spent::os::{egid, lchown_gid};
+
+    let groups_out = Command::new("id").arg("-G").output().unwrap();
+    let my_gid = egid();
+    let alt_gid = String::from_utf8_lossy(&groups_out.stdout)
+        .split_whitespace()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .find(|&g| g != my_gid)
+        .expect("need supplementary group");
+
+    let bin = env!("CARGO_BIN_EXE_spent");
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(100).max(1000);
+    let mock = SecUpstream::start();
+    let id = random_uuid_v4().unwrap();
+    let base = PathBuf::from(format!("/tmp/spent-app-sec-{}", &id[..8]));
+    let root = base.join("r");
+    let anchor = base.join("a");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&anchor).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg_app = format!(
+        r#"[target]
+origin = "https://api.example.com"
+loopback_relay = "http://{addr}"
+operator_uid = {op_uid}
+
+[allowance.admissions]
+limit = 100
+
+[allowance.sum]
+field = "amount"
+unit_field = "currency"
+unit_value = "usd"
+limit = 500000
+
+[routes.pay]
+kind = "mutation"
+method = "POST"
+path = "/pay"
+body_required = ["amount", "currency", "order_id"]
+body_allowed = ["amount", "currency", "order_id"]
+work_key_template = "pay:{{order_id}}"
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+
+[routes.pay.body_bounds]
+amount = {{ min_int = 1, max_int = 10000 }}
+currency = {{ enum = ["usd"] }}
+order_id = {{ max_bytes = 64 }}
+
+[routes.pay.approval]
+above = {{ field = "amount", value = 500 }}
+ttl_secs = 600
+"#,
+        addr = mock.addr
+    );
+    std::fs::write(root.join("target.toml"), &cfg_app).unwrap();
+    std::fs::set_permissions(
+        root.join("target.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let out_chk_0700 = Command::new(bin)
+        .args(["--root", root.to_str().unwrap(), "check"])
+        .output()
+        .unwrap();
+    assert_eq!(out_chk_0700.status.code(), Some(1));
+    let v_chk: Value = serde_json::from_slice(&out_chk_0700.stdout).unwrap();
+    assert_eq!(v_chk["status"], "config_error");
+    assert_eq!(
+        v_chk["data"]["reason"],
+        "approval_requires_distinct_agent_uid"
+    );
+
+    let out_init_0700 = Command::new(bin)
+        .args(["--root", root.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert_eq!(out_init_0700.status.code(), Some(1));
+    assert!(
+        !root.join("effects.sqlite3").exists(),
+        "failed init must create zero durable files"
+    );
+
+    let out_prev = Command::new(bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "preview",
+            "pay",
+            "--work-key",
+            "pay:ord-1",
+            "--json",
+            r#"{"amount":800,"currency":"usd","order_id":"ord-1"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_prev.status.code(), Some(0));
+    let v_prev: Value = serde_json::from_slice(&out_prev.stdout).unwrap();
+    assert_eq!(v_prev["data"]["work_key_validation"], "matched");
+    assert_eq!(v_prev["data"]["approval"]["required"], true);
+    assert_eq!(v_prev["data"]["approval"]["ttl_secs"], 600);
+    assert_eq!(v_prev["data"]["allowance"]["sum"]["debit"], 800);
+
+    let out_prev_bad = Command::new(bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "preview",
+            "pay",
+            "--work-key",
+            "pay:wrong",
+            "--json",
+            r#"{"amount":800,"currency":"usd","order_id":"ord-1"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_prev_bad.status.code(), Some(1));
+    let v_prev_bad: Value = serde_json::from_slice(&out_prev_bad.stdout).unwrap();
+    assert_eq!(v_prev_bad["status"], "work_key_mismatch");
+
+    lchown_gid(&root, alt_gid).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o710)).unwrap();
+
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    let pd = "0".repeat(64);
+    drop(
+        AuthorityStore::init(
+            &canon.path,
+            "https://api.example.com",
+            "unbound",
+            &pd,
+            Some(("amount", "currency", "usd")),
+            Some(&anchor),
+        )
+        .unwrap(),
+    );
+    std::fs::set_permissions(
+        root.join("effects.sqlite3"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        TargetDaemon::open(canon.clone(), Some(&anchor))
+            .err()
+            .is_some_and(|e| e.contains("approval_requires_distinct_agent_uid"))
+    );
+    std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let d = TargetDaemon::open(canon, Some(&anchor)).unwrap();
+    assert_eq!(
+        d.handle_admin_request(op_uid, AdminRequest::Resume)
+            .exit_code,
+        0
+    );
+
+    let mut refs = Vec::new();
+    for i in 0..64usize {
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some(format!("pay:cap-{i}")),
+                params_json: format!(r#"{{"amount":600,"currency":"usd","order_id":"cap-{i}"}}"#),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2, "slot {i} failed: {r:?}");
+        refs.push(
+            r.data.as_ref().unwrap()["approval_ref"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let h_sat = d.handle_admin_request(op_uid, AdminRequest::Health);
+    assert_eq!(h_sat.status, "needs_operator");
+    assert_eq!(
+        h_sat.data.as_ref().unwrap()["approvals"]["pending"]["count"],
+        64
+    );
+
+    let over = d.handle_agent_request(
+        agent_uid,
+        AgentRequest::Call {
+            route: "pay".into(),
+            work_key: Some("pay:cap-64".into()),
+            params_json: r#"{"amount":600,"currency":"usd","order_id":"cap-64"}"#.into(),
+            wait_secs: 5,
+        },
+    );
+    assert_eq!(over.exit_code, 3);
+    assert_eq!(over.status, "approval_capacity_exceeded");
+
+    let denied_ref = refs.pop().unwrap();
+    let d_resp = d.handle_admin_request(
+        op_uid,
+        AdminRequest::Deny {
+            approval_ref: denied_ref,
+            reason: "secret-operator-note".into(),
+        },
+    );
+    assert_eq!(d_resp.exit_code, 0);
+
+    let after_deny = d.handle_agent_request(
+        agent_uid,
+        AgentRequest::Call {
+            route: "pay".into(),
+            work_key: Some("pay:cap-64".into()),
+            params_json: r#"{"amount":600,"currency":"usd","order_id":"cap-64"}"#.into(),
+            wait_secs: 5,
+        },
+    );
+    assert_eq!(after_deny.exit_code, 2);
+    assert_eq!(after_deny.status, "approval_pending");
+
+    let list_p = d.handle_admin_request(
+        op_uid,
+        AdminRequest::List {
+            route: Some("pay".into()),
+            since_unix: None,
+            limit: Some(200),
+            scope: AdminListScope::PendingApprovals,
+        },
+    );
+    assert_eq!(list_p.exit_code, 0);
+    assert_eq!(
+        list_p.data.as_ref().unwrap()["approvals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        64
+    );
+
+    drop(d);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn clean_break_negative_matrix_and_tamper_defenses() {
+    use spent::ipc::{
+        AdmissionCode, FrameError, decode_admin_request, decode_agent_request,
+        decode_server_preface, encode_server_preface,
+    };
+
+    let id = random_uuid_v4().unwrap();
+    let base = PathBuf::from(format!("/tmp/spent-cb-neg-{}", &id[..8]));
+    let root = base.join("r");
+    let anchor = base.join("a");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let legacy_toml = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n";
+    std::fs::write(root.join("target.toml"), legacy_toml).unwrap();
+    let bin = env!("CARGO_BIN_EXE_spent");
+    let leg_chk = Command::new(bin)
+        .args(["--root", root.to_str().unwrap(), "check"])
+        .output()
+        .unwrap();
+    assert_eq!(leg_chk.status.code(), Some(1));
+    let leg_v: Value = serde_json::from_slice(&leg_chk.stdout).unwrap();
+    assert_eq!(leg_v["status"], "config_error");
+
+    let mut v2_preface = encode_server_preface(AdmissionCode::Ready, 4096);
+    v2_preface[4] = 2;
+    assert!(matches!(
+        decode_server_preface(v2_preface),
+        Err(FrameError::UnsupportedProtocolVersion {
+            found: 2,
+            expected: 3
+        })
+    ));
+
+    assert!(decode_agent_request(br#"{"op":"capabilities","bogus":1}"#).is_err());
+    assert!(decode_admin_request(br#"{"op":"health","bogus":1}"#).is_err());
+
+    let cfg_str = "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n";
+    let pd = "0".repeat(64);
+    std::fs::write(root.join("target.toml"), cfg_str).unwrap();
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    drop(
+        AuthorityStore::init(
+            &canon.path,
+            "https://api.example.com",
+            "none",
+            &pd,
+            None,
+            Some(&anchor),
+        )
+        .unwrap(),
+    );
+
+    let prefix = sha256_hex(canon.path.to_string_lossy().as_bytes())[..32].to_owned();
+    let witness_path = anchor.join(format!("{prefix}.witness"));
+    let orig_witness = std::fs::read(&witness_path).unwrap();
+
+    for bad_witness in [
+        b"{\"authority_uuid\":\"old\"}\n".as_slice(),
+        b"SPENT-WITNESS-1\n{}\n".as_slice(),
+        b"SPENT-WITNESS-2".as_slice(),
+    ] {
+        std::fs::write(&witness_path, bad_witness).unwrap();
+        let err = AuthorityStore::open_existing(&canon.path, Some(&anchor))
+            .err()
+            .expect("bad witness must fail");
+        assert!(
+            err.contains("witness") || err.contains("header"),
+            "unexpected error for bad witness: {err}"
+        );
+    }
+
+    std::fs::write(&witness_path, &orig_witness).unwrap();
+    {
+        let db = Connection::open(root.join("effects.sqlite3")).unwrap();
+        let bad_prev = "1".repeat(64);
+        db.execute(
+            "UPDATE authority SET continuity_seq = 1, prev_witness_digest = ?1 WHERE id = 1",
+            rusqlite::params![bad_prev],
+        )
+        .unwrap();
+    }
+    let forged_err = AuthorityStore::open_existing(&canon.path, Some(&anchor))
+        .err()
+        .expect("forged witness must fail");
+    assert!(
+        forged_err.contains("witness continuity mismatch"),
+        "forged 1-step witness must fail: {forged_err}"
+    );
+
+    {
+        let db = Connection::open(root.join("effects.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE authority SET continuity_seq = 0, prev_witness_digest = NULL WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        let dummy_hex = "a".repeat(64);
+        db.execute(
+            "INSERT INTO approvals (approval_ref, work_key, route, caller_uid, params_digest, policy_digest, frozen_request_digest, frozen_request_json, state, created_at_unix, expires_at_unix)
+             VALUES ('apr-tamper', 'wk-t', 'r', 1000, ?1, ?1, ?1, '{}', 'pending', 100, 200)",
+            rusqlite::params![dummy_hex],
+        )
+        .unwrap();
+    }
+    let tamper_err = AuthorityStore::open_existing(&canon.path, Some(&anchor))
+        .err()
+        .expect("tampered approval must fail");
+    assert!(
+        tamper_err.contains("invariant") || tamper_err.contains("FrozenRequest"),
+        "tampered approval row must fail startup verification: {tamper_err}"
+    );
+
+    let mock = SecUpstream::start();
+    let (b2, r2, a2) = make_sec_target(mock.addr, "", None);
+    let c2 = canonicalize_root_and_check_sockets(&r2).unwrap();
+    let d2 = TargetDaemon::open(c2.clone(), Some(&a2)).unwrap();
+    let d2_srv = Arc::clone(&d2);
+    let srv_h = thread::spawn(move || {
+        let _ = d2_srv.serve();
+    });
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl && !c2.agent_socket.exists() {
+        thread::sleep(Duration::from_millis(15));
+    }
+    let mut sock = UnixStream::connect(&c2.agent_socket).unwrap();
+    let pref =
+        spent::ipc::read_preface(&mut sock, Instant::now() + Duration::from_secs(3)).unwrap();
+    assert!(matches!(pref, spent::ipc::ServerPreface::Ready { .. }));
+    let payload = br#"{"op":"capabilities"}"#;
+    let mut bad_frame = Vec::new();
+    bad_frame.extend_from_slice(b"SPQ2");
+    bad_frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    bad_frame.extend_from_slice(payload);
+    sock.write_all(&bad_frame).unwrap();
+    let mut reply_buf = [0u8; 64];
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+    let n = sock.read(&mut reply_buf).unwrap_or(0);
+    assert_eq!(
+        n, 0,
+        "legacy SPQ2 request magic must fail closed without reply"
+    );
+    assert_eq!(mock.hits.load(Ordering::Acquire), 0);
+    d2.request_shutdown();
+    let _ = srv_h.join();
+
+    let _ = std::fs::remove_dir_all(&b2);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_distinct_uid_so_peercred_approval_flow() {
+    if !Command::new("sudo")
+        .args(["-n", "setpriv", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return;
+    }
+    let nobody_uid: u32 = String::from_utf8_lossy(
+        &Command::new("id")
+            .args(["-u", "nobody"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .parse()
+    .unwrap();
+    let op_uid = euid();
+    let my_gid = spent::os::egid();
+    let groups_out = Command::new("id").arg("-G").output().unwrap();
+    let Some(agent_gid) = String::from_utf8_lossy(&groups_out.stdout)
+        .split_whitespace()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .find(|&g| g != my_gid && g != 0)
+    else {
+        return;
+    };
+    if op_uid == 0 || op_uid == nobody_uid {
+        return;
+    }
+
+    let mock = SecUpstream::start();
+    let id = random_uuid_v4().unwrap();
+    let base = PathBuf::from(format!("/tmp/spent-linux-uid-{}", &id[..8]));
+    let root = base.join("r");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let toml = format!(
+        r#"[target]
+origin = "https://api.example.com"
+loopback_relay = "http://{addr}"
+operator_uid = {op_uid}
+
+[routes.pay]
+kind = "mutation"
+method = "POST"
+path = "/pay"
+body_required = ["amount"]
+body_allowed = ["amount"]
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+
+[routes.pay.body_bounds]
+amount = {{ min_int = 1, max_int = 10000 }}
+
+[routes.pay.approval]
+above = {{ field = "amount", value = 500 }}
+ttl_secs = 600
+"#,
+        addr = mock.addr
+    );
+    std::fs::write(root.join("target.toml"), &toml).unwrap();
+    std::fs::set_permissions(
+        root.join("target.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    spent::os::lchown_gid(&root, agent_gid).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o710)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_spent");
+    let agent_bin = base.join("spent");
+    std::fs::copy(bin, &agent_bin).unwrap();
+    std::fs::set_permissions(&agent_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let chk = Command::new(bin)
+        .args(["--root", root.to_str().unwrap(), "check"])
+        .output()
+        .unwrap();
+    assert_eq!(chk.status.code(), Some(0));
+    let init = Command::new(bin)
+        .args(["--root", root.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    let mut daemon = ChildDropGuard(Some(
+        Command::new(bin)
+            .env_remove("NOTIFY_SOCKET")
+            .args(["--root", root.to_str().unwrap(), "run"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        if send_ipc_request(
+            &canon.admin_socket,
+            &AdminRequest::Health,
+            spent::ipc::MAX_IPC_REQUEST_BYTES,
+            Duration::from_secs(1),
+            IpcCallKind::ReadOnly,
+        )
+        .is_ok()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let res = Command::new(bin)
+        .args(["--root", root.to_str().unwrap(), "resume"])
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(0));
+
+    let reuid_flag = format!("--reuid={nobody_uid}");
+    let regid_flag = format!("--regid={agent_gid}");
+    let agent_out = Command::new("sudo")
+        .args([
+            "-n",
+            "setpriv",
+            &reuid_flag,
+            &regid_flag,
+            "--clear-groups",
+            agent_bin.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "call",
+            "pay",
+            "--work-key",
+            "linux-uid-wk-1",
+            "--json",
+            r#"{"amount":900}"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        agent_out.status.code(),
+        Some(2),
+        "nobody call failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&agent_out.stdout),
+        String::from_utf8_lossy(&agent_out.stderr)
+    );
+    let av: Value = serde_json::from_slice(&agent_out.stdout).unwrap();
+    assert_eq!(av["status"], "approval_pending");
+    let aref = av["data"]["approval_ref"].as_str().unwrap().to_owned();
+
+    let nobody_admin = Command::new("sudo")
+        .args([
+            "-n",
+            "setpriv",
+            &reuid_flag,
+            &regid_flag,
+            "--clear-groups",
+            agent_bin.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "approve",
+            &aref,
+            "--confirm",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(nobody_admin.status.code(), Some(0));
+
+    mock.push(SecAction::CommitAndRespond {
+        status: 201,
+        headers: vec![],
+        body: r#"{"id":9001}"#.into(),
+        acceptance_id: "acc-9001".into(),
+        receipt_id: 9001,
+    });
+    let op_app = Command::new(bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "approve",
+            &aref,
+            "--confirm",
+            "--wait",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        op_app.status.code(),
+        Some(0),
+        "operator approve failed: {}",
+        String::from_utf8_lossy(&op_app.stdout)
+    );
+    assert_eq!(mock.hits.load(Ordering::Acquire), 1);
+
+    let pid = daemon.0.as_ref().unwrap().id().to_string();
+    let _ = Command::new("/bin/kill").args(["-TERM", &pid]).status();
+    let out_d = daemon.0.take().unwrap().wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out_d.stderr);
+    assert!(stderr.contains(&format!(
+        "spent event=approval_pending approval_ref={aref} route=pay"
+    )));
+    assert!(!stderr.contains("linux-uid-wk-1"));
+
+    let home = spent::os::account_home_for_uid(op_uid).unwrap();
+    let prefix = sha256_hex(canon.path.to_string_lossy().as_bytes())[..32].to_owned();
+    let _ = std::fs::remove_file(home.join(".spent-targets").join(format!("{prefix}.lock")));
+    let _ = std::fs::remove_file(
+        home.join(".spent-targets")
+            .join(format!("{prefix}.witness")),
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }

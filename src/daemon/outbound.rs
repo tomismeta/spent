@@ -287,16 +287,19 @@ impl TargetDaemon {
                 || next_breaker.owner != prev_breaker.owner;
             let clock_disc_changed = inner.traffic.clock_discontinuity.is_some()
                 && inner.traffic.clock_discontinuity != inner.persisted_clock_discontinuity;
-            if breaker_semantic_changed || restriction.is_some() || clock_disc_changed {
-                let clock_disc = inner.traffic.clock_discontinuity.clone();
-                if let Err(e) = inner.store.persist_traffic_state(
-                    &next_breaker,
-                    restriction.as_ref(),
-                    clock_disc.as_deref(),
-                ) {
-                    self.latch_fault(inner, format!("traffic_persist_failed:{e}"));
-                } else if clock_disc.is_some() {
-                    inner.persisted_clock_discontinuity = clock_disc;
+            if (breaker_semantic_changed || restriction.is_some())
+                && let Err(e) = inner
+                    .store
+                    .persist_traffic_state(&next_breaker, restriction.as_ref())
+            {
+                self.latch_fault(inner, format!("traffic_persist_failed:{e}"));
+            }
+            if clock_disc_changed && let Some(ref disc) = inner.traffic.clock_discontinuity.clone()
+            {
+                if let Err(e) = inner.store.latch_clock_discontinuity(disc) {
+                    self.latch_fault(inner, format!("clock_discontinuity_persist_failed:{e}"));
+                } else {
+                    inner.persisted_clock_discontinuity = Some(disc.clone());
                 }
             }
         }

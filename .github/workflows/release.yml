@@ -209,11 +209,11 @@ jobs:
           cargo kani setup --use-local-bundle /tmp/kani.tar.gz
           rm -f /tmp/kani.tar.gz
 
-      - name: Verify 17/17 Kani harnesses
+      - name: Verify 25/25 Kani harnesses
         run: |
           set -o pipefail
           cargo kani --manifest-path formal/kani/Cargo.toml --jobs 4 --output-format terse | tee /tmp/kani.log
-          grep -Fq "Complete - 17 successfully verified harnesses, 0 failures, 17 total." /tmp/kani.log
+          grep -Fq "Complete - 25 successfully verified harnesses, 0 failures, 25 total." /tmp/kani.log
           if grep -Fq "UNSATISFIABLE" /tmp/kani.log; then
             echo "ERROR: unsatisfiable kani::cover! property detected" >&2
             exit 1

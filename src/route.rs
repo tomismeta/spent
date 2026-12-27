@@ -2,27 +2,304 @@
 
 use crate::binding::{CredentialSourceKind, validate_credential_basename};
 use crate::json_strict::{
-    SecretGuard, canonical_json, decode_strict_object, fingerprint_u64, json_pointer, sha256_hex,
-    sha256_hex_parts,
+    SecretGuard, canonical_json, decode_strict_object, fingerprint_u64, json_pointer,
+    sha256_hex_parts, strict_i64,
 };
 use crate::os::openat_nofollow_rdonly_nonblock;
 use crate::policy_core::{
-    AuthSchemeCore, AuthSelectionDecision, BodyEncodingCore, select_auth_transport,
+    ApprovalRequirementCore, AuthSchemeCore, AuthSelectionDecision, BodyEncodingCore,
+    BoundConfigCore, BoundInputCore, BoundScalarKindCore, check_body_bound_value_core,
+    evaluate_approval_requirement_core, is_template_terminator_byte, is_valid_template_value_bytes,
+    plan_mutation_entity, select_auth_transport, validate_body_bound_config_core,
 };
 use crate::traffic::TrafficProfile;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
 use ureq::http::Uri;
 use ureq::http::header::{HeaderName, HeaderValue};
 
-pub const TARGET_SCHEMA_VERSION: u32 = 1;
 pub const MAX_STATIC_NESTING_DEPTH: usize = 4;
 pub const MAX_TARGET_CONFIG_BYTES: usize = 1024 * 1024;
+pub const MAX_WORK_KEY_BYTES: usize = 256;
+pub const MAX_APPROVAL_TTL_SECS: u64 = 86_400;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteApprovalConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<FieldThreshold>,
+    pub ttl_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldThreshold {
+    pub field: String,
+    pub value: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    pub field: String,
+    pub reason: String,
+    pub message: String,
+}
+
+impl ConfigError {
+    pub fn new(
+        field: impl Into<String>,
+        reason: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            field: field.into(),
+            reason: reason.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolveError {
+    InvalidRequest(String),
+    BodyBoundViolation(String),
+    WorkKeyInvalidValue(String),
+    WorkKeyMismatch { route: String },
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRequest(m)
+            | Self::BodyBoundViolation(m)
+            | Self::WorkKeyInvalidValue(m) => f.write_str(m),
+            Self::WorkKeyMismatch { route } => write!(
+                f,
+                "work_key does not match work_key_template for route '{route}'"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkKeyValidation {
+    Matched,
+    NotSupplied,
+    NotConfigured,
+}
+
+impl WorkKeyValidation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Matched => "matched",
+            Self::NotSupplied => "not_supplied",
+            Self::NotConfigured => "not_configured",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodyBound {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_int: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_int: Option<i64>,
+    #[serde(rename = "enum", default, skip_serializing_if = "Option::is_none")]
+    pub enum_values: Option<Vec<BoundScalar>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum BoundScalar {
+    Integer(i64),
+    Boolean(bool),
+    String(String),
+}
+
+impl BoundScalar {
+    const fn kind(&self) -> BoundScalarKindCore {
+        match self {
+            Self::Integer(_) => BoundScalarKindCore::Integer,
+            Self::Boolean(_) => BoundScalarKindCore::Boolean,
+            Self::String(_) => BoundScalarKindCore::String,
+        }
+    }
+
+    fn render_template_str(&self) -> String {
+        match self {
+            Self::Integer(n) => n.to_string(),
+            Self::Boolean(b) => if *b { "true" } else { "false" }.to_owned(),
+            Self::String(s) => s.clone(),
+        }
+    }
+}
+
+impl BodyBound {
+    pub fn validate_static(&self, field_path: &str) -> Result<BoundScalarKindCore, ConfigError> {
+        let mut enum_kind = None;
+        let mut enum_len = 0usize;
+        let mut enum_has_mixed_types = false;
+        let mut enum_has_duplicates = false;
+        let mut enum_all_in_range = true;
+
+        if let Some(vals) = &self.enum_values {
+            enum_len = vals.len();
+            if let Some(first) = vals.first() {
+                let k = first.kind();
+                enum_kind = Some(k);
+                let mut seen = HashSet::with_capacity(vals.len());
+                for item in vals {
+                    if item.kind() != k {
+                        enum_has_mixed_types = true;
+                    }
+                    if !seen.insert(item) {
+                        enum_has_duplicates = true;
+                    }
+                    match item {
+                        BoundScalar::Integer(n) => {
+                            if self.min_int.is_some_and(|lo| *n < lo)
+                                || self.max_int.is_some_and(|hi| *n > hi)
+                            {
+                                enum_all_in_range = false;
+                            }
+                        }
+                        BoundScalar::String(s) => {
+                            if self.max_bytes.is_some_and(|mb| s.len() > mb) {
+                                enum_all_in_range = false;
+                            }
+                        }
+                        BoundScalar::Boolean(_) => {}
+                    }
+                }
+            }
+        }
+
+        let core_cfg = BoundConfigCore {
+            min_int: self.min_int,
+            max_int: self.max_int,
+            max_bytes: self.max_bytes,
+            enum_present: self.enum_values.is_some(),
+            enum_kind,
+            enum_len,
+            enum_has_mixed_types,
+            enum_has_duplicates,
+            enum_all_in_range,
+        };
+        validate_body_bound_config_core(core_cfg, crate::ipc::MAX_IPC_REQUEST_BYTES).map_err(
+            |reason| {
+                ConfigError::new(
+                    field_path,
+                    reason,
+                    format!("invalid body_bounds for {field_path}: {reason}"),
+                )
+            },
+        )
+    }
+
+    pub fn scalar_kind(&self) -> Option<BoundScalarKindCore> {
+        if let Some(vals) = &self.enum_values
+            && let Some(first) = vals.first()
+        {
+            return Some(first.kind());
+        }
+        if self.min_int.is_some() || self.max_int.is_some() {
+            return Some(BoundScalarKindCore::Integer);
+        }
+        if self.max_bytes.is_some() {
+            return Some(BoundScalarKindCore::String);
+        }
+        None
+    }
+
+    pub fn validate_runtime_value(
+        &self,
+        field_name: &str,
+        value: &Value,
+    ) -> Result<String, ResolveError> {
+        let Some(kind) = self.scalar_kind() else {
+            return Err(ResolveError::BodyBoundViolation(format!(
+                "body field '{field_name}' has invalid bound definition"
+            )));
+        };
+        let (input, enum_matched, rendered) = match value {
+            Value::Null => (BoundInputCore::Null, false, String::new()),
+            Value::Array(_) | Value::Object(_) => (BoundInputCore::Compound, false, String::new()),
+            Value::Bool(b) => {
+                let matched = self.enum_values.as_ref().is_some_and(|vals| {
+                    vals.iter()
+                        .any(|v| matches!(v, BoundScalar::Boolean(x) if x == b))
+                });
+                (
+                    BoundInputCore::Bool(*b),
+                    matched,
+                    if *b { "true" } else { "false" }.to_owned(),
+                )
+            }
+            Value::String(s) => {
+                let matched = self.enum_values.as_ref().is_some_and(|vals| {
+                    vals.iter()
+                        .any(|v| matches!(v, BoundScalar::String(x) if x == s))
+                });
+                (BoundInputCore::StrLen(s.len()), matched, s.clone())
+            }
+            Value::Number(_) => match strict_i64(value) {
+                Some(n) => {
+                    let matched = self.enum_values.as_ref().is_some_and(|vals| {
+                        vals.iter()
+                            .any(|v| matches!(v, BoundScalar::Integer(x) if *x == n))
+                    });
+                    (BoundInputCore::StrictInt(n), matched, n.to_string())
+                }
+                None => (
+                    BoundInputCore::FloatOrOutOfRangeNumber,
+                    false,
+                    String::new(),
+                ),
+            },
+        };
+        let ok = check_body_bound_value_core(
+            kind,
+            self.min_int,
+            self.max_int,
+            self.max_bytes,
+            self.enum_values.is_some(),
+            enum_matched,
+            input,
+        );
+        if !ok {
+            return Err(ResolveError::BodyBoundViolation(format!(
+                "body field '{field_name}' violates configured body_bounds"
+            )));
+        }
+        Ok(rendered)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestProjection {
+    pub method: String,
+    pub origin: String,
+    pub resolved_path: String,
+    pub headers: BTreeMap<String, String>,
+    pub body_encoding: BodyEncoding,
+    pub wire_body: Option<String>,
+    pub idempotency_key: Option<String>,
+}
 
 pub fn read_target_config_from_dir(root_dir: &File) -> Result<String, String> {
     let file = openat_nofollow_rdonly_nonblock(root_dir, OsStr::new("target.toml"))
@@ -52,11 +329,36 @@ pub(crate) const RFC3986_UNRESERVED_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowanceConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admissions: Option<AdmissionsAllowanceConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum: Option<SumAllowanceConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionsAllowanceConfig {
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SumAllowanceConfig {
+    pub field: String,
+    pub unit_field: String,
+    pub unit_value: String,
+    pub limit: i64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetConfig {
-    pub schema: u32,
     pub target: TargetSection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance: Option<AllowanceConfig>,
     pub routes: BTreeMap<String, RouteConfig>,
 }
 
@@ -370,6 +672,8 @@ pub struct RouteConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_allowed: Option<Vec<String>>,
     #[serde(default)]
+    pub body_bounds: BTreeMap<String, BodyBound>,
+    #[serde(default)]
     pub static_body: Option<toml::Table>,
     pub success_statuses: Vec<u16>,
     pub response: ResponseKind,
@@ -378,6 +682,9 @@ pub struct RouteConfig {
     pub receipt_pointer: Option<String>,
     pub idempotency_key_header: Option<String>,
     pub lookup: Option<PositiveLookupConfig>,
+    pub work_key_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<RouteApprovalConfig>,
     pub work_key_guidance: Option<String>,
     pub example: Option<String>,
 }
@@ -386,28 +693,53 @@ pub struct RouteConfig {
 pub struct ResolvedRequest {
     pub method: String,
     pub resolved_path: String,
-    pub has_public_query: bool,
     pub body: Option<Value>,
     pub wire_body: Option<Vec<u8>>,
     pub encoding: BodyEncoding,
+    pub canonical_params: String,
+    pub params_digest: String,
+    pub template_values: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct PreparedRequest {
-    pub route_name: String,
+    pub route: String,
     pub method: String,
     pub resolved_path: String,
     pub canonical_body: String,
     pub wire_body: Option<Vec<u8>>,
     pub encoding: BodyEncoding,
     pub intent_digest: String,
+    pub params_digest: String,
     pub route_snapshot_json: String,
 }
 
+pub fn canonicalize_params_and_digest(
+    raw_params_json: &[u8],
+) -> Result<(Value, String, String), String> {
+    let parsed = decode_strict_object(raw_params_json, None)
+        .map_err(|e| format!("invalid request JSON: {e}"))?;
+    let canonical = canonical_json(&parsed);
+    let digest = sha256_hex_parts(&[b"spent.params.v1\0", canonical.as_bytes()]);
+    Ok((parsed, canonical, digest))
+}
+
 impl TargetConfig {
+    #[cfg(test)]
     pub fn parse_str(raw: &str) -> Result<Self, String> {
+        Self::parse_str_structured(raw).map_err(|e| e.message)
+    }
+
+    pub fn parse_str_structured(raw: &str) -> Result<Self, ConfigError> {
+        Self::parse_str_with_options(raw, false)
+    }
+
+    pub fn parse_str_with_options(
+        raw: &str,
+        allow_retired_allowance: bool,
+    ) -> Result<Self, ConfigError> {
         let cfg: Self = toml::from_str(raw).map_err(|e| {
-            if let Some(span) = e.span() {
+            let msg = if let Some(span) = e.span() {
                 let start = span.start.min(raw.len());
                 let line = raw.as_bytes()[..start]
                     .iter()
@@ -417,9 +749,10 @@ impl TargetConfig {
                 format!("invalid target.toml syntax or field value at line {line}")
             } else {
                 "invalid target.toml syntax or schema".to_owned()
-            }
+            };
+            ConfigError::new("target.toml", "invalid_toml", msg)
         })?;
-        cfg.validate()?;
+        cfg.validate_with_options(allow_retired_allowance)?;
         Ok(cfg)
     }
 
@@ -469,73 +802,103 @@ impl TargetConfig {
         }
     }
 
-    pub fn validate(&self) -> Result<(), String> {
-        if self.schema != TARGET_SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported target.toml schema {} (expected {TARGET_SCHEMA_VERSION})",
-                self.schema
-            ));
-        }
-        validate_https_origin(&self.target.origin)?;
+    pub fn validate_with_options(&self, allow_retired_allowance: bool) -> Result<(), ConfigError> {
+        validate_https_origin(&self.target.origin)
+            .map_err(|m| ConfigError::new("target.origin", "invalid_origin", m))?;
 
         if self.target.auth.credential_file.is_some()
             && self.target.auth.systemd_credential.is_some()
         {
-            return Err(
-                "target.auth.credential_file and target.auth.systemd_credential are mutually exclusive"
-                    .into(),
-            );
+            return Err(ConfigError::new(
+                "target.auth",
+                "conflicting_credential_source",
+                "target.auth.credential_file and target.auth.systemd_credential are mutually exclusive",
+            ));
         }
         if let Some(ref cf) = self.target.auth.credential_file {
-            validate_credential_basename("credential_file", cf)?;
+            validate_credential_basename("credential_file", cf).map_err(|m| {
+                ConfigError::new("target.auth.credential_file", "invalid_credential_file", m)
+            })?;
         }
         if let Some(ref sc) = self.target.auth.systemd_credential {
-            validate_credential_basename("systemd_credential", sc)?;
+            validate_credential_basename("systemd_credential", sc).map_err(|m| {
+                ConfigError::new(
+                    "target.auth.systemd_credential",
+                    "invalid_systemd_credential",
+                    m,
+                )
+            })?;
         }
         if let Some(relay) = self.target.loopback_relay.as_deref() {
-            validate_loopback_relay_origin(relay)?;
+            validate_loopback_relay_origin(relay).map_err(|m| {
+                ConfigError::new("target.loopback_relay", "invalid_loopback_relay", m)
+            })?;
         }
-        validate_auth_config(&self.target.auth, self.target.loopback_relay.is_some())?;
+        validate_auth_config(&self.target.auth, self.target.loopback_relay.is_some())
+            .map_err(|m| ConfigError::new("target.auth", "invalid_auth_config", m))?;
 
         let auth_header = self.target.auth.effective_header();
         let mut seen_headers = BTreeSet::new();
         for (k, v) in &self.target.headers {
             if HeaderName::from_bytes(k.as_bytes()).is_err() || HeaderValue::from_str(v).is_err() {
-                return Err(format!("invalid static header {k:?}"));
+                return Err(ConfigError::new(
+                    "target.headers",
+                    "invalid_header",
+                    format!("invalid static header {k:?}"),
+                ));
             }
             if !seen_headers.insert(k.to_ascii_lowercase()) {
-                return Err(format!(
-                    "duplicate case-insensitive static header in [target.headers]: {k}"
+                return Err(ConfigError::new(
+                    "target.headers",
+                    "duplicate_header",
+                    format!("duplicate case-insensitive static header in [target.headers]: {k}"),
                 ));
             }
             if is_reserved_static_header(k)
                 || auth_header.is_some_and(|ah| k.eq_ignore_ascii_case(ah))
             {
-                return Err(format!("forbidden static header in [target.headers]: {k}"));
+                return Err(ConfigError::new(
+                    "target.headers",
+                    "forbidden_header",
+                    format!("forbidden static header in [target.headers]: {k}"),
+                ));
             }
         }
         if let Some(ip) = &self.target.identity_path {
-            validate_clean_path("target.identity_path", ip)?;
+            validate_clean_path("target.identity_path", ip).map_err(|m| {
+                ConfigError::new("target.identity_path", "invalid_identity_path", m)
+            })?;
             let Some(ptr) = self.target.identity_pointer.as_deref() else {
-                return Err("target.identity_path requires target.identity_pointer".into());
+                return Err(ConfigError::new(
+                    "target.identity_pointer",
+                    "missing_identity_pointer",
+                    "target.identity_path requires target.identity_pointer",
+                ));
             };
             if !ptr.starts_with('/') {
-                return Err(format!(
-                    "target.identity_pointer must start with '/': {ptr}"
+                return Err(ConfigError::new(
+                    "target.identity_pointer",
+                    "invalid_identity_pointer",
+                    format!("target.identity_pointer must start with '/': {ptr}"),
                 ));
             }
         } else if self.target.identity_pointer.is_some() {
-            return Err("target.identity_pointer requires target.identity_path".into());
+            return Err(ConfigError::new(
+                "target.identity_path",
+                "missing_identity_path",
+                "target.identity_pointer requires target.identity_path",
+            ));
         }
         if self.target.auth.rotation_mode == RotationMode::VerifyOnChange
             && (!self.target.auth.has_credential_source()
                 || self.target.identity_path.is_none()
                 || self.target.identity_pointer.is_none())
         {
-            return Err(
-                "rotation_mode = \"verify_on_change\" requires a credential source, target.identity_path, and target.identity_pointer"
-                    .into(),
-            );
+            return Err(ConfigError::new(
+                "target.auth.rotation_mode",
+                "invalid_rotation_mode",
+                "rotation_mode = \"verify_on_change\" requires a credential source, target.identity_path, and target.identity_pointer",
+            ));
         }
         let lim = &self.target.limits;
         if lim.max_attempts_per_work == 0
@@ -548,27 +911,301 @@ impl TargetConfig {
             || lim.max_frame_bytes > crate::ipc::MAX_IPC_REQUEST_BYTES
             || lim.request_timeout_ms == 0
         {
-            return Err(
-                "target.limits values must be positive (max_frame_bytes in 4096..=1048576)".into(),
-            );
+            return Err(ConfigError::new(
+                "target.limits",
+                "invalid_limits",
+                "target.limits values must be positive (max_frame_bytes in 4096..=1048576)",
+            ));
         }
         if let Some(grace) = lim.shutdown_grace_ms
             && !(1..=25_000).contains(&grace)
         {
-            return Err("target.limits.shutdown_grace_ms must be in 1..=25000".into());
+            return Err(ConfigError::new(
+                "target.limits.shutdown_grace_ms",
+                "invalid_limits",
+                "target.limits.shutdown_grace_ms must be in 1..=25000",
+            ));
         }
         if self.routes.is_empty() {
-            return Err("target.toml must declare at least one route".into());
+            return Err(ConfigError::new(
+                "routes",
+                "no_routes",
+                "target.toml must declare at least one route",
+            ));
         }
         let query_auth_name = (self.target.auth.scheme == AuthScheme::QueryParam)
             .then_some(self.target.auth.query_param_name.as_deref())
             .flatten();
         for (name, route) in &self.routes {
-            route
-                .validate(name, auth_header, query_auth_name, &self.target.headers)
-                .map_err(|e| format!("route '{name}': {e}"))?;
+            route.validate_structured(name, auth_header, query_auth_name, &self.target.headers)?;
+        }
+        self.validate_allowance(allow_retired_allowance)?;
+        if self.has_approval_routes() && self.target.operator_uid.is_none_or(|u| u == 0) {
+            return Err(ConfigError::new(
+                "target.operator_uid",
+                "approval_requires_operator_uid",
+                "routes declaring [approval] require an explicit non-zero target.operator_uid",
+            ));
         }
         Ok(())
+    }
+
+    pub fn has_approval_routes(&self) -> bool {
+        self.routes.values().any(|r| r.approval.is_some())
+    }
+
+    pub fn has_mutation_routes(&self) -> bool {
+        self.routes.values().any(|r| r.kind == RouteKind::Mutation)
+    }
+
+    pub fn sum_domain_tuple(&self) -> Option<(&str, &str, &str)> {
+        self.allowance
+            .as_ref()
+            .and_then(|a| a.sum.as_ref())
+            .map(|s| {
+                (
+                    s.field.as_str(),
+                    s.unit_field.as_str(),
+                    s.unit_value.as_str(),
+                )
+            })
+    }
+
+    pub fn admissions_limit(&self) -> Option<i64> {
+        self.allowance
+            .as_ref()
+            .and_then(|a| a.admissions.as_ref())
+            .map(|a| a.limit)
+    }
+
+    pub fn sum_limit(&self) -> Option<i64> {
+        self.allowance
+            .as_ref()
+            .and_then(|a| a.sum.as_ref())
+            .map(|s| s.limit)
+    }
+
+    pub fn min_possible_sum_debit(&self) -> i64 {
+        let Some(sum) = self.allowance.as_ref().and_then(|a| a.sum.as_ref()) else {
+            return 0;
+        };
+        self.routes
+            .values()
+            .filter(|r| r.kind == RouteKind::Mutation)
+            .filter_map(|r| {
+                let bound = r.body_bounds.get(&sum.field)?;
+                let mut lo = bound.min_int?;
+                if let Some(ref allowed) = bound.enum_values {
+                    let enum_min = allowed
+                        .iter()
+                        .filter_map(|v| match v {
+                            BoundScalar::Integer(i) => Some(*i),
+                            BoundScalar::String(_) | BoundScalar::Boolean(_) => None,
+                        })
+                        .min();
+                    if let Some(em) = enum_min {
+                        lo = lo.max(em);
+                    }
+                }
+                Some(lo)
+            })
+            .min()
+            .unwrap_or(0)
+    }
+
+    pub fn extract_sum_debit(
+        &self,
+        route: &RouteConfig,
+        resolved: &ResolvedRequest,
+    ) -> Result<i64, ResolveError> {
+        if route.kind != RouteKind::Mutation {
+            return Ok(0);
+        }
+        let Some(sum) = self.allowance.as_ref().and_then(|a| a.sum.as_ref()) else {
+            return Ok(0);
+        };
+        let Some(Value::Object(map)) = resolved.body.as_ref() else {
+            return Err(ResolveError::BodyBoundViolation(format!(
+                "missing request body for [allowance.sum] field '{}'",
+                sum.field
+            )));
+        };
+        let unit_ok = map
+            .get(&sum.unit_field)
+            .and_then(Value::as_str)
+            .is_some_and(|u| u == sum.unit_value);
+        if !unit_ok {
+            return Err(ResolveError::BodyBoundViolation(format!(
+                "body field '{}' must equal '{}'",
+                sum.unit_field, sum.unit_value
+            )));
+        }
+        let Some(val) = map.get(&sum.field) else {
+            return Err(ResolveError::BodyBoundViolation(format!(
+                "missing required [allowance.sum] field '{}'",
+                sum.field
+            )));
+        };
+        let Some(debit) = strict_i64(val).filter(|&n| n >= 0) else {
+            return Err(ResolveError::BodyBoundViolation(format!(
+                "body field '{}' must be a non-negative 64-bit integer",
+                sum.field
+            )));
+        };
+        Ok(debit)
+    }
+
+    fn validate_allowance(&self, allow_retired_allowance: bool) -> Result<(), ConfigError> {
+        let Some(ref allowance) = self.allowance else {
+            return Ok(());
+        };
+        if allowance.admissions.is_none() && allowance.sum.is_none() {
+            return Err(ConfigError::new(
+                "allowance",
+                "empty_allowance",
+                "[allowance] must declare admissions, sum, or both",
+            ));
+        }
+        if let Some(ref adm) = allowance.admissions
+            && adm.limit < 0
+        {
+            return Err(ConfigError::new(
+                "allowance.admissions.limit",
+                "invalid_allowance_limit",
+                "allowance.admissions.limit must be in 0..=i64::MAX",
+            ));
+        }
+        if let Some(ref sum) = allowance.sum {
+            if sum.field.trim().is_empty() || sum.field.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(ConfigError::new(
+                    "allowance.sum.field",
+                    "invalid_sum_field",
+                    "allowance.sum.field must be non-empty",
+                ));
+            }
+            if sum.unit_field.trim().is_empty()
+                || sum.unit_field.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || sum.unit_field == sum.field
+            {
+                return Err(ConfigError::new(
+                    "allowance.sum.unit_field",
+                    "invalid_sum_unit_field",
+                    "allowance.sum.unit_field must be non-empty and distinct from allowance.sum.field",
+                ));
+            }
+            if sum.unit_value.is_empty() || sum.unit_value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(ConfigError::new(
+                    "allowance.sum.unit_value",
+                    "invalid_sum_unit_value",
+                    "allowance.sum.unit_value must be non-empty",
+                ));
+            }
+            if sum.limit < 0 {
+                return Err(ConfigError::new(
+                    "allowance.sum.limit",
+                    "invalid_allowance_limit",
+                    "allowance.sum.limit must be in 0..=i64::MAX",
+                ));
+            }
+        }
+        if !self.has_mutation_routes() {
+            if !allow_retired_allowance {
+                return Err(ConfigError::new(
+                    "allowance",
+                    "allowance_without_mutations",
+                    "[allowance] requires at least one mutation route on a fresh target",
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(ref sum) = allowance.sum {
+            for (rname, route) in &self.routes {
+                if route.kind != RouteKind::Mutation {
+                    continue;
+                }
+                if route.effective_body_encoding() == BodyEncoding::None {
+                    return Err(ConfigError::new(
+                        format!("routes.{rname}.body_encoding"),
+                        "sum_allowance_requires_body",
+                        format!(
+                            "route '{rname}': [allowance.sum] forbids body_encoding = \"none\" mutation routes"
+                        ),
+                    ));
+                }
+                let field_ok = route.body_allowed().iter().any(|k| k == &sum.field)
+                    && route.body_required().iter().any(|k| k == &sum.field)
+                    && route.body_bounds.get(&sum.field).is_some_and(|b| {
+                        b.scalar_kind() == Some(BoundScalarKindCore::Integer)
+                            && b.min_int.is_some_and(|lo| lo >= 0)
+                            && b.max_int.is_some()
+                    });
+                if !field_ok {
+                    return Err(ConfigError::new(
+                        format!("routes.{rname}.body_bounds.{}", sum.field),
+                        "sum_allowance_field_bound_required",
+                        format!(
+                            "route '{rname}': [allowance.sum] requires '{}' in body_allowed, body_required, and body_bounds with min_int >= 0 and finite max_int",
+                            sum.field
+                        ),
+                    ));
+                }
+                let unit_ok = route.body_allowed().iter().any(|k| k == &sum.unit_field)
+                    && route.body_required().iter().any(|k| k == &sum.unit_field)
+                    && route.body_bounds.get(&sum.unit_field).is_some_and(|b| {
+                        b.enum_values.as_ref().is_some_and(|vals| {
+                            vals.len() == 1
+                                && vals[0] == BoundScalar::String(sum.unit_value.clone())
+                        })
+                    });
+                if !unit_ok {
+                    return Err(ConfigError::new(
+                        format!("routes.{rname}.body_bounds.{}", sum.unit_field),
+                        "sum_allowance_unit_bound_required",
+                        format!(
+                            "route '{rname}': [allowance.sum] requires '{}' in body_allowed, body_required, and body_bounds with singleton string enum [\"{}\"]",
+                            sum.unit_field, sum.unit_value
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn project_request(
+        &self,
+        route: &RouteConfig,
+        resolved: &ResolvedRequest,
+        idempotency_key: Option<String>,
+    ) -> RequestProjection {
+        let mut headers = BTreeMap::new();
+        for (k, v) in &self.target.headers {
+            headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        if route.kind == RouteKind::Mutation
+            && let Some(ct) = plan_mutation_entity(resolved.encoding.to_core()).content_type()
+        {
+            headers.insert("content-type".into(), ct.to_owned());
+        }
+        let wire_body = match resolved.encoding {
+            BodyEncoding::None => None,
+            BodyEncoding::Json => Some(canonical_json(
+                resolved.body.as_ref().unwrap_or(&Value::Null),
+            )),
+            BodyEncoding::FormUrlencoded => Some(
+                String::from_utf8(resolved.wire_body.clone().unwrap_or_default())
+                    .unwrap_or_default(),
+            ),
+        };
+        RequestProjection {
+            method: resolved.method.clone(),
+            origin: self.target.origin.clone(),
+            resolved_path: resolved.resolved_path.clone(),
+            headers,
+            body_encoding: resolved.encoding,
+            wire_body,
+            idempotency_key,
+        }
     }
 
     pub fn effective_base_url(&self) -> &str {
@@ -586,6 +1223,139 @@ impl TargetConfig {
                     && r.path_params.is_empty()
                     && r.query_required.is_empty()
             })
+    }
+
+    pub fn policy_digest(&self) -> Result<String, String> {
+        #[derive(Serialize)]
+        struct PolicyAuth<'a> {
+            scheme: AuthScheme,
+            header: Option<&'a str>,
+            prefix: Option<&'a str>,
+            query_param_name: Option<&'a str>,
+            allow_query_secret: bool,
+        }
+
+        #[derive(Serialize)]
+        struct PolicyRoute<'a> {
+            kind: RouteKind,
+            safe_read: bool,
+            method: &'a str,
+            path: &'a str,
+            path_params: &'a BTreeMap<String, PathParamType>,
+            body_encoding: BodyEncoding,
+            query_params: &'a BTreeMap<String, QueryRule>,
+            query_required: &'a [String],
+            static_query: &'a BTreeMap<String, String>,
+            body_required: &'a [String],
+            body_allowed: &'a [String],
+            body_bounds: &'a BTreeMap<String, BodyBound>,
+            static_body: Option<Value>,
+            success_statuses: &'a [u16],
+            response: ResponseKind,
+            assert_json: BTreeMap<&'a str, Value>,
+            receipt_pointer: Option<&'a str>,
+            idempotency_key_header: Option<&'a str>,
+            lookup: Option<&'a PositiveLookupConfig>,
+            work_key_template: Option<&'a str>,
+            approval: Option<&'a RouteApprovalConfig>,
+        }
+
+        #[derive(Serialize)]
+        struct PolicyAllowanceSum<'a> {
+            field: &'a str,
+            unit_field: &'a str,
+            unit_value: &'a str,
+        }
+
+        #[derive(Serialize)]
+        struct ValidatedSecurityPolicy<'a> {
+            origin: &'a str,
+            loopback_relay: Option<&'a str>,
+            operator_uid: Option<u32>,
+            identity_path: Option<&'a str>,
+            identity_pointer: Option<&'a str>,
+            auth: PolicyAuth<'a>,
+            headers: BTreeMap<String, &'a str>,
+            routes: BTreeMap<&'a str, PolicyRoute<'a>>,
+            allowance_sum: Option<PolicyAllowanceSum<'a>>,
+        }
+
+        let headers = self
+            .target
+            .headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
+            .collect();
+        let mut routes = BTreeMap::new();
+        for (name, route) in &self.routes {
+            let static_body = match &route.static_body {
+                Some(sb) => Some(toml_value_to_json(&toml::Value::Table(sb.clone()))?),
+                None => None,
+            };
+            let mut assert_json = BTreeMap::new();
+            for (ptr, expected) in &route.assert_json {
+                assert_json.insert(ptr.as_str(), toml_value_to_json(expected)?);
+            }
+            routes.insert(
+                name.as_str(),
+                PolicyRoute {
+                    kind: route.kind,
+                    safe_read: route.safe_read,
+                    method: route.method.as_str(),
+                    path: route.path.as_str(),
+                    path_params: &route.path_params,
+                    body_encoding: route.effective_body_encoding(),
+                    query_params: &route.query_params,
+                    query_required: &route.query_required,
+                    static_query: &route.static_query,
+                    body_required: route.body_required(),
+                    body_allowed: route.body_allowed(),
+                    body_bounds: &route.body_bounds,
+                    static_body,
+                    success_statuses: &route.success_statuses,
+                    response: route.response,
+                    assert_json,
+                    receipt_pointer: route.receipt_pointer.as_deref(),
+                    idempotency_key_header: route.idempotency_key_header.as_deref(),
+                    lookup: route.lookup.as_ref(),
+                    work_key_template: route.work_key_template.as_deref(),
+                    approval: route.approval.as_ref(),
+                },
+            );
+        }
+        let policy = ValidatedSecurityPolicy {
+            origin: self.target.origin.as_str(),
+            loopback_relay: self.target.loopback_relay.as_deref(),
+            operator_uid: self.target.operator_uid,
+            identity_path: self.target.identity_path.as_deref(),
+            identity_pointer: self.target.identity_pointer.as_deref(),
+            auth: PolicyAuth {
+                scheme: self.target.auth.scheme,
+                header: self.target.auth.effective_header(),
+                prefix: (self.target.auth.scheme == AuthScheme::Header)
+                    .then(|| self.target.auth.effective_prefix()),
+                query_param_name: self.target.auth.query_param_name.as_deref(),
+                allow_query_secret: self.target.auth.allow_query_secret,
+            },
+            headers,
+            routes,
+            allowance_sum: self
+                .allowance
+                .as_ref()
+                .and_then(|a| a.sum.as_ref())
+                .map(|s| PolicyAllowanceSum {
+                    field: s.field.as_str(),
+                    unit_field: s.unit_field.as_str(),
+                    unit_value: s.unit_value.as_str(),
+                }),
+        };
+        let value =
+            serde_json::to_value(&policy).map_err(|e| format!("policy digest encode: {e}"))?;
+        let canonical = canonical_json(&value);
+        Ok(sha256_hex_parts(&[
+            b"spent.policy.v1\0",
+            canonical.as_bytes(),
+        ]))
     }
 }
 
@@ -606,38 +1376,88 @@ impl RouteConfig {
         self.body_allowed.as_deref().unwrap_or(&[])
     }
 
-    pub fn validate(
+    pub fn validate_structured(
         &self,
-        _name: &str,
+        name: &str,
         auth_header: Option<&str>,
         query_auth_name: Option<&str>,
         target_headers: &BTreeMap<String, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ConfigError> {
+        let route_field = format!("routes.{name}");
+        let route_err = |sub: &str, reason: &str, msg: String| {
+            let field = if sub.is_empty() {
+                route_field.clone()
+            } else {
+                format!("{route_field}.{sub}")
+            };
+            ConfigError::new(field, reason, format!("route '{name}': {msg}"))
+        };
         let method = self.method.as_str();
         match self.kind {
             RouteKind::Read => {
                 if !self.safe_read {
-                    return Err("read routes must explicitly set safe_read = true".into());
+                    return Err(route_err(
+                        "safe_read",
+                        "read_requires_safe_read",
+                        "read routes must explicitly set safe_read = true".into(),
+                    ));
                 }
                 if !matches!(method, "GET" | "HEAD") {
-                    return Err(format!("read route must use GET or HEAD, got {method}"));
+                    return Err(route_err(
+                        "method",
+                        "invalid_method",
+                        format!("read route must use GET or HEAD, got {method}"),
+                    ));
                 }
                 if self.lookup.is_some() || self.idempotency_key_header.is_some() {
-                    return Err(
+                    return Err(route_err(
+                        "",
+                        "invalid_read_route",
                         "read routes cannot configure lookup or idempotency_key_header".into(),
-                    );
+                    ));
                 }
                 if !matches!(self.body_encoding, None | Some(BodyEncoding::None)) {
-                    return Err("read routes only support body_encoding = \"none\"".into());
+                    return Err(route_err(
+                        "body_encoding",
+                        "invalid_body_encoding",
+                        "read routes only support body_encoding = \"none\"".into(),
+                    ));
+                }
+                if !self.body_bounds.is_empty() {
+                    return Err(route_err(
+                        "body_bounds",
+                        "body_bounds_not_allowed",
+                        "read routes cannot configure body_bounds".into(),
+                    ));
+                }
+                if self.work_key_template.is_some() {
+                    return Err(route_err(
+                        "work_key_template",
+                        "work_key_template_on_read",
+                        "read routes cannot configure work_key_template".into(),
+                    ));
+                }
+                if self.approval.is_some() {
+                    return Err(route_err(
+                        "approval",
+                        "approval_on_read",
+                        "read routes cannot configure approval".into(),
+                    ));
                 }
             }
             RouteKind::Mutation => {
                 if self.safe_read {
-                    return Err("mutation routes must not set safe_read = true".into());
+                    return Err(route_err(
+                        "safe_read",
+                        "mutation_cannot_be_safe_read",
+                        "mutation routes must not set safe_read = true".into(),
+                    ));
                 }
                 if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
-                    return Err(format!(
-                        "mutation route must use POST/PUT/PATCH/DELETE, got {method}"
+                    return Err(route_err(
+                        "method",
+                        "invalid_method",
+                        format!("mutation route must use POST/PUT/PATCH/DELETE, got {method}"),
                     ));
                 }
             }
@@ -646,71 +1466,103 @@ impl RouteConfig {
         if effective_encoding == BodyEncoding::None
             && (self.body_required.is_some()
                 || self.body_allowed.is_some()
+                || !self.body_bounds.is_empty()
                 || self.static_body.is_some())
         {
-            return Err(
-                "routes with body_encoding = \"none\" cannot declare body_required, body_allowed, or static_body"
-                    .into(),
-            );
+            return Err(route_err(
+                "body_encoding",
+                "body_bounds_not_allowed",
+                "routes with body_encoding = \"none\" cannot declare body_required, body_allowed, body_bounds, or static_body".into(),
+            ));
         }
 
-        validate_clean_path("route.path", &self.path)?;
-        let placeholders = extract_placeholders(&self.path)?;
+        validate_clean_path("route.path", &self.path)
+            .map_err(|m| route_err("path", "invalid_path", m))?;
+        let placeholders =
+            extract_placeholders(&self.path).map_err(|m| route_err("path", "invalid_path", m))?;
         let placeholder_set: BTreeSet<&String> = placeholders.iter().collect();
         let declared: BTreeSet<&String> = self.path_params.keys().collect();
         if placeholder_set != declared {
-            return Err("path placeholders and path_params keys must match exactly".into());
+            return Err(route_err(
+                "path_params",
+                "path_params_mismatch",
+                "path placeholders and path_params keys must match exactly".into(),
+            ));
         }
 
         for (qname, qrule) in &self.query_params {
-            validate_query_name("query_params", qname)?;
+            validate_query_name("query_params", qname)
+                .map_err(|m| route_err("query_params", "invalid_query_param", m))?;
             if query_auth_name.is_some_and(|qa| qname.eq_ignore_ascii_case(qa)) {
-                return Err(format!(
-                    "query_params '{qname}' collides with target.auth.query_param_name"
+                return Err(route_err(
+                    "query_params",
+                    "query_auth_collision",
+                    format!("query_params '{qname}' collides with target.auth.query_param_name"),
                 ));
             }
             if let QueryRule::Enum(rule) = qrule {
                 if rule.choices.is_empty() {
-                    return Err(format!(
-                        "query_params '{qname}' enum choices must be non-empty"
+                    return Err(route_err(
+                        "query_params",
+                        "empty_enum",
+                        format!("query_params '{qname}' enum choices must be non-empty"),
                     ));
                 }
                 let mut seen_choices = BTreeSet::new();
                 for choice in &rule.choices {
                     if choice.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                        return Err(format!(
-                            "query_params '{qname}' enum choice contains forbidden control characters"
+                        return Err(route_err(
+                            "query_params",
+                            "invalid_query_enum",
+                            format!(
+                                "query_params '{qname}' enum choice contains forbidden control characters"
+                            ),
                         ));
                     }
                     if !seen_choices.insert(choice.as_str()) {
-                        return Err(format!(
-                            "query_params '{qname}' contains duplicate enum choice '{choice}'"
+                        return Err(route_err(
+                            "query_params",
+                            "duplicate_enum_value",
+                            format!(
+                                "query_params '{qname}' contains duplicate enum choice '{choice}'"
+                            ),
                         ));
                     }
                 }
             }
         }
         for (qname, qval) in &self.static_query {
-            validate_query_name("static_query", qname)?;
+            validate_query_name("static_query", qname)
+                .map_err(|m| route_err("static_query", "invalid_static_query", m))?;
             if query_auth_name.is_some_and(|qa| qname.eq_ignore_ascii_case(qa)) {
-                return Err(format!(
-                    "static_query '{qname}' collides with target.auth.query_param_name"
+                return Err(route_err(
+                    "static_query",
+                    "query_auth_collision",
+                    format!("static_query '{qname}' collides with target.auth.query_param_name"),
                 ));
             }
             if qval.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                return Err(format!(
-                    "static_query '{qname}' contains forbidden control characters"
+                return Err(route_err(
+                    "static_query",
+                    "invalid_static_query",
+                    format!("static_query '{qname}' contains forbidden control characters"),
                 ));
             }
         }
         let mut query_req_seen = BTreeSet::new();
         for req in &self.query_required {
             if !query_req_seen.insert(req.as_str()) {
-                return Err(format!("duplicate query_required entry '{req}'"));
+                return Err(route_err(
+                    "query_required",
+                    "duplicate_field",
+                    format!("duplicate query_required entry '{req}'"),
+                ));
             }
             if !self.query_params.contains_key(req) {
-                return Err(format!(
-                    "query_required field '{req}' must also appear in query_params"
+                return Err(route_err(
+                    "query_required",
+                    "unknown_field",
+                    format!("query_required field '{req}' must also appear in query_params"),
                 ));
             }
         }
@@ -718,17 +1570,27 @@ impl RouteConfig {
         let mut allowed_set = BTreeSet::new();
         for al in self.body_allowed() {
             if !allowed_set.insert(al.as_str()) {
-                return Err(format!("duplicate body_allowed entry '{al}'"));
+                return Err(route_err(
+                    "body_allowed",
+                    "duplicate_field",
+                    format!("duplicate body_allowed entry '{al}'"),
+                ));
             }
         }
         let mut body_req_seen = BTreeSet::new();
         for req in self.body_required() {
             if !body_req_seen.insert(req.as_str()) {
-                return Err(format!("duplicate body_required entry '{req}'"));
+                return Err(route_err(
+                    "body_required",
+                    "duplicate_field",
+                    format!("duplicate body_required entry '{req}'"),
+                ));
             }
             if !allowed_set.contains(req.as_str()) {
-                return Err(format!(
-                    "body_required field '{req}' must also appear in body_allowed"
+                return Err(route_err(
+                    "body_required",
+                    "unknown_field",
+                    format!("body_required field '{req}' must also appear in body_allowed"),
                 ));
             }
         }
@@ -739,40 +1601,54 @@ impl RouteConfig {
         }
         for key in self.query_params.keys() {
             if let Some(prev) = namespaces.insert(key.as_str(), "query_params") {
-                return Err(format!(
-                    "field '{key}' cannot appear in both {prev} and query_params"
+                return Err(route_err(
+                    "query_params",
+                    "namespace_collision",
+                    format!("field '{key}' cannot appear in both {prev} and query_params"),
                 ));
             }
         }
         for key in self.body_allowed() {
             if let Some(prev) = namespaces.insert(key.as_str(), "body_allowed") {
-                return Err(format!(
-                    "field '{key}' cannot appear in both {prev} and body_allowed"
+                return Err(route_err(
+                    "body_allowed",
+                    "namespace_collision",
+                    format!("field '{key}' cannot appear in both {prev} and body_allowed"),
                 ));
             }
         }
         for key in self.static_query.keys() {
             if let Some(prev) = namespaces.insert(key.as_str(), "static_query") {
-                return Err(format!(
-                    "field '{key}' cannot appear in both {prev} and static_query"
+                return Err(route_err(
+                    "static_query",
+                    "namespace_collision",
+                    format!("field '{key}' cannot appear in both {prev} and static_query"),
                 ));
             }
         }
         if let Some(sb) = &self.static_body {
             for key in sb.keys() {
                 if let Some(prev) = namespaces.insert(key.as_str(), "static_body") {
-                    return Err(format!(
-                        "field '{key}' cannot appear in both {prev} and static_body"
+                    return Err(route_err(
+                        "static_body",
+                        "namespace_collision",
+                        format!("field '{key}' cannot appear in both {prev} and static_body"),
                     ));
                 }
             }
-            let v = toml_value_to_json(&toml::Value::Table(sb.clone()))?;
-            check_depth(&v, 0)?;
+            let v = toml_value_to_json(&toml::Value::Table(sb.clone()))
+                .map_err(|m| route_err("static_body", "invalid_static_body", m))?;
+            check_depth(&v, 0).map_err(|m| route_err("static_body", "invalid_static_body", m))?;
             if effective_encoding == BodyEncoding::FormUrlencoded {
                 let Value::Object(ref static_map) = v else {
-                    return Err("static_body must be a table".into());
+                    return Err(route_err(
+                        "static_body",
+                        "invalid_static_body",
+                        "static_body must be a table".into(),
+                    ));
                 };
-                encode_form(static_map)?;
+                encode_form(static_map)
+                    .map_err(|m| route_err("static_body", "invalid_static_body", m))?;
             }
         }
         if effective_encoding == BodyEncoding::FormUrlencoded {
@@ -780,7 +1656,68 @@ impl RouteConfig {
             if let Some(sb) = &self.static_body {
                 form_keys.extend(sb.keys().map(String::as_str));
             }
-            validate_form_keys(&form_keys)?;
+            validate_form_keys(&form_keys)
+                .map_err(|m| route_err("body_allowed", "invalid_form_keys", m))?;
+        }
+
+        for (bkey, bound) in &self.body_bounds {
+            let bpath = format!("{route_field}.body_bounds.{bkey}");
+            if !allowed_set.contains(bkey.as_str())
+                || self
+                    .static_body
+                    .as_ref()
+                    .is_some_and(|sb| sb.contains_key(bkey))
+            {
+                return Err(ConfigError::new(
+                    bpath,
+                    "body_bound_field_not_allowed",
+                    format!(
+                        "route '{name}': body_bounds field '{bkey}' must appear in body_allowed and not static_body"
+                    ),
+                ));
+            }
+            bound.validate_static(&bpath)?;
+        }
+
+        if let Some(ref tpl) = self.work_key_template {
+            self.validate_work_key_template_static(name, tpl)?;
+        }
+
+        if let Some(ref app) = self.approval {
+            if app.ttl_secs == 0 || app.ttl_secs > MAX_APPROVAL_TTL_SECS {
+                return Err(route_err(
+                    "approval.ttl_secs",
+                    "invalid_approval_ttl",
+                    format!("approval.ttl_secs must be in 1..={MAX_APPROVAL_TTL_SECS}"),
+                ));
+            }
+            if let Some(ref above) = app.above {
+                if effective_encoding == BodyEncoding::None {
+                    return Err(route_err(
+                        "approval.above",
+                        "approval_threshold_requires_body",
+                        "approval.above cannot be configured on body_encoding = \"none\" routes"
+                            .into(),
+                    ));
+                }
+                let bound_ok = allowed_set.contains(above.field.as_str())
+                    && body_req_seen.contains(above.field.as_str())
+                    && self.body_bounds.get(&above.field).is_some_and(|b| {
+                        b.scalar_kind() == Some(BoundScalarKindCore::Integer)
+                            && b.min_int.is_some_and(|lo| lo <= above.value)
+                            && b.max_int.is_some_and(|hi| above.value < hi)
+                    });
+                if !bound_ok {
+                    return Err(route_err(
+                        "approval.above",
+                        "invalid_approval_threshold",
+                        format!(
+                            "approval.above field '{}' must be a body_required integer field in body_bounds with min_int <= value < max_int",
+                            above.field
+                        ),
+                    ));
+                }
+            }
         }
 
         if self.success_statuses.is_empty()
@@ -789,31 +1726,47 @@ impl RouteConfig {
                 .iter()
                 .all(|&c| (200..300).contains(&c))
         {
-            return Err("success_statuses must contain one or more 2xx status codes".into());
+            return Err(route_err(
+                "success_statuses",
+                "invalid_success_statuses",
+                "success_statuses must contain one or more 2xx status codes".into(),
+            ));
         }
         let mut seen_statuses = BTreeSet::new();
         for &code in &self.success_statuses {
             if !seen_statuses.insert(code) {
-                return Err(format!("duplicate status code {code} in success_statuses"));
+                return Err(route_err(
+                    "success_statuses",
+                    "duplicate_status_code",
+                    format!("duplicate status code {code} in success_statuses"),
+                ));
             }
         }
         if self.response == ResponseKind::Empty
             && (self.receipt_pointer.is_some() || !self.assert_json.is_empty())
         {
-            return Err(
+            return Err(route_err(
+                "response",
+                "invalid_empty_response_route",
                 "empty response routes cannot declare receipt_pointer or assert_json".into(),
-            );
+            ));
         }
         if let Some(r) = &self.receipt_pointer
             && !r.starts_with('/')
         {
-            return Err(format!(
-                "receipt_pointer must be a JSON pointer starting with '/': {r}"
+            return Err(route_err(
+                "receipt_pointer",
+                "invalid_json_pointer",
+                format!("receipt_pointer must be a JSON pointer starting with '/': {r}"),
             ));
         }
         for ptr in self.assert_json.keys() {
             if !ptr.starts_with('/') {
-                return Err(format!("assert_json key must start with '/': {ptr}"));
+                return Err(route_err(
+                    "assert_json",
+                    "invalid_json_pointer",
+                    format!("assert_json key must start with '/': {ptr}"),
+                ));
             }
         }
         if let Some(idem) = &self.idempotency_key_header {
@@ -822,30 +1775,48 @@ impl RouteConfig {
                 idem,
                 auth_header,
                 target_headers,
-            )?;
+            )
+            .map_err(|m| route_err("idempotency_key_header", "invalid_header", m))?;
         }
         if let Some(lk) = &self.lookup {
-            validate_clean_path("lookup.path", &lk.path)?;
-            let lk_placeholders = extract_placeholders(&lk.path)?;
+            validate_clean_path("lookup.path", &lk.path)
+                .map_err(|m| route_err("lookup.path", "invalid_path", m))?;
+            let lk_placeholders = extract_placeholders(&lk.path)
+                .map_err(|m| route_err("lookup.path", "invalid_path", m))?;
             if !lk_placeholders.iter().all(|p| p == "attempt_ref") {
-                return Err("lookup.path may only contain the {attempt_ref} placeholder".into());
+                return Err(route_err(
+                    "lookup.path",
+                    "invalid_lookup_path",
+                    "lookup.path may only contain the {attempt_ref} placeholder".into(),
+                ));
             }
             for (qname, qval) in &lk.query {
-                validate_query_name("lookup.query", qname)?;
+                validate_query_name("lookup.query", qname)
+                    .map_err(|m| route_err("lookup.query", "invalid_lookup_query", m))?;
                 if query_auth_name.is_some_and(|qa| qname.eq_ignore_ascii_case(qa)) {
-                    return Err(format!(
-                        "lookup.query '{qname}' collides with target.auth.query_param_name"
+                    return Err(route_err(
+                        "lookup.query",
+                        "query_auth_collision",
+                        format!(
+                            "lookup.query '{qname}' collides with target.auth.query_param_name"
+                        ),
                     ));
                 }
                 if qval != "{attempt_ref}" {
                     if qval.contains('{') || qval.contains('}') {
-                        return Err(format!(
-                            "lookup.query '{qname}' may only use exact '{{attempt_ref}}' placeholder or fixed literal"
+                        return Err(route_err(
+                            "lookup.query",
+                            "invalid_lookup_query",
+                            format!(
+                                "lookup.query '{qname}' may only use exact '{{attempt_ref}}' placeholder or fixed literal"
+                            ),
                         ));
                     }
                     if qval.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                        return Err(format!(
-                            "lookup.query '{qname}' contains forbidden control characters"
+                        return Err(route_err(
+                            "lookup.query",
+                            "invalid_lookup_query",
+                            format!("lookup.query '{qname}' contains forbidden control characters"),
                         ));
                     }
                 }
@@ -855,46 +1826,421 @@ impl RouteConfig {
                 &lk.correlation_header,
                 auth_header,
                 target_headers,
-            )?;
+            )
+            .map_err(|m| route_err("lookup.correlation_header", "invalid_header", m))?;
             if let Some(idem) = &self.idempotency_key_header
                 && lk.correlation_header.eq_ignore_ascii_case(idem)
             {
-                return Err(
+                return Err(route_err(
+                    "lookup.correlation_header",
+                    "header_collision",
                     "lookup.correlation_header must be distinct from idempotency_key_header".into(),
-                );
+                ));
             }
             if !lk.match_attempt_ref_pointer.starts_with('/')
                 || !lk.acceptance_id_pointer.starts_with('/')
             {
-                return Err("lookup JSON pointers must start with '/'".into());
+                return Err(route_err(
+                    "lookup",
+                    "invalid_json_pointer",
+                    "lookup JSON pointers must start with '/'".into(),
+                ));
             }
             if let Some(rptr) = &lk.receipt_pointer
                 && !rptr.starts_with('/')
             {
-                return Err("lookup.receipt_pointer must start with '/'".into());
+                return Err(route_err(
+                    "lookup.receipt_pointer",
+                    "invalid_json_pointer",
+                    "lookup.receipt_pointer must start with '/'".into(),
+                ));
             }
             if lk.max_lookups == 0 || lk.max_lookups > 10 {
-                return Err("lookup.max_lookups must be in 1..=10".into());
+                return Err(route_err(
+                    "lookup.max_lookups",
+                    "invalid_max_lookups",
+                    "lookup.max_lookups must be in 1..=10".into(),
+                ));
             }
         }
         if let Some(ex) = &self.example {
-            match self.kind {
-                RouteKind::Read => {
-                    self.resolve_request(ex.as_bytes())
-                        .map_err(|e| format!("invalid route example JSON: {e}"))?;
-                }
-                RouteKind::Mutation => {
-                    self.prepare_request(
-                        "example_check",
+            let resolved = self.resolve_request_typed(ex.as_bytes()).map_err(|e| {
+                route_err(
+                    "example",
+                    "invalid_example",
+                    format!("invalid route example JSON: {e}"),
+                )
+            })?;
+            if self.kind == RouteKind::Mutation {
+                self.render_work_key_template(&resolved).map_err(|e| {
+                    route_err(
                         "example",
-                        &BTreeMap::new(),
-                        ex.as_bytes(),
+                        "invalid_example",
+                        format!("invalid route example for work_key_template: {e}"),
                     )
-                    .map_err(|e| format!("invalid route example JSON: {e}"))?;
-                }
+                })?;
+                self.prepare_from_resolved(
+                    "example_check",
+                    "example",
+                    &BTreeMap::new(),
+                    resolved,
+                    None,
+                )
+                .map_err(|e| {
+                    route_err(
+                        "example",
+                        "invalid_example",
+                        format!("invalid route example JSON: {e}"),
+                    )
+                })?;
             }
         }
         Ok(())
+    }
+
+    fn validate_work_key_template_static(
+        &self,
+        route_name: &str,
+        tpl: &str,
+    ) -> Result<(), ConfigError> {
+        let field = format!("routes.{route_name}.work_key_template");
+        let parts = parse_work_key_template_parts(&field, tpl)?;
+        let mut seen = BTreeSet::new();
+        let mut max_bytes: usize = 0;
+
+        for part in &parts {
+            match part {
+                TemplatePart::Literal(lit) => {
+                    max_bytes = max_bytes.saturating_add(lit.len());
+                }
+                TemplatePart::Placeholder { name, terminator } => {
+                    if !seen.insert(name.as_str()) {
+                        return Err(ConfigError::new(
+                            &field,
+                            "duplicate_placeholder",
+                            format!(
+                                "route '{route_name}': duplicate placeholder '{{{name}}}' in work_key_template"
+                            ),
+                        ));
+                    }
+                    let in_path = self.path_params.get(name);
+                    let in_query = self
+                        .query_required
+                        .iter()
+                        .any(|q| q == name)
+                        .then(|| self.query_params.get(name))
+                        .flatten();
+                    let in_body = self
+                        .body_required()
+                        .iter()
+                        .any(|b| b == name)
+                        .then(|| self.body_bounds.get(name))
+                        .flatten();
+                    let hits = usize::from(in_path.is_some())
+                        + usize::from(in_query.is_some())
+                        + usize::from(in_body.is_some());
+                    if hits > 1 {
+                        return Err(ConfigError::new(
+                            &field,
+                            "ambiguous_placeholder",
+                            format!(
+                                "route '{route_name}': placeholder '{{{name}}}' matches multiple namespaces"
+                            ),
+                        ));
+                    }
+                    if hits == 0 {
+                        let (reason, detail) = if self.static_query.contains_key(name)
+                            || self
+                                .static_body
+                                .as_ref()
+                                .is_some_and(|sb| sb.contains_key(name))
+                        {
+                            (
+                                "static_placeholder",
+                                format!("placeholder '{{{name}}}' cannot reference a static field"),
+                            )
+                        } else if self.query_params.contains_key(name)
+                            || (self.body_allowed().iter().any(|b| b == name)
+                                && !self.body_required().iter().any(|b| b == name))
+                        {
+                            (
+                                "optional_placeholder",
+                                format!("placeholder '{{{name}}}' must be a required parameter"),
+                            )
+                        } else if self.body_required().iter().any(|b| b == name) {
+                            (
+                                "unbounded_placeholder",
+                                format!(
+                                    "placeholder '{{{name}}}' must have an explicit finite scalar bound in body_bounds"
+                                ),
+                            )
+                        } else {
+                            (
+                                "unknown_placeholder",
+                                format!("unknown placeholder '{{{name}}}' in work_key_template"),
+                            )
+                        };
+                        return Err(ConfigError::new(
+                            &field,
+                            reason,
+                            format!("route '{route_name}': {detail}"),
+                        ));
+                    }
+
+                    let p_max = if let Some(ptype) = in_path {
+                        match ptype {
+                            PathParamType::PositiveInteger => 20,
+                            PathParamType::SafeSegment | PathParamType::WorkflowFilename => 128,
+                        }
+                    } else if let Some(qrule) = in_query {
+                        match qrule {
+                            QueryRule::Type(QueryType::PositiveInteger) => 20,
+                            QueryRule::Type(QueryType::Boolean) => 5,
+                            QueryRule::Type(QueryType::SafeSegment) => 128,
+                            QueryRule::Enum(r) => {
+                                let mut longest = 0usize;
+                                for c in &r.choices {
+                                    if c.is_empty() {
+                                        return Err(ConfigError::new(
+                                            &field,
+                                            "invalid_enum_for_template",
+                                            format!(
+                                                "route '{route_name}': query enum '{name}' contains empty choice incompatible with work_key_template"
+                                            ),
+                                        ));
+                                    }
+                                    if let Some(t) = terminator
+                                        && c.as_bytes().contains(t)
+                                    {
+                                        return Err(ConfigError::new(
+                                            &field,
+                                            "terminator_in_enum",
+                                            format!(
+                                                "route '{route_name}': query enum '{name}' contains placeholder terminator"
+                                            ),
+                                        ));
+                                    }
+                                    longest = longest.max(c.len());
+                                }
+                                longest
+                            }
+                        }
+                    } else if let Some(bound) = in_body {
+                        let Some(kind) = bound.scalar_kind() else {
+                            return Err(ConfigError::new(
+                                &field,
+                                "unbounded_placeholder",
+                                format!(
+                                    "route '{route_name}': placeholder '{{{name}}}' lacks a valid scalar bound"
+                                ),
+                            ));
+                        };
+                        if let Some(vals) = &bound.enum_values {
+                            for v in vals {
+                                let rendered = v.render_template_str();
+                                if rendered.is_empty()
+                                    || rendered.bytes().any(|b| b < 0x20 || b == 0x7f)
+                                {
+                                    return Err(ConfigError::new(
+                                        &field,
+                                        "invalid_enum_for_template",
+                                        format!(
+                                            "route '{route_name}': body_bounds enum '{name}' contains empty or control-char value incompatible with work_key_template"
+                                        ),
+                                    ));
+                                }
+                                if let Some(t) = terminator
+                                    && rendered.as_bytes().contains(t)
+                                {
+                                    return Err(ConfigError::new(
+                                        &field,
+                                        "terminator_in_enum",
+                                        format!(
+                                            "route '{route_name}': body_bounds enum '{name}' contains placeholder terminator"
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else if kind == BoundScalarKindCore::Integer
+                            && *terminator == Some(b'-')
+                            && bound.min_int.is_none_or(|lo| lo < 0)
+                        {
+                            return Err(ConfigError::new(
+                                &field,
+                                "terminator_conflicts_with_negative_int",
+                                format!(
+                                    "route '{route_name}': integer placeholder '{{{name}}}' with '-' terminator requires min_int >= 0"
+                                ),
+                            ));
+                        }
+                        match kind {
+                            BoundScalarKindCore::Integer => 20,
+                            BoundScalarKindCore::Boolean => 5,
+                            BoundScalarKindCore::String => {
+                                if let Some(mb) = bound.max_bytes {
+                                    mb
+                                } else {
+                                    bound
+                                        .enum_values
+                                        .as_ref()
+                                        .map(|vals| {
+                                            vals.iter()
+                                                .map(|v| v.render_template_str().len())
+                                                .max()
+                                                .unwrap_or(0)
+                                        })
+                                        .unwrap_or(0)
+                                }
+                            }
+                        }
+                    } else {
+                        unreachable!()
+                    };
+                    max_bytes = max_bytes.saturating_add(p_max);
+                }
+            }
+        }
+
+        if max_bytes > MAX_WORK_KEY_BYTES {
+            return Err(ConfigError::new(
+                &field,
+                "work_key_template_too_long",
+                format!(
+                    "route '{route_name}': work_key_template conservative max rendered length ({max_bytes} bytes) exceeds {MAX_WORK_KEY_BYTES}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn compile_work_key_template(&self) -> Result<Option<Vec<TemplatePart>>, String> {
+        let Some(ref tpl) = self.work_key_template else {
+            return Ok(None);
+        };
+        parse_work_key_template_parts("work_key_template", tpl)
+            .map(Some)
+            .map_err(|e| e.message)
+    }
+
+    pub fn compile_static_body(&self) -> Result<Option<Map<String, Value>>, String> {
+        let Some(ref sb) = self.static_body else {
+            return Ok(None);
+        };
+        match toml_value_to_json(&toml::Value::Table(sb.clone()))? {
+            Value::Object(obj) => Ok(Some(obj)),
+            _ => Err("static_body must be a JSON object".into()),
+        }
+    }
+
+    pub(crate) fn render_work_key_parts(
+        parts: &[TemplatePart],
+        resolved: &ResolvedRequest,
+    ) -> Result<String, ResolveError> {
+        let mut rendered = String::new();
+        for part in parts {
+            match part {
+                TemplatePart::Literal(lit) => rendered.push_str(lit),
+                TemplatePart::Placeholder { name, terminator } => {
+                    let Some(val) = resolved.template_values.get(name) else {
+                        return Err(ResolveError::WorkKeyInvalidValue(format!(
+                            "missing validated value for work_key_template placeholder '{name}'"
+                        )));
+                    };
+                    if !is_valid_template_value_bytes(val.as_bytes(), *terminator) {
+                        return Err(ResolveError::WorkKeyInvalidValue(format!(
+                            "parameter '{name}' value is invalid for work_key_template (empty, control char, or contains terminator)"
+                        )));
+                    }
+                    rendered.push_str(val);
+                }
+            }
+        }
+        if rendered.is_empty() || rendered.len() > MAX_WORK_KEY_BYTES {
+            return Err(ResolveError::WorkKeyInvalidValue(format!(
+                "rendered work_key_template length {} out of bounds (1..={MAX_WORK_KEY_BYTES})",
+                rendered.len()
+            )));
+        }
+        Ok(rendered)
+    }
+
+    pub fn render_work_key_template(
+        &self,
+        resolved: &ResolvedRequest,
+    ) -> Result<Option<String>, ResolveError> {
+        let Some(ref tpl) = self.work_key_template else {
+            return Ok(None);
+        };
+        let parts = parse_work_key_template_parts("work_key_template", tpl)
+            .map_err(|e| ResolveError::WorkKeyInvalidValue(e.message))?;
+        Self::render_work_key_parts(&parts, resolved).map(Some)
+    }
+
+    pub(crate) fn validate_work_key_compiled(
+        &self,
+        route_name: &str,
+        work_key: &str,
+        resolved: &ResolvedRequest,
+        compiled_parts: Option<&[TemplatePart]>,
+    ) -> Result<WorkKeyValidation, ResolveError> {
+        let expected = match compiled_parts {
+            Some(parts) => Some(Self::render_work_key_parts(parts, resolved)?),
+            None => self.render_work_key_template(resolved)?,
+        };
+        match expected {
+            None => Ok(WorkKeyValidation::NotConfigured),
+            Some(expected) => {
+                if expected == work_key {
+                    Ok(WorkKeyValidation::Matched)
+                } else {
+                    Err(ResolveError::WorkKeyMismatch {
+                        route: route_name.to_owned(),
+                    })
+                }
+            }
+        }
+    }
+
+    pub fn validate_work_key(
+        &self,
+        route_name: &str,
+        work_key: &str,
+        resolved: &ResolvedRequest,
+    ) -> Result<WorkKeyValidation, ResolveError> {
+        self.validate_work_key_compiled(route_name, work_key, resolved, None)
+    }
+
+    pub fn evaluate_approval(
+        &self,
+        resolved: &ResolvedRequest,
+    ) -> Result<Option<(u64, Option<FieldThreshold>)>, ResolveError> {
+        let Some(ref app) = self.approval else {
+            return Ok(None);
+        };
+        let (above_val, field_val) = match &app.above {
+            None => (None, None),
+            Some(thresh) => {
+                let v = resolved
+                    .body
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&thresh.field))
+                    .and_then(strict_i64);
+                (Some(thresh.value), v)
+            }
+        };
+        match evaluate_approval_requirement_core(true, above_val, field_val) {
+            ApprovalRequirementCore::NotRequired => Ok(None),
+            ApprovalRequirementCore::RequiredUnconditional => Ok(Some((app.ttl_secs, None))),
+            ApprovalRequirementCore::RequiredThreshold => {
+                Ok(Some((app.ttl_secs, app.above.clone())))
+            }
+            ApprovalRequirementCore::MissingThresholdValue => {
+                Err(ResolveError::BodyBoundViolation(
+                    "missing or invalid integer value for approval.above threshold field".into(),
+                ))
+            }
+        }
     }
 
     pub fn parsed_example(&self) -> Option<Value> {
@@ -904,55 +2250,91 @@ impl RouteConfig {
     }
 
     pub fn resolve_request(&self, raw_params_json: &[u8]) -> Result<ResolvedRequest, String> {
-        let parsed = decode_strict_object(raw_params_json, None)
-            .map_err(|e| format!("invalid request JSON: {e}"))?;
+        self.resolve_request_typed(raw_params_json)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn resolve_request_typed(
+        &self,
+        raw_params_json: &[u8],
+    ) -> Result<ResolvedRequest, ResolveError> {
+        let (parsed, canonical_params, params_digest) =
+            canonicalize_params_and_digest(raw_params_json)
+                .map_err(ResolveError::InvalidRequest)?;
+        self.resolve_parsed_request(parsed, canonical_params, params_digest, None, None)
+    }
+
+    pub fn resolve_parsed_request(
+        &self,
+        parsed: Value,
+        canonical_params: String,
+        params_digest: String,
+        precompiled_static_body: Option<&Map<String, Value>>,
+        precompiled_allowed: Option<&HashSet<String>>,
+    ) -> Result<ResolvedRequest, ResolveError> {
         let Value::Object(mut obj) = parsed else {
-            return Err("request parameters must be a JSON object".into());
+            return Err(ResolveError::InvalidRequest(
+                "request parameters must be a JSON object".into(),
+            ));
         };
 
         let body_allowed = self.body_allowed();
-        let allowed_set: BTreeSet<&str> = body_allowed.iter().map(String::as_str).collect();
+        let fallback_allowed: Option<BTreeSet<&str>> = precompiled_allowed
+            .is_none()
+            .then(|| body_allowed.iter().map(String::as_str).collect());
         for key in obj.keys() {
+            let is_body_allowed = match precompiled_allowed {
+                Some(set) => set.contains(key.as_str()),
+                None => fallback_allowed
+                    .as_ref()
+                    .is_some_and(|set| set.contains(key.as_str())),
+            };
             if !self.path_params.contains_key(key)
                 && !self.query_params.contains_key(key)
-                && !allowed_set.contains(key.as_str())
+                && !is_body_allowed
             {
-                return Err(format!(
+                return Err(ResolveError::InvalidRequest(format!(
                     "undeclared parameter '{key}'; check route parameters with `spent capabilities`"
-                ));
+                )));
             }
         }
 
+        let mut template_values: BTreeMap<String, String> = BTreeMap::new();
         let mut resolved_path = self.path.clone();
         for (pname, ptype) in &self.path_params {
-            let val = obj
-                .remove(pname)
-                .ok_or_else(|| format!("missing required path parameter '{pname}'"))?;
-            let formatted = validate_path_param(pname, &val, *ptype)?;
+            let val = obj.remove(pname).ok_or_else(|| {
+                ResolveError::InvalidRequest(format!("missing required path parameter '{pname}'"))
+            })?;
+            let formatted =
+                validate_path_param(pname, &val, *ptype).map_err(ResolveError::InvalidRequest)?;
+            template_values.insert(pname.clone(), formatted.clone());
             resolved_path = resolved_path.replace(&format!("{{{pname}}}"), &formatted);
         }
 
         for req in &self.query_required {
             if !obj.contains_key(req) {
-                return Err(format!("missing required query parameter '{req}'"));
+                return Err(ResolveError::InvalidRequest(format!(
+                    "missing required query parameter '{req}'"
+                )));
             }
         }
         let mut query_values: BTreeMap<&str, String> = BTreeMap::new();
         for (qname, qrule) in &self.query_params {
             if let Some(val) = obj.remove(qname) {
-                let formatted = validate_query_param(qname, &val, qrule)?;
+                let formatted = validate_query_param(qname, &val, qrule)
+                    .map_err(ResolveError::InvalidRequest)?;
+                template_values.insert(qname.clone(), formatted.clone());
                 query_values.insert(qname.as_str(), formatted);
             }
         }
         for (qname, qval) in &self.static_query {
             if query_values.insert(qname.as_str(), qval.clone()).is_some() {
-                return Err(format!(
+                return Err(ResolveError::InvalidRequest(format!(
                     "caller attempted to override static query parameter '{qname}'"
-                ));
+                )));
             }
         }
-        let has_public_query = !query_values.is_empty();
-        if has_public_query {
+        if !query_values.is_empty() {
             let refs: BTreeMap<&str, &str> =
                 query_values.iter().map(|(k, v)| (*k, v.as_str())).collect();
             append_canonical_query(&mut resolved_path, &refs);
@@ -962,36 +2344,53 @@ impl RouteConfig {
         let (body, wire_body) = match encoding {
             BodyEncoding::None => {
                 if !obj.is_empty() {
-                    return Err("bodyless route does not accept body parameters".into());
+                    return Err(ResolveError::InvalidRequest(
+                        "bodyless route does not accept body parameters".into(),
+                    ));
                 }
                 (None, None)
             }
             BodyEncoding::Json | BodyEncoding::FormUrlencoded => {
                 for req in self.body_required() {
                     if !obj.contains_key(req) {
-                        return Err(format!("missing required body field '{req}'"));
+                        return Err(ResolveError::InvalidRequest(format!(
+                            "missing required body field '{req}'"
+                        )));
                     }
                 }
                 let mut body_map = Map::new();
                 for key in body_allowed {
                     if let Some(v) = obj.remove(key) {
+                        if let Some(bound) = self.body_bounds.get(key) {
+                            let rendered = bound.validate_runtime_value(key, &v)?;
+                            template_values.insert(key.clone(), rendered);
+                        }
                         body_map.insert(key.clone(), v);
                     }
                 }
-                if let Some(sb) = &self.static_body {
-                    let static_json = toml_value_to_json(&toml::Value::Table(sb.clone()))?;
+                if let Some(static_obj) = precompiled_static_body {
+                    for (k, sv) in static_obj {
+                        if body_map.insert(k.clone(), sv.clone()).is_some() {
+                            return Err(ResolveError::InvalidRequest(format!(
+                                "caller attempted to override protected static field '{k}'"
+                            )));
+                        }
+                    }
+                } else if let Some(sb) = &self.static_body {
+                    let static_json = toml_value_to_json(&toml::Value::Table(sb.clone()))
+                        .map_err(ResolveError::InvalidRequest)?;
                     if let Value::Object(static_obj) = static_json {
                         for (k, sv) in static_obj {
                             if body_map.insert(k.clone(), sv).is_some() {
-                                return Err(format!(
+                                return Err(ResolveError::InvalidRequest(format!(
                                     "caller attempted to override protected static field '{k}'"
-                                ));
+                                )));
                             }
                         }
                     }
                 }
                 let wire_body = if encoding == BodyEncoding::FormUrlencoded {
-                    Some(encode_form(&body_map)?)
+                    Some(encode_form(&body_map).map_err(ResolveError::InvalidRequest)?)
                 } else {
                     None
                 };
@@ -1002,10 +2401,12 @@ impl RouteConfig {
         Ok(ResolvedRequest {
             method: self.method.clone(),
             resolved_path,
-            has_public_query,
             body,
             wire_body,
             encoding,
+            canonical_params,
+            params_digest,
+            template_values,
         })
     }
 
@@ -1019,7 +2420,7 @@ impl RouteConfig {
 
     pub fn prepare_from_resolved(
         &self,
-        route_name: &str,
+        route: &str,
         binding_fp: &str,
         target_headers: &BTreeMap<String, String>,
         resolved: ResolvedRequest,
@@ -1029,7 +2430,7 @@ impl RouteConfig {
 
         let mut intent_obj = Map::new();
         intent_obj.insert("binding_fp".into(), Value::String(binding_fp.to_owned()));
-        intent_obj.insert("route".into(), Value::String(route_name.to_owned()));
+        intent_obj.insert("route".into(), Value::String(route.to_owned()));
         intent_obj.insert("method".into(), Value::String(resolved.method.clone()));
         intent_obj.insert("path".into(), Value::String(resolved.resolved_path.clone()));
         let mut hdrs = Map::new();
@@ -1037,23 +2438,15 @@ impl RouteConfig {
             hdrs.insert(k.to_ascii_lowercase(), Value::String(v.clone()));
         }
         intent_obj.insert("headers".into(), Value::Object(hdrs));
-
-        let use_v2 = resolved.has_public_query || resolved.encoding != BodyEncoding::Json;
-        if use_v2 {
-            intent_obj.insert(
-                "body_encoding".into(),
-                serde_json::to_value(resolved.encoding)
-                    .map_err(|e| format!("body_encoding encode: {e}"))?,
-            );
-        }
+        intent_obj.insert(
+            "body_encoding".into(),
+            serde_json::to_value(resolved.encoding)
+                .map_err(|e| format!("body_encoding encode: {e}"))?,
+        );
         intent_obj.insert("body".into(), resolved.body.unwrap_or(Value::Null));
 
         let canonical_intent = canonical_json(&Value::Object(intent_obj));
-        let intent_digest = if use_v2 {
-            sha256_hex_parts(&[b"spent-intent-v2\0", canonical_intent.as_bytes()])
-        } else {
-            sha256_hex(canonical_intent.as_bytes())
-        };
+        let intent_digest = sha256_hex_parts(&[b"spent.intent.v1\0", canonical_intent.as_bytes()]);
         let route_snapshot_json = match snapshot_json {
             Some(s) => s.to_owned(),
             None => {
@@ -1062,13 +2455,14 @@ impl RouteConfig {
         };
 
         Ok(PreparedRequest {
-            route_name: route_name.to_owned(),
+            route: route.to_owned(),
             method: resolved.method,
             resolved_path: resolved.resolved_path,
             canonical_body,
             wire_body: resolved.wire_body,
             encoding: resolved.encoding,
             intent_digest,
+            params_digest: resolved.params_digest,
             route_snapshot_json,
         })
     }
@@ -1474,9 +2868,23 @@ fn validate_form_keys(keys: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn derive_idempotency_key(authority_uuid: &str, work_id: &str, intent_revision: u32) -> String {
-    let input = format!("spent-idem-v1:{authority_uuid}:{work_id}:{intent_revision}");
-    let hex = sha256_hex(input.as_bytes());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdempotencyKeyInput<'a> {
+    pub authority_uuid: &'a str,
+    pub work_id: &'a str,
+    pub revision: u32,
+}
+
+pub fn derive_idempotency_key(input: IdempotencyKeyInput<'_>) -> String {
+    let rev_str = input.revision.to_string();
+    let hex = sha256_hex_parts(&[
+        b"spent.idempotency.v1\0",
+        input.authority_uuid.as_bytes(),
+        b"\0",
+        input.work_id.as_bytes(),
+        b"\0",
+        rev_str.as_bytes(),
+    ]);
     format!("spent-{}", &hex[..32])
 }
 
@@ -1535,6 +2943,147 @@ fn extract_placeholders(path: &str) -> Result<Vec<String>, String> {
         return Err(format!("unmatched '}}' in {path}"));
     }
     Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TemplatePart {
+    Literal(String),
+    Placeholder {
+        name: String,
+        terminator: Option<u8>,
+    },
+}
+
+fn parse_work_key_template_parts(field: &str, tpl: &str) -> Result<Vec<TemplatePart>, ConfigError> {
+    if tpl.is_empty() {
+        return Err(ConfigError::new(
+            field,
+            "empty_work_key_template",
+            "work_key_template must not be empty",
+        ));
+    }
+    let bytes = tpl.as_bytes();
+    let mut parts: Vec<TemplatePart> = Vec::new();
+    let mut lit_start = 0usize;
+    let mut i = 0usize;
+    let mut placeholder_count = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'}' => {
+                return Err(ConfigError::new(
+                    field,
+                    "unbalanced_braces",
+                    "work_key_template contains unmatched '}'",
+                ));
+            }
+            b'{' => {
+                let lit = &tpl[lit_start..i];
+                if !lit.is_empty() {
+                    if lit.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err(ConfigError::new(
+                            field,
+                            "invalid_template_literal",
+                            "work_key_template literal contains forbidden control characters",
+                        ));
+                    }
+                    parts.push(TemplatePart::Literal(lit.to_owned()));
+                } else if matches!(parts.last(), Some(TemplatePart::Placeholder { .. })) {
+                    return Err(ConfigError::new(
+                        field,
+                        "adjacent_placeholders",
+                        "work_key_template placeholders must be separated by a literal terminator",
+                    ));
+                }
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'}' {
+                    if bytes[j] == b'{' {
+                        return Err(ConfigError::new(
+                            field,
+                            "nested_or_unbalanced_braces",
+                            "work_key_template contains nested or unclosed '{'",
+                        ));
+                    }
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return Err(ConfigError::new(
+                        field,
+                        "unbalanced_braces",
+                        "work_key_template contains unclosed '{'",
+                    ));
+                }
+                let name = &tpl[i + 1..j];
+                if name.is_empty() {
+                    return Err(ConfigError::new(
+                        field,
+                        "empty_placeholder",
+                        "work_key_template contains empty placeholder '{}'",
+                    ));
+                }
+                parts.push(TemplatePart::Placeholder {
+                    name: name.to_owned(),
+                    terminator: None,
+                });
+                placeholder_count += 1;
+                i = j + 1;
+                lit_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if lit_start < tpl.len() {
+        let lit = &tpl[lit_start..];
+        if lit.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(ConfigError::new(
+                field,
+                "invalid_template_literal",
+                "work_key_template literal contains forbidden control characters",
+            ));
+        }
+        parts.push(TemplatePart::Literal(lit.to_owned()));
+    }
+    if placeholder_count == 0 {
+        return Err(ConfigError::new(
+            field,
+            "no_placeholders",
+            "work_key_template must contain at least one placeholder",
+        ));
+    }
+
+    for idx in 0..parts.len() {
+        if !matches!(parts[idx], TemplatePart::Placeholder { .. }) {
+            continue;
+        }
+        let next_first = if idx + 1 < parts.len() {
+            match &parts[idx + 1] {
+                TemplatePart::Literal(lit) => lit.as_bytes().first().copied(),
+                TemplatePart::Placeholder { .. } => {
+                    return Err(ConfigError::new(
+                        field,
+                        "adjacent_placeholders",
+                        "work_key_template placeholders must be separated by a literal terminator",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        if let TemplatePart::Placeholder { terminator, .. } = &mut parts[idx]
+            && let Some(first_byte) = next_first
+        {
+            if !is_template_terminator_byte(first_byte) {
+                return Err(ConfigError::new(
+                    field,
+                    "invalid_placeholder_terminator",
+                    "non-final work_key_template placeholder must be followed by an ASCII punctuation terminator",
+                ));
+            }
+            *terminator = Some(first_byte);
+        }
+    }
+
+    Ok(parts)
 }
 
 fn validate_safe_segment_str(label: &str, name: &str, value: &Value) -> Result<String, String> {
@@ -1694,6 +3243,35 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rec.1, "\"abc123\"");
+        assert!(!cfg.has_approval_routes());
+        assert!(cfg.target.operator_uid.is_none());
+        assert_eq!(cfg.admissions_limit(), Some(100));
+        let merge_res = merge
+            .resolve_request_typed(merge.example.as_deref().unwrap().as_bytes())
+            .unwrap();
+        assert_eq!(
+            merge
+                .render_work_key_template(&merge_res)
+                .unwrap()
+                .as_deref(),
+            Some("github:OWNER/REPO:pr:12:merge:0123456789abcdef0123456789abcdef01234567")
+        );
+
+        let uncommented = GITHUB_EXAMPLE
+            .replace(
+                "# operator_uid = <numeric_uid_of_approving_operator>",
+                "operator_uid = 1000",
+            )
+            .replace("# [routes.merge_pr.approval]", "[routes.merge_pr.approval]")
+            .replace(
+                "# [routes.dispatch_workflow.approval]",
+                "[routes.dispatch_workflow.approval]",
+            )
+            .replace("# ttl_secs = 900", "ttl_secs = 900");
+        let cfg_app = TargetConfig::parse_str(&uncommented).unwrap();
+        assert!(cfg_app.has_approval_routes());
+        assert!(cfg_app.routes["merge_pr"].approval.is_some());
+        assert!(cfg_app.routes["dispatch_workflow"].approval.is_some());
     }
 
     #[test]
@@ -1724,11 +3302,36 @@ mod tests {
 
     #[test]
     fn idempotency_key_changes_with_intent_revision() {
-        let k0 = derive_idempotency_key("auth-1", "w-1", 0);
-        let k0_repeat = derive_idempotency_key("auth-1", "w-1", 0);
-        let k1 = derive_idempotency_key("auth-1", "w-1", 1);
+        let k0 = derive_idempotency_key(IdempotencyKeyInput {
+            authority_uuid: "auth-1",
+            work_id: "w-1",
+            revision: 0,
+        });
+        let k0_repeat = derive_idempotency_key(IdempotencyKeyInput {
+            authority_uuid: "auth-1",
+            work_id: "w-1",
+            revision: 0,
+        });
+        let k1 = derive_idempotency_key(IdempotencyKeyInput {
+            authority_uuid: "auth-1",
+            work_id: "w-1",
+            revision: 1,
+        });
         assert_eq!(k0, k0_repeat);
         assert_ne!(k0, k1);
+
+        let golden_rev0 = derive_idempotency_key(IdempotencyKeyInput {
+            authority_uuid: "00000000-0000-4000-8000-000000000001",
+            work_id: "wrk-00000000-0000-4000-8000-000000000002",
+            revision: 0,
+        });
+        let golden_rev1 = derive_idempotency_key(IdempotencyKeyInput {
+            authority_uuid: "00000000-0000-4000-8000-000000000001",
+            work_id: "wrk-00000000-0000-4000-8000-000000000002",
+            revision: 1,
+        });
+        assert_eq!(golden_rev0, "spent-cd4f0d2b019717da5a299b111b1e68a9");
+        assert_eq!(golden_rev1, "spent-63eda1cd0a3fd25e9e8c5b4509bec332");
     }
 
     #[test]
@@ -1741,32 +3344,36 @@ mod tests {
             "https://api.example.com#frag",
             "http://api.example.com",
         ] {
-            let toml = format!("schema = 1\n[target]\norigin = \"{bad_origin}\"\n{base_route}");
+            let toml = format!("[target]\norigin = \"{bad_origin}\"\n{base_route}");
             assert!(
                 TargetConfig::parse_str(&toml).is_err(),
                 "expected origin rejected: {bad_origin}"
             );
         }
 
+        let old_schema =
+            format!("schema = 1\n[target]\norigin = \"https://api.example.com\"\n{base_route}");
+        assert!(TargetConfig::parse_str(&old_schema).is_err());
+
         let both_creds = format!(
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\ncredential_file = \"a\"\nsystemd_credential = \"b\"\n{base_route}"
+            "[target]\norigin = \"https://api.example.com\"\n[target.auth]\ncredential_file = \"a\"\nsystemd_credential = \"b\"\n{base_route}"
         );
         assert!(TargetConfig::parse_str(&both_creds).is_err());
 
         let header_collision = format!(
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nheader = \"X-Api-Key\"\n[target.headers]\nx-api-key = \"static\"\n{base_route}"
+            "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nheader = \"X-Api-Key\"\n[target.headers]\nx-api-key = \"static\"\n{base_route}"
         );
         assert!(TargetConfig::parse_str(&header_collision).is_err());
 
         let bad_id_path = format!(
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\nidentity_path = \"/user?foo=bar\"\nidentity_pointer = \"/id\"\n{base_route}"
+            "[target]\norigin = \"https://api.example.com\"\nidentity_path = \"/user?foo=bar\"\nidentity_pointer = \"/id\"\n{base_route}"
         );
         assert!(TargetConfig::parse_str(&bad_id_path).is_err());
 
-        let read_with_body = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ok\"\nbody_allowed = [\"x\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n";
+        let read_with_body = "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ok\"\nbody_allowed = [\"x\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n";
         assert!(TargetConfig::parse_str(read_with_body).is_err());
 
-        let bad_example = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_required = [\"title\"]\nbody_allowed = [\"title\"]\nsuccess_statuses = [201]\nresponse = \"json\"\nexample = '{\"wrong\":1}'\n";
+        let bad_example = "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_required = [\"title\"]\nbody_allowed = [\"title\"]\nsuccess_statuses = [201]\nresponse = \"json\"\nexample = '{\"wrong\":1}'\n";
         assert!(TargetConfig::parse_str(bad_example).is_err());
 
         let cfg = TargetConfig::parse_str(GITHUB_EXAMPLE).unwrap();
@@ -1782,22 +3389,22 @@ mod tests {
         assert_eq!(err, "response assertion failed at /merged");
         assert!(!err.contains("SECRET_ECHO_VALUE"));
 
-        let dup_placeholder = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/items/{a}/{a}\"\npath_params = { a = \"positive_integer\", b = \"positive_integer\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n";
+        let dup_placeholder = "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/items/{a}/{a}\"\npath_params = { a = \"positive_integer\", b = \"positive_integer\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n";
         assert!(TargetConfig::parse_str(dup_placeholder).is_err());
 
-        let dup_same_placeholder = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/items/{a}/{a}\"\npath_params = { a = \"positive_integer\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n";
+        let dup_same_placeholder = "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/items/{a}/{a}\"\npath_params = { a = \"positive_integer\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n";
         assert!(TargetConfig::parse_str(dup_same_placeholder).is_err());
 
         let dup_ci_header = format!(
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.headers]\nAccept = \"a\"\naccept = \"b\"\n{base_route}"
+            "[target]\norigin = \"https://api.example.com\"\n[target.headers]\nAccept = \"a\"\naccept = \"b\"\n{base_route}"
         );
         assert!(TargetConfig::parse_str(&dup_ci_header).is_err());
     }
 
     #[test]
-    fn golden_v1_digests_and_v2_digest_distinctions() {
+    fn unified_v1_intent_params_and_policy_digests_are_deterministic() {
         let cfg = TargetConfig::parse_str(GITHUB_EXAMPLE).unwrap();
-        let p_issue = cfg.routes["create_issue"]
+        let p_issue_a = cfg.routes["create_issue"]
             .prepare_request(
                 "create_issue",
                 "bfp",
@@ -1805,83 +3412,20 @@ mod tests {
                 br#"{"body":"Created via spent","title":"Release checklist"}"#,
             )
             .unwrap();
-        assert_eq!(
-            p_issue.intent_digest,
-            "b797ae596c248f27669677381da26a20b43801b99e55018ec3d3ea4475ffb6f9"
-        );
-
-        let p_merge = cfg.routes["merge_pr"]
-            .prepare_request(
-                "merge_pr",
-                "bfp",
-                &cfg.target.headers,
-                br#"{"sha":"abc123","number":12}"#,
-            )
-            .unwrap();
-        assert_eq!(
-            p_merge.intent_digest,
-            "d3f6978ef7d5273491a658704f58e107e92c95900a8e903d0f357639012a7d16"
-        );
-
-        let p_dispatch = cfg.routes["dispatch_workflow"]
-            .prepare_request(
-                "dispatch_workflow",
-                "bfp",
-                &cfg.target.headers,
-                br#"{"workflow_id":123456,"ref":"main"}"#,
-            )
-            .unwrap();
-        assert_eq!(
-            p_dispatch.intent_digest,
-            "9ab857afa1b753af66de8ac3b94da00fcef1133942bafc43b77e1713faace1ad"
-        );
-
-        let explicit_json_with_opt_query = r#"
-schema = 1
-[target]
-origin = "https://api.github.com"
-[target.headers]
-Accept = "application/vnd.github+json"
-User-Agent = "spent"
-X-GitHub-Api-Version = "2022-11-28"
-[routes.create_issue]
-kind = "mutation"
-method = "POST"
-path = "/repos/OWNER/REPO/issues"
-body_encoding = "json"
-query_params = { dry_run = "boolean" }
-body_required = ["title"]
-body_allowed = ["title", "body"]
-success_statuses = [201]
-response = "json"
-"#;
-        let cfg_opt = TargetConfig::parse_str(explicit_json_with_opt_query).unwrap();
-        let p_unused_q = cfg_opt.routes["create_issue"]
+        let p_issue_b = cfg.routes["create_issue"]
             .prepare_request(
                 "create_issue",
                 "bfp",
-                &cfg_opt.target.headers,
+                &cfg.target.headers,
                 br#"{"title":"Release checklist","body":"Created via spent"}"#,
             )
             .unwrap();
-        assert_eq!(p_unused_q.intent_digest, p_issue.intent_digest);
-
-        let p_with_q = cfg_opt.routes["create_issue"]
-            .prepare_request(
-                "create_issue",
-                "bfp",
-                &cfg_opt.target.headers,
-                br#"{"title":"Release checklist","body":"Created via spent","dry_run":true}"#,
-            )
-            .unwrap();
-        assert_eq!(
-            p_with_q.resolved_path,
-            "/repos/OWNER/REPO/issues?dry_run=true"
-        );
-        assert_ne!(p_with_q.intent_digest, p_issue.intent_digest);
+        assert_eq!(p_issue_a.intent_digest, p_issue_b.intent_digest);
+        assert_eq!(p_issue_a.params_digest, p_issue_b.params_digest);
+        assert_eq!(p_issue_a.intent_digest.len(), 64);
+        assert_eq!(p_issue_a.params_digest.len(), 64);
 
         let empty_json_vs_none = r#"
-schema = 1
 [target]
 origin = "https://api.example.com"
 [routes.m_json]
@@ -1916,12 +3460,23 @@ response = "empty"
             .unwrap();
         assert_ne!(d_form.intent_digest, d_json.intent_digest);
         assert_ne!(d_form.intent_digest, d_none.intent_digest);
+
+        let mut cfg_reordered = cfg.clone();
+        cfg_reordered.target.limits.max_connections = 64;
+        assert_eq!(
+            cfg.policy_digest().unwrap(),
+            cfg_reordered.policy_digest().unwrap()
+        );
+        cfg_reordered.target.operator_uid = Some(999);
+        assert_ne!(
+            cfg.policy_digest().unwrap(),
+            cfg_reordered.policy_digest().unwrap()
+        );
     }
 
     #[test]
-    fn validates_query_rules_rfc3986_encoding_namespaces_and_legacy_snapshots() {
+    fn validates_query_rules_rfc3986_encoding_and_namespaces() {
         let toml = r#"
-schema = 1
 [target]
 origin = "https://api.example.com"
 [routes.list_orders]
@@ -1978,65 +3533,28 @@ view = "compact+v1"
         }
 
         for bad_cfg in [
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"none\"\nbody_allowed = []\nsuccess_statuses = [204]\nresponse = \"empty\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"none\"\nbody_required = []\nsuccess_statuses = [204]\nresponse = \"empty\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"none\"\nstatic_body = {}\nsuccess_statuses = [204]\nresponse = \"empty\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nbody_allowed = []\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nbody_encoding = \"json\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m/{id}\"\npath_params = { id = \"safe_segment\" }\nquery_params = { id = \"safe_segment\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nquery_params = { q = \"safe_segment\" }\nbody_allowed = [\"q\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nquery_params = { q = \"safe_segment\" }\nstatic_query = { q = \"1\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_allowed = [\"x\"]\nstatic_body = { x = 1 }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nquery_required = [\"q\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nquery_params = { q = \"safe_segment\" }\nquery_required = [\"q\", \"q\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_allowed = [\"x\", \"x\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { \"1bad\" = \"boolean\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { s = { enum = [\"a\", \"a\"] } }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { s = { enum = [\"a\"], extra = 1 } }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\nquery = { a = \"{other}\" }\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"none\"\nbody_allowed = []\nsuccess_statuses = [204]\nresponse = \"empty\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"none\"\nbody_required = []\nsuccess_statuses = [204]\nresponse = \"empty\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"none\"\nstatic_body = {}\nsuccess_statuses = [204]\nresponse = \"empty\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nbody_allowed = []\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nbody_encoding = \"json\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m/{id}\"\npath_params = { id = \"safe_segment\" }\nquery_params = { id = \"safe_segment\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nquery_params = { q = \"safe_segment\" }\nbody_allowed = [\"q\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nquery_params = { q = \"safe_segment\" }\nstatic_query = { q = \"1\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_allowed = [\"x\"]\nstatic_body = { x = 1 }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nquery_required = [\"q\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nquery_params = { q = \"safe_segment\" }\nquery_required = [\"q\", \"q\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_allowed = [\"x\", \"x\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { \"1bad\" = \"boolean\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { s = { enum = [\"a\", \"a\"] } }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { s = { enum = [\"a\"], extra = 1 } }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\nquery = { a = \"{other}\" }\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
         ] {
             assert!(
                 TargetConfig::parse_str(bad_cfg).is_err(),
                 "expected config rejected:\n{bad_cfg}"
             );
         }
-
-        let legacy_snapshot = r#"{
-            "kind":"mutation",
-            "safe_read":false,
-            "method":"POST",
-            "path":"/issues",
-            "path_params":{},
-            "body_required":["title"],
-            "body_allowed":["title"],
-            "static_body":null,
-            "success_statuses":[201],
-            "response":"json",
-            "assert_json":{},
-            "receipt_pointer":"/id",
-            "idempotency_key_header":"Idempotency-Key",
-            "lookup":{
-                "path":"/events/{attempt_ref}",
-                "correlation_header":"X-Corr",
-                "match_attempt_ref_pointer":"/ref",
-                "acceptance_id_pointer":"/id",
-                "receipt_pointer":null,
-                "max_lookups":3
-            },
-            "work_key_guidance":null,
-            "example":null
-        }"#;
-        let snap: RouteConfig = serde_json::from_str(legacy_snapshot).unwrap();
-        assert_eq!(snap.effective_body_encoding(), BodyEncoding::Json);
-        assert!(snap.query_params.is_empty());
-        assert_eq!(
-            snap.lookup
-                .as_ref()
-                .unwrap()
-                .resolve_target("att-123")
-                .unwrap(),
-            "/events/att-123"
-        );
     }
 
     #[test]
@@ -2096,6 +3614,41 @@ view = "compact+v1"
             String::from_utf8(prep.wire_body.unwrap()).unwrap(),
             "amount=2500&currency=usd&customer=&description=hello+world%2B1*a-b.c_d+%C3%A9&metadata%5Border_id%5D=order-42"
         );
+        assert!(!cfg.has_approval_routes());
+        assert!(cfg.target.operator_uid.is_none());
+        assert_eq!(cfg.admissions_limit(), Some(50));
+        assert_eq!(cfg.sum_limit(), Some(50000));
+        assert_eq!(cfg.sum_domain_tuple(), Some(("amount", "currency", "usd")));
+        let pi_res = pi
+            .resolve_request_typed(pi.example.as_deref().unwrap().as_bytes())
+            .unwrap();
+        assert_eq!(
+            pi.render_work_key_template(&pi_res).unwrap().as_deref(),
+            Some("stripe:acct-example:test:payment:order-42")
+        );
+
+        let uncommented = STRIPE_EXAMPLE
+            .replace(
+                "# operator_uid = <numeric_uid_of_approving_operator>",
+                "operator_uid = 1000",
+            )
+            .replace(
+                "# [routes.create_payment_intent.approval]",
+                "[routes.create_payment_intent.approval]",
+            )
+            .replace(
+                "# above = { field = \"amount\", value = 2500 }",
+                "above = { field = \"amount\", value = 2500 }",
+            )
+            .replace("# ttl_secs = 900", "ttl_secs = 900");
+        let cfg_app = TargetConfig::parse_str(&uncommented).unwrap();
+        assert!(cfg_app.has_approval_routes());
+        let app = cfg_app.routes["create_payment_intent"]
+            .approval
+            .as_ref()
+            .unwrap();
+        assert_eq!(app.ttl_secs, 900);
+        assert_eq!(app.above.as_ref().unwrap().value, 2500);
         assert_eq!(
             prep.canonical_body,
             r#"{"amount":2500,"currency":"usd","customer":"","description":"hello world+1*a-b.c_d é","metadata[order_id]":"order-42"}"#
@@ -2149,56 +3702,56 @@ view = "compact+v1"
 
         let base_r = "[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n";
         for bad_cfg in [
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[]\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[b\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a]b\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[b]c\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"metadata\", \"metadata[order_id]\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[b]\", \"a[b][c]\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nstatic_body = { nested = { x = 1 } }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[]\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[b\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a]b\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[b]c\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"metadata\", \"metadata[order_id]\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[b]\", \"a[b][c]\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nstatic_body = { nested = { x = 1 } }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"basic\"\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"basic\"\n{base_r}"
             ),
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"basic\"\ncredential_file = \"c\"\nheader = \"X-Auth\"\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"basic\"\ncredential_file = \"c\"\nheader = \"X-Auth\"\n{base_r}"
             ),
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"basic\"\ncredential_file = \"c\"\nprefix = \"Basic \"\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"basic\"\ncredential_file = \"c\"\nprefix = \"Basic \"\n{base_r}"
             ),
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\n{base_r}"
             ),
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nallow_query_secret = true\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nallow_query_secret = true\n{base_r}"
             ),
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n{base_r}"
             ),
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\nheader = \"X-Auth\"\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\nheader = \"X-Auth\"\n{base_r}"
             ),
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"header\"\nallow_query_secret = true\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"header\"\nallow_query_secret = true\n{base_r}"
             ),
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:9999\"\n[target.auth]\nscheme = \"basic\"\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:9999\"\n[target.auth]\nscheme = \"basic\"\n{base_r}"
             ),
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { API_KEY = \"safe_segment\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nstatic_query = { Api_Key = \"x\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\nquery = { API_KEY = \"x\" }\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { API_KEY = \"safe_segment\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nstatic_query = { Api_Key = \"x\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\nquery = { API_KEY = \"x\" }\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\ncredential_file = \"c\"\nrotation_mode = \"verify_on_change\"\n{base_r}"
-            ),
-            &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\nidentity_path = \"/me\"\nidentity_pointer = \"/id\"\n[target.auth]\nrotation_mode = \"verify_on_change\"\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\n[target.auth]\ncredential_file = \"c\"\nrotation_mode = \"verify_on_change\"\n{base_r}"
             ),
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.headers]\nAccept-Encoding = \"gzip\"\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\nidentity_path = \"/me\"\nidentity_pointer = \"/id\"\n[target.auth]\nrotation_mode = \"verify_on_change\"\n{base_r}"
             ),
             &format!(
-                "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nheader = \"Accept-Encoding\"\n{base_r}"
+                "[target]\norigin = \"https://api.example.com\"\n[target.headers]\nAccept-Encoding = \"gzip\"\n{base_r}"
             ),
-            "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\ncorrelation_header = \"Accept-Encoding\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
+            &format!(
+                "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nheader = \"Accept-Encoding\"\n{base_r}"
+            ),
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\ncorrelation_header = \"Accept-Encoding\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
         ] {
             assert!(
                 TargetConfig::parse_str(bad_cfg).is_err(),
@@ -2206,9 +3759,380 @@ view = "compact+v1"
             );
         }
 
-        let sentinel_cfg = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"SECRET_ENUM_SENTINEL\"\ncredential_file = \"c\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n";
+        let sentinel_cfg = "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"SECRET_ENUM_SENTINEL\"\ncredential_file = \"c\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n";
         let err = TargetConfig::parse_str(sentinel_cfg).unwrap_err();
         assert!(!err.contains("SECRET_ENUM_SENTINEL"), "leaked value: {err}");
-        assert!(err.contains("line 5"), "expected line number: {err}");
+        assert!(err.contains("line 4"), "expected line number: {err}");
+
+        let (v1, c1, d1) = canonicalize_params_and_digest(br#"{"b":2,"a":1}"#).unwrap();
+        let (v2, c2, d2) = canonicalize_params_and_digest(br#"{ "a" : 1 , "b" : 2 }"#).unwrap();
+        assert_eq!(c1, r#"{"a":1,"b":2}"#);
+        assert_eq!(c1, c2);
+        assert_eq!(v1, v2);
+        assert_eq!(d1, d2);
+        assert!(canonicalize_params_and_digest(br#"[1,2]"#).is_err());
+    }
+
+    #[test]
+    fn body_bounds_static_and_runtime_rules_enforce_strict_scalars() {
+        let base_head = "[target]\norigin = \"https://api.example.com\"\n";
+        let base_mut = "[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_required = [\"amount\", \"currency\"]\nbody_allowed = [\"amount\", \"currency\", \"note\", \"flag\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n";
+
+        for (bad_suffix, expected_reason) in [
+            ("[routes.m.body_bounds]\namount = {}\n", "empty_body_bound"),
+            (
+                "[routes.m.body_bounds]\namount = { min_int = 10, max_int = 5 }\n",
+                "invalid_int_range",
+            ),
+            (
+                "[routes.m.body_bounds]\nnote = { max_bytes = 0 }\n",
+                "invalid_max_bytes",
+            ),
+            (
+                "[routes.m.body_bounds]\nnote = { max_bytes = 1048577 }\n",
+                "invalid_max_bytes",
+            ),
+            (
+                "[routes.m.body_bounds]\namount = { min_int = 1, max_bytes = 10 }\n",
+                "contradictory_body_bound",
+            ),
+            (
+                "[routes.m.body_bounds]\namount = { min_int = 1, enum = [\"usd\"] }\n",
+                "contradictory_body_bound",
+            ),
+            (
+                "[routes.m.body_bounds]\nnote = { max_bytes = 10, enum = [1, 2] }\n",
+                "contradictory_body_bound",
+            ),
+            (
+                "[routes.m.body_bounds]\ncurrency = { enum = [] }\n",
+                "empty_enum",
+            ),
+            (
+                "[routes.m.body_bounds]\ncurrency = { enum = [\"usd\", 1] }\n",
+                "mixed_type_enum",
+            ),
+            (
+                "[routes.m.body_bounds]\ncurrency = { enum = [\"usd\", \"usd\"] }\n",
+                "duplicate_enum_value",
+            ),
+            (
+                "[routes.m.body_bounds]\namount = { min_int = 10, max_int = 20, enum = [10, 25] }\n",
+                "enum_outside_int_bounds",
+            ),
+            (
+                "[routes.m.body_bounds]\ncurrency = { max_bytes = 2, enum = [\"usd\"] }\n",
+                "enum_exceeds_max_bytes",
+            ),
+            (
+                "[routes.m.body_bounds]\nundeclared = { min_int = 1 }\n",
+                "body_bound_field_not_allowed",
+            ),
+        ] {
+            let err =
+                TargetConfig::parse_str_structured(&format!("{base_head}{base_mut}{bad_suffix}"))
+                    .unwrap_err();
+            assert_eq!(err.reason, expected_reason, "cfg={bad_suffix} err={err:?}");
+        }
+
+        let err_read = TargetConfig::parse_str_structured(
+            "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.r.body_bounds]\nx = { min_int = 1 }\n",
+        )
+        .unwrap_err();
+        assert_eq!(err_read.reason, "body_bounds_not_allowed");
+
+        let err_none = TargetConfig::parse_str_structured(
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"none\"\nsuccess_statuses = [204]\nresponse = \"empty\"\n[routes.m.body_bounds]\nx = { min_int = 1 }\n",
+        )
+        .unwrap_err();
+        assert_eq!(err_none.reason, "body_bounds_not_allowed");
+
+        let good_cfg = TargetConfig::parse_str(&format!(
+            "{base_head}[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_required = [\"amount\", \"currency\"]\nbody_allowed = [\"amount\", \"currency\", \"note\", \"flag\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.body_bounds]\namount = {{ min_int = -10, max_int = 500 }}\ncurrency = {{ enum = [\"usd\", \"eur\"] }}\nnote = {{ max_bytes = 4 }}\nflag = {{ enum = [true] }}\n"
+        ))
+        .unwrap();
+        let m = &good_cfg.routes["m"];
+        let ok = m
+            .resolve_request_typed(br#"{"amount":-5,"currency":"usd","note":"cafe","flag":true}"#)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(ok.wire_body.unwrap()).unwrap(),
+            "amount=-5&currency=usd&flag=true&note=cafe"
+        );
+        assert!(
+            m.resolve_request_typed(br#"{"amount":0,"currency":"eur"}"#)
+                .is_ok()
+        );
+
+        for bad_json in [
+            br#"{"amount":1.0,"currency":"usd"}"#.as_slice(),
+            br#"{"amount":1e0,"currency":"usd"}"#.as_slice(),
+            br#"{"amount":-0.0,"currency":"usd"}"#.as_slice(),
+            br#"{"amount":9223372036854775808,"currency":"usd"}"#.as_slice(),
+            br#"{"amount":"10","currency":"usd"}"#.as_slice(),
+            br#"{"amount":true,"currency":"usd"}"#.as_slice(),
+            br#"{"amount":501,"currency":"usd"}"#.as_slice(),
+            br#"{"amount":-11,"currency":"usd"}"#.as_slice(),
+            br#"{"amount":10,"currency":"USD"}"#.as_slice(),
+            br#"{"amount":10,"currency":" usd"}"#.as_slice(),
+            br#"{"amount":10,"currency":"usd","note":null}"#.as_slice(),
+            br#"{"amount":10,"currency":"usd","note":"\u00e9\u00e9a"}"#.as_slice(),
+            br#"{"amount":10,"currency":"usd","flag":false}"#.as_slice(),
+        ] {
+            let res = m.resolve_request_typed(bad_json);
+            assert!(
+                matches!(res, Err(ResolveError::BodyBoundViolation(_))),
+                "expected body_bound_violation for {}, got {res:?}",
+                String::from_utf8_lossy(bad_json)
+            );
+        }
+    }
+
+    #[test]
+    fn work_key_template_grammar_terminators_and_bracketed_fields() {
+        let make_toml = |tpl: &str| {
+            format!(
+                "[target]\norigin = \"https://api.example.com\"\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/accounts/{{acct}}/pay\"\npath_params = {{ acct = \"positive_integer\" }}\nbody_encoding = \"form_urlencoded\"\nbody_required = [\"amount\", \"currency\", \"metadata[order_id]\", \"unbounded\"]\nbody_allowed = [\"amount\", \"currency\", \"metadata[order_id]\", \"opt\", \"unbounded\"]\nwork_key_template = \"{tpl}\"\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.pay.body_bounds]\namount = {{ min_int = -5, max_int = 10000 }}\ncurrency = {{ enum = [\"usd\", \"eur-1\"] }}\n\"metadata[order_id]\" = {{ max_bytes = 64 }}\nopt = {{ max_bytes = 16 }}\n"
+            )
+        };
+
+        for (tpl, reason) in [
+            ("", "empty_work_key_template"),
+            ("static-only", "no_placeholders"),
+            ("pay:{acct}{currency}", "adjacent_placeholders"),
+            ("pay:{acct}x{currency}", "invalid_placeholder_terminator"),
+            ("pay:{acct}tail", "invalid_placeholder_terminator"),
+            ("pay:{acct}:{acct}", "duplicate_placeholder"),
+            ("pay:{}", "empty_placeholder"),
+            ("pay:{{acct}}", "nested_or_unbalanced_braces"),
+            ("pay:{acct", "unbalanced_braces"),
+            ("pay:acct}", "unbalanced_braces"),
+            ("pay:{opt}", "optional_placeholder"),
+            ("pay:{unbounded}", "unbounded_placeholder"),
+            ("pay:{missing}", "unknown_placeholder"),
+            ("pay:{currency}-x", "terminator_in_enum"),
+            ("pay:{amount}-x", "terminator_conflicts_with_negative_int"),
+        ] {
+            let err = TargetConfig::parse_str_structured(&make_toml(tpl)).unwrap_err();
+            assert_eq!(err.reason, reason, "tpl={tpl:?} err={err:?}");
+        }
+
+        let err_len = TargetConfig::parse_str_structured(&make_toml(&format!(
+            "{}:{{metadata[order_id]}}",
+            "p".repeat(200)
+        )))
+        .unwrap_err();
+        assert_eq!(err_len.reason, "work_key_template_too_long");
+
+        let ok_cfg = TargetConfig::parse_str(&make_toml(
+            "stripe:{acct}:{currency}:{metadata[order_id]}:v1",
+        ))
+        .unwrap();
+        let pay = &ok_cfg.routes["pay"];
+        let r_ok = pay
+            .resolve_request_typed(
+                br#"{"acct":7,"amount":2500,"currency":"usd","metadata[order_id]":"ord-42","unbounded":"x"}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            pay.validate_work_key("pay", "stripe:7:usd:ord-42:v1", &r_ok)
+                .unwrap(),
+            WorkKeyValidation::Matched
+        );
+        let mismatch = pay
+            .validate_work_key("pay", "stripe:7:usd:wrong:v1", &r_ok)
+            .unwrap_err();
+        assert_eq!(
+            mismatch,
+            ResolveError::WorkKeyMismatch {
+                route: "pay".into()
+            }
+        );
+        assert!(!mismatch.to_string().contains("ord-42"));
+
+        let r_bad_term = pay
+            .resolve_request_typed(
+                br#"{"acct":7,"amount":2500,"currency":"usd","metadata[order_id]":"ord:42","unbounded":"x"}"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            pay.validate_work_key("pay", "stripe:7:usd:ord:42:v1", &r_bad_term),
+            Err(ResolveError::WorkKeyInvalidValue(_))
+        ));
+
+        let r_empty = pay
+            .resolve_request_typed(
+                br#"{"acct":7,"amount":2500,"currency":"usd","metadata[order_id]":"","unbounded":"x"}"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            pay.validate_work_key("pay", "stripe:7:usd::v1", &r_empty),
+            Err(ResolveError::WorkKeyInvalidValue(_))
+        ));
+
+        let pd_a = ok_cfg.policy_digest().unwrap();
+        let changed_cfg =
+            TargetConfig::parse_str(&make_toml("stripe:{acct}:{currency}:{metadata[order_id]}"))
+                .unwrap();
+        assert_ne!(pd_a, changed_cfg.policy_digest().unwrap());
+    }
+
+    #[test]
+    fn allowance_static_validation_homogeneous_sum_domain_and_policy_digest_invariance() {
+        let read_only = "[target]\norigin = \"https://api.example.com\"\n[allowance.admissions]\nlimit = 5\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n";
+        let err_ro = TargetConfig::parse_str_structured(read_only).unwrap_err();
+        assert_eq!(err_ro.reason, "allowance_without_mutations");
+        assert!(TargetConfig::parse_str_with_options(read_only, true).is_ok());
+
+        let empty_a = "[target]\norigin = \"https://api.example.com\"\n[allowance]\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [201]\nresponse = \"json\"\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(empty_a)
+                .unwrap_err()
+                .reason,
+            "empty_allowance"
+        );
+
+        let neg_adm = "[target]\norigin = \"https://api.example.com\"\n[allowance.admissions]\nlimit = -1\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [201]\nresponse = \"json\"\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(neg_adm)
+                .unwrap_err()
+                .reason,
+            "invalid_allowance_limit"
+        );
+
+        let same_fields = "[target]\norigin = \"https://api.example.com\"\n[allowance.sum]\nfield = \"amount\"\nunit_field = \"amount\"\nunit_value = \"usd\"\nlimit = 100\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_required = [\"amount\"]\nbody_allowed = [\"amount\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.body_bounds]\namount = { min_int = 0, max_int = 100 }\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(same_fields)
+                .unwrap_err()
+                .reason,
+            "invalid_sum_unit_field"
+        );
+
+        let bodyless_bypass = "[target]\norigin = \"https://api.example.com\"\n[allowance.sum]\nfield = \"amount\"\nunit_field = \"currency\"\nunit_value = \"usd\"\nlimit = 100\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"none\"\nsuccess_statuses = [204]\nresponse = \"empty\"\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(bodyless_bypass)
+                .unwrap_err()
+                .reason,
+            "sum_allowance_requires_body"
+        );
+
+        let neg_min_sum = "[target]\norigin = \"https://api.example.com\"\n[allowance.sum]\nfield = \"amount\"\nunit_field = \"currency\"\nunit_value = \"usd\"\nlimit = 100\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_required = [\"amount\", \"currency\"]\nbody_allowed = [\"amount\", \"currency\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.body_bounds]\namount = { min_int = -1, max_int = 100 }\ncurrency = { enum = [\"usd\"] }\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(neg_min_sum)
+                .unwrap_err()
+                .reason,
+            "sum_allowance_field_bound_required"
+        );
+
+        let no_max_sum = "[target]\norigin = \"https://api.example.com\"\n[allowance.sum]\nfield = \"amount\"\nunit_field = \"currency\"\nunit_value = \"usd\"\nlimit = 100\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_required = [\"amount\", \"currency\"]\nbody_allowed = [\"amount\", \"currency\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.body_bounds]\namount = { min_int = 0 }\ncurrency = { enum = [\"usd\"] }\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(no_max_sum)
+                .unwrap_err()
+                .reason,
+            "sum_allowance_field_bound_required"
+        );
+
+        let multi_unit = "[target]\norigin = \"https://api.example.com\"\n[allowance.sum]\nfield = \"amount\"\nunit_field = \"currency\"\nunit_value = \"usd\"\nlimit = 100\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_required = [\"amount\", \"currency\"]\nbody_allowed = [\"amount\", \"currency\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.body_bounds]\namount = { min_int = 0, max_int = 100 }\ncurrency = { enum = [\"usd\", \"eur\"] }\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(multi_unit)
+                .unwrap_err()
+                .reason,
+            "sum_allowance_unit_bound_required"
+        );
+
+        let mk_valid = |adm_lim: i64, sum_lim: i64, unit: &str| {
+            format!(
+                "[target]\norigin = \"https://api.example.com\"\n[allowance.admissions]\nlimit = {adm_lim}\n[allowance.sum]\nfield = \"amount\"\nunit_field = \"currency\"\nunit_value = \"{unit}\"\nlimit = {sum_lim}\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_required = [\"amount\", \"currency\"]\nbody_allowed = [\"amount\", \"currency\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.body_bounds]\namount = {{ min_int = 0, max_int = 1000 }}\ncurrency = {{ enum = [\"{unit}\"] }}\n"
+            )
+        };
+        let c1 = TargetConfig::parse_str(&mk_valid(10, 500, "usd")).unwrap();
+        let c2 = TargetConfig::parse_str(&mk_valid(99, 50000, "usd")).unwrap();
+        let c3 = TargetConfig::parse_str(&mk_valid(10, 500, "eur")).unwrap();
+        assert_eq!(c1.policy_digest().unwrap(), c2.policy_digest().unwrap());
+        assert_ne!(c1.policy_digest().unwrap(), c3.policy_digest().unwrap());
+    }
+
+    #[test]
+    fn approval_static_validation_rules_and_policy_digest_coverage() {
+        let on_read = "[target]\norigin = \"https://api.example.com\"\noperator_uid = 1000\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.r.approval]\nttl_secs = 60\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(on_read)
+                .unwrap_err()
+                .reason,
+            "approval_on_read"
+        );
+
+        let missing_op = "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.approval]\nttl_secs = 60\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(missing_op)
+                .unwrap_err()
+                .reason,
+            "approval_requires_operator_uid"
+        );
+
+        let zero_op = "[target]\norigin = \"https://api.example.com\"\noperator_uid = 0\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.approval]\nttl_secs = 60\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(zero_op)
+                .unwrap_err()
+                .reason,
+            "approval_requires_operator_uid"
+        );
+
+        let bad_ttl_zero = "[target]\norigin = \"https://api.example.com\"\noperator_uid = 1000\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.approval]\nttl_secs = 0\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(bad_ttl_zero)
+                .unwrap_err()
+                .reason,
+            "invalid_approval_ttl"
+        );
+
+        let bad_ttl_hi = "[target]\norigin = \"https://api.example.com\"\noperator_uid = 1000\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.approval]\nttl_secs = 86401\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(bad_ttl_hi)
+                .unwrap_err()
+                .reason,
+            "invalid_approval_ttl"
+        );
+
+        let above_bodyless = "[target]\norigin = \"https://api.example.com\"\noperator_uid = 1000\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"none\"\nsuccess_statuses = [204]\nresponse = \"empty\"\n[routes.m.approval]\nttl_secs = 60\nabove = { field = \"amount\", value = 10 }\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(above_bodyless)
+                .unwrap_err()
+                .reason,
+            "approval_threshold_requires_body"
+        );
+
+        let above_at_max = "[target]\norigin = \"https://api.example.com\"\noperator_uid = 1000\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_required = [\"amount\"]\nbody_allowed = [\"amount\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.body_bounds]\namount = { min_int = 1, max_int = 100 }\n[routes.m.approval]\nttl_secs = 60\nabove = { field = \"amount\", value = 100 }\n";
+        assert_eq!(
+            TargetConfig::parse_str_structured(above_at_max)
+                .unwrap_err()
+                .reason,
+            "invalid_approval_threshold"
+        );
+
+        let mk_ok = |op: u32, thresh: i64, ttl: u64| {
+            format!(
+                "[target]\norigin = \"https://api.example.com\"\noperator_uid = {op}\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_required = [\"amount\"]\nbody_allowed = [\"amount\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n[routes.m.body_bounds]\namount = {{ min_int = 1, max_int = 1000 }}\n[routes.m.approval]\nttl_secs = {ttl}\nabove = {{ field = \"amount\", value = {thresh} }}\n"
+            )
+        };
+        let a = TargetConfig::parse_str(&mk_ok(1000, 100, 600)).unwrap();
+        let b = TargetConfig::parse_str(&mk_ok(1001, 100, 600)).unwrap();
+        let c = TargetConfig::parse_str(&mk_ok(1000, 200, 600)).unwrap();
+        let d = TargetConfig::parse_str(&mk_ok(1000, 100, 900)).unwrap();
+        assert!(a.has_approval_routes());
+        assert_ne!(a.policy_digest().unwrap(), b.policy_digest().unwrap());
+        assert_ne!(a.policy_digest().unwrap(), c.policy_digest().unwrap());
+        assert_ne!(a.policy_digest().unwrap(), d.policy_digest().unwrap());
+
+        let r_at = a.routes["m"]
+            .resolve_request_typed(br#"{"amount":100}"#)
+            .unwrap();
+        assert!(a.routes["m"].evaluate_approval(&r_at).unwrap().is_none());
+        let r_above = a.routes["m"]
+            .resolve_request_typed(br#"{"amount":101}"#)
+            .unwrap();
+        let (ttl, ft) = a.routes["m"].evaluate_approval(&r_above).unwrap().unwrap();
+        assert_eq!(ttl, 600);
+        assert_eq!(ft.unwrap().value, 100);
     }
 }

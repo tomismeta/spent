@@ -1,9 +1,9 @@
-schema = 1
-
 [target]
 origin = "https://api.stripe.com"
 identity_path = "/v1/account"
 identity_pointer = "/id"
+# Two-UID approval opt-in: set a non-zero approving operator UID and run under 0710 two-UID custody.
+# operator_uid = <numeric_uid_of_approving_operator>
 
 [target.auth]
 scheme = "basic"
@@ -14,12 +14,21 @@ rotation_mode = "pause"
 Accept = "application/json"
 User-Agent = "spent"
 
+[allowance.admissions]
+limit = 50
+
+[allowance.sum]
+field = "amount"
+unit_field = "currency"
+unit_value = "usd"
+limit = 50000
+
 [routes.create_payment_intent]
 kind = "mutation"
 method = "POST"
 path = "/v1/payment_intents"
 body_encoding = "form_urlencoded"
-body_required = ["amount", "currency"]
+body_required = ["amount", "currency", "metadata[order_id]"]
 body_allowed = [
     "amount",
     "currency",
@@ -32,8 +41,21 @@ success_statuses = [200]
 response = "json"
 assert_json = { "/object" = "payment_intent" }
 receipt_pointer = "/id"
-work_key_guidance = "Authority-wide account + mode + order + payment generation, e.g. stripe:acct-example:test:payment:order-42:g1"
+work_key_template = "stripe:acct-example:test:payment:{metadata[order_id]}"
+work_key_guidance = "Authority-wide account + mode + order key matching work_key_template, e.g. stripe:acct-example:test:payment:order-42"
 example = '{"amount":2500,"currency":"usd","metadata[order_id]":"order-42"}'
+
+[routes.create_payment_intent.body_bounds]
+amount = { min_int = 50, max_int = 10000 }
+currency = { enum = ["usd"] }
+customer = { max_bytes = 64 }
+description = { max_bytes = 500 }
+"metadata[order_id]" = { max_bytes = 64 }
+
+# Uncomment with target.operator_uid and two-UID custody (0710 root) to require approval above $25.00 USD:
+# [routes.create_payment_intent.approval]
+# above = { field = "amount", value = 2500 }
+# ttl_secs = 900
 
 [routes.get_payment_intent]
 kind = "read"

@@ -5,19 +5,20 @@ use crate::binding::{
     credential_generation, extract_principal, load_credential,
 };
 use crate::daemon::outbound::OutboundGate;
-use crate::daemon::{BindingProbe, TargetDaemon};
+use crate::daemon::{BindingProbe, CustodyMode, TargetDaemon, inspect_custody_mode};
 use crate::ipc::{IpcResponse, MAX_WAIT_SECS, NextAction, UNCERTAIN_DIRECTIVE};
 use crate::json_strict::{canonical_json, decode_strict, fingerprint_u64, json_pointer};
 use crate::os::now_unix_secs;
 use crate::policy_core::{
-    ActivationCheckInput, ActivationDecision, VerificationPurposeCore, drain_allows_new_admission,
+    ActivationCheckInput, ActivationDecision, VerificationPurposeCore,
+    authorize_approval_decision_core, detect_backward_clock_step_core, drain_allows_new_admission,
     evaluate_binding_activation,
 };
 use crate::route::{AuthScheme, RotationMode, RouteKind};
 use crate::storage::{
-    AdmissionDecision, AttemptRecord, AttemptView, AuthorityStore, LifecycleState,
-    ReplacementError, normalize_acceptance_id_json, normalize_acceptance_id_str,
-    operator_attestation_id,
+    AdmissionDecision, AttemptRecord, AttemptView, AuthorityStore, GuardedBindingUpdate,
+    LifecycleState, ReplacementAdmissionRequest, ReplacementError, normalize_acceptance_id_json,
+    normalize_acceptance_id_str, operator_attestation_id,
 };
 use crate::traffic::{ActivityCategory, Breaker, BreakerState};
 use crate::transport::{HttpRequestSpec, TransportResult};
@@ -712,24 +713,49 @@ impl TargetDaemon {
                 let reset_breaker = (!self.config.has_safe_probe_route()
                     && inner.traffic.breaker.state == BreakerState::Open)
                     .then(Breaker::new);
-                match inner.store.commit_guarded_binding(
-                    &snapshot.authority_uuid,
-                    &snapshot.origin,
-                    snapshot.lifecycle,
-                    snapshot.principal_id.as_deref(),
-                    snapshot.binding_fp.as_deref(),
-                    &snapshot.credential_fp,
-                    &principal_id,
-                    &snapshot.candidate_gen,
-                    &bfp,
-                    LifecycleState::Running,
-                    true,
-                    reset_breaker.as_ref(),
-                ) {
+                let wall_now = now_unix_secs();
+                let clear_clock_to = if cur_auth.clock_discontinuity.is_some()
+                    || inner.traffic.clock_discontinuity.is_some()
+                    || inner.persisted_clock_discontinuity.is_some()
+                    || wall_now <= 0
+                    || detect_backward_clock_step_core(cur_auth.clock_high_water_unix, wall_now)
+                {
+                    if wall_now <= 0 {
+                        self.attempt_condvar.notify_all();
+                        return Err(BindingError::VerificationFailed(
+                            "clock_discontinuity: host wall clock is non-positive".into(),
+                        ));
+                    }
+                    Some(wall_now)
+                } else {
+                    None
+                };
+                match inner.store.commit_guarded_binding(GuardedBindingUpdate {
+                    authority_uuid: &snapshot.authority_uuid,
+                    target_origin: &snapshot.origin,
+                    prior_lifecycle: snapshot.lifecycle,
+                    prior_principal_id: snapshot.principal_id.as_deref(),
+                    prior_binding_fp: snapshot.binding_fp.as_deref(),
+                    prior_credential_fp: &snapshot.credential_fp,
+                    new_principal_id: &principal_id,
+                    new_credential_fp: &snapshot.candidate_gen,
+                    new_binding_fp: &bfp,
+                    next_lifecycle: LifecycleState::Running,
+                    clear_pause_reason: true,
+                    reset_breaker: reset_breaker.as_ref(),
+                    clear_clock_discontinuity_to: clear_clock_to,
+                }) {
                     Ok(true) => {
                         self.note_committed_lifecycle(&mut inner, LifecycleState::Running);
                         if let Some(new_br) = reset_breaker {
                             inner.traffic.breaker = new_br;
+                        }
+                        if let Some(wall_now) = clear_clock_to {
+                            inner.traffic.clock_discontinuity = None;
+                            inner.traffic.last_wall_unix = wall_now;
+                            inner.persisted_clock_discontinuity = None;
+                            inner.clock_anchor_unix = wall_now;
+                            inner.clock_anchor_mono_secs = self.mono_ms() / 1_000;
                         }
                     }
                     Ok(false) => {
@@ -750,20 +776,21 @@ impl TargetDaemon {
                     &principal_id,
                     binding_scope_for_target(&self.config),
                 );
-                match inner.store.commit_guarded_binding(
-                    &snapshot.authority_uuid,
-                    &snapshot.origin,
-                    snapshot.lifecycle,
-                    snapshot.principal_id.as_deref(),
-                    snapshot.binding_fp.as_deref(),
-                    &snapshot.credential_fp,
-                    &principal_id,
-                    &snapshot.candidate_gen,
-                    &bfp,
-                    LifecycleState::Paused,
-                    false,
-                    None,
-                ) {
+                match inner.store.commit_guarded_binding(GuardedBindingUpdate {
+                    authority_uuid: &snapshot.authority_uuid,
+                    target_origin: &snapshot.origin,
+                    prior_lifecycle: snapshot.lifecycle,
+                    prior_principal_id: snapshot.principal_id.as_deref(),
+                    prior_binding_fp: snapshot.binding_fp.as_deref(),
+                    prior_credential_fp: &snapshot.credential_fp,
+                    new_principal_id: &principal_id,
+                    new_credential_fp: &snapshot.candidate_gen,
+                    new_binding_fp: &bfp,
+                    next_lifecycle: LifecycleState::Paused,
+                    clear_pause_reason: false,
+                    reset_breaker: None,
+                    clear_clock_discontinuity_to: None,
+                }) {
                     Ok(true) => {
                         self.note_committed_lifecycle(&mut inner, LifecycleState::Paused);
                     }
@@ -886,10 +913,9 @@ impl TargetDaemon {
         confirm: bool,
     ) -> IpcResponse {
         if !confirm || reason.trim().is_empty() {
-            return IpcResponse::refused(
-                "invalid_request",
+            return IpcResponse::local_error(
+                "invalid_arguments",
                 "resolve --accepted requires non-empty --reason and --confirm",
-                None,
             );
         }
         let norm_acc_id = match acceptance_id {
@@ -916,9 +942,17 @@ impl TargetDaemon {
         if let Some(acc) = acceptance_id {
             plain.push(acc);
         }
-        if let Err(resp) =
-            Self::reject_if_input_echoes_secret(inner.credential.as_deref(), &plain, None)
-        {
+        let echo_cred = match self.resolve_echo_credential(&inner) {
+            Ok(c) => c,
+            Err(e) => {
+                return IpcResponse::refused(
+                    "credential_unreadable",
+                    format!("cannot verify credential echo policy for attestation: {e}"),
+                    None,
+                );
+            }
+        };
+        if let Err(resp) = Self::reject_if_input_echoes_secret(echo_cred.as_deref(), &plain, None) {
             return *resp;
         }
         match inner.store.record_evidence(
@@ -968,10 +1002,9 @@ impl TargetDaemon {
         confirm: bool,
     ) -> IpcResponse {
         if !confirm || reason.trim().is_empty() {
-            return IpcResponse::refused(
-                "invalid_request",
+            return IpcResponse::local_error(
+                "invalid_arguments",
                 "resolve --not-executed requires non-empty --reason and --confirm",
-                None,
             );
         }
         let (_guard, _att) = match self.acquire_work_reconcile_lock(attempt_ref, false) {
@@ -981,8 +1014,18 @@ impl TargetDaemon {
         let nonexec_id = format!("operator-nonexec:{attempt_ref}");
         let ev = AuthorityStore::build_not_executed_evidence(&nonexec_id);
         let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let echo_cred = match self.resolve_echo_credential(&inner) {
+            Ok(c) => c,
+            Err(e) => {
+                return IpcResponse::refused(
+                    "credential_unreadable",
+                    format!("cannot verify credential echo policy for attestation: {e}"),
+                    None,
+                );
+            }
+        };
         if let Err(resp) =
-            Self::reject_if_input_echoes_secret(inner.credential.as_deref(), &[reason], None)
+            Self::reject_if_input_echoes_secret(echo_cred.as_deref(), &[reason], None)
         {
             return *resp;
         }
@@ -1348,10 +1391,9 @@ impl TargetDaemon {
         wait_secs: u64,
     ) -> IpcResponse {
         if !confirm {
-            return IpcResponse::refused(
-                "invalid_request",
+            return IpcResponse::local_error(
+                "invalid_arguments",
                 "resolve --replace requires --confirm and explicit replacement payload",
-                None,
             );
         }
         if wait_secs > MAX_WAIT_SECS {
@@ -1365,13 +1407,10 @@ impl TargetDaemon {
             Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let Some(route) = self.config.routes.get(&prior.route_name).cloned() else {
+        let Some(route) = self.config.routes.get(&prior.route).cloned() else {
             return IpcResponse::refused(
                 "unknown_route",
-                format!(
-                    "route '{}' no longer declared in target.toml",
-                    prior.route_name
-                ),
+                format!("route '{}' no longer declared in target.toml", prior.route),
                 None,
             );
         };
@@ -1380,11 +1419,46 @@ impl TargetDaemon {
                 "invalid_route_kind",
                 format!(
                     "route '{}' is a read route; replacement requires a mutation route",
-                    prior.route_name
+                    prior.route
                 ),
                 None,
             );
         }
+        let approved_by_uid = if route.approval.is_some() {
+            let prior_caller_uid = {
+                let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match inner.store.load_work_caller_uid(&prior.work_id) {
+                    Ok(uid) => uid,
+                    Err(e) => return IpcResponse::uncertain("storage_error", e, None),
+                }
+            };
+            let custody = inspect_custody_mode(
+                &self.canonical.path,
+                self.config.target.operator_uid,
+                self.config.target.auth.credential_file.as_deref(),
+            );
+            let two_uid = matches!(self.custody, CustodyMode::TwoUid { .. })
+                && matches!(custody.mode, CustodyMode::TwoUid { .. });
+            if !authorize_approval_decision_core(
+                self.config.target.operator_uid,
+                operator_uid,
+                prior_caller_uid,
+                two_uid,
+                custody.credential_custody,
+            ) {
+                return IpcResponse::refused(
+                    "replacement_requires_operator",
+                    "replacement on an approval-gated route requires configured operator_uid distinct from the original caller",
+                    Some(json!({
+                        "work_key": prior.work_key,
+                        "attempt_ref": prior.attempt_ref,
+                    })),
+                );
+            }
+            Some(operator_uid)
+        } else {
+            None
+        };
         let ready = match self.prepare_mutation_admission_context() {
             Ok(v) => v,
             Err(resp) => return *resp,
@@ -1398,11 +1472,23 @@ impl TargetDaemon {
             return *resp;
         }
 
-        let prepared = match route.prepare_request(
-            &prior.route_name,
+        let resolved = match route.resolve_request_typed(params_json.as_bytes()) {
+            Ok(r) => r,
+            Err(e) => return Self::response_for_resolve_error(e),
+        };
+        if let Err(e) = route.validate_work_key(&prior.route, &prior.work_key, &resolved) {
+            return Self::response_for_resolve_error(e);
+        }
+        let sum_debit = match self.config.extract_sum_debit(&route, &resolved) {
+            Ok(d) => d,
+            Err(e) => return Self::response_for_resolve_error(e),
+        };
+        let prepared = match route.prepare_from_resolved(
+            &prior.route,
             &binding_fp,
             &self.config.target.headers,
-            params_json.as_bytes(),
+            resolved,
+            None,
         ) {
             Ok(p) => p,
             Err(e) => return IpcResponse::refused("invalid_request", e, None),
@@ -1410,48 +1496,14 @@ impl TargetDaemon {
 
         let (admission, admitted_cred) = {
             let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !drain_allows_new_admission(self.is_draining()) {
-                return IpcResponse::deferred(
-                    "shutting_down",
-                    NextAction::RetrySameRequest,
-                    Some(1),
-                    "Daemon is shutting down; replacement not admitted. Retry after restart.",
-                    None,
-                );
-            }
-            if let Some(ref fault) = inner.storage_fault {
-                return IpcResponse::uncertain("storage_fault", fault.clone(), None);
-            }
-            let auth = match self.ensure_origin_matches_pinned(&mut inner) {
-                Ok(a) => a,
-                Err(_) => {
-                    return IpcResponse::deferred(
-                        "paused",
-                        NextAction::OperatorRequired,
-                        None,
-                        "Configured target.origin does not match pinned authority origin; target paused.",
-                        None,
-                    );
-                }
-            };
-            if auth.lifecycle == LifecycleState::Unbound {
-                return IpcResponse::deferred(
-                    "unbound",
-                    NextAction::OperatorRequired,
-                    None,
-                    "Target is unbound; run `spent resume` to verify binding and activate.",
-                    None,
-                );
-            }
-            if auth.lifecycle == LifecycleState::Paused {
-                return IpcResponse::deferred(
-                    "paused",
-                    NextAction::OperatorRequired,
-                    None,
-                    "Target is paused; review `spent health` and run `spent resume` when ready.",
-                    None,
-                );
-            }
+            let (_effective_now, auth) =
+                match self.check_admission_preconditions(&mut inner, || {
+                    "Daemon is shutting down; replacement not admitted. Retry after restart."
+                        .to_owned()
+                }) {
+                    Ok(v) => v,
+                    Err(resp) => return *resp,
+                };
             if inner.binding_epoch != expected_epoch
                 || !inner.binding_verified_this_boot
                 || inner.binding_probe.is_some()
@@ -1475,16 +1527,23 @@ impl TargetDaemon {
                 });
             let active_senders_at_limit =
                 inner.active_senders.len() >= self.config.target.limits.max_connections;
-            match inner.store.admit_operator_replacement(
-                prior_attempt_ref,
-                operator_uid,
-                &binding_fp,
-                &prepared,
-                &route,
-                &self.config.target.limits,
-                traffic_deferral,
-                active_senders_at_limit,
-            ) {
+            match inner
+                .store
+                .admit_operator_replacement(ReplacementAdmissionRequest {
+                    prior_attempt_ref,
+                    operator_uid,
+                    configured_operator_uid: self.config.target.operator_uid,
+                    binding_fp: &binding_fp,
+                    policy_digest: &self.runtime_cache.policy_digest,
+                    allowance: self.allowance_limits(),
+                    sum_debit,
+                    approved_by_uid,
+                    prepared: &prepared,
+                    route: &route,
+                    limits: &self.config.target.limits,
+                    traffic_deferral,
+                    active_senders_at_limit,
+                }) {
                 Ok(dec) => {
                     let captured_cred = if let AdmissionDecision::Admitted {
                         ref permit,
@@ -1531,15 +1590,24 @@ impl TargetDaemon {
         let route_arc = self
             .runtime_cache
             .routes
-            .get(&prepared.route_name)
+            .get(&prepared.route)
             .map(|c| Arc::clone(&c.config))
             .unwrap_or_else(|| Arc::new(route));
         match admission {
             AdmissionDecision::Admitted { permit, .. } => {
                 let att_ref = permit.attempt().attempt_ref.clone();
                 let wkey = permit.attempt().work_key.clone();
-                let revision = permit.attempt().intent_revision;
-                self.spawn_mutation_sender(permit, route_arc, admitted_cred, prepared.wire_body);
+                let revision = permit.attempt().revision;
+                let expected_cred_gen = credential_generation(&admitted_cred);
+                self.spawn_mutation_sender(
+                    permit,
+                    route_arc,
+                    admitted_cred,
+                    prepared.wire_body,
+                    expected_epoch,
+                    expected_cred_gen,
+                    approved_by_uid.is_some(),
+                );
                 if wait_secs > 0 {
                     self.wait_for_attempt_settlement(&wkey, &att_ref, wait_secs)
                 } else {
@@ -1564,6 +1632,12 @@ impl TargetDaemon {
                 None,
                 self.config.has_safe_probe_route(),
             ),
+            AdmissionDecision::AllowanceExceeded { status, detail } => {
+                IpcResponse::refused(status, detail, Some(json!({ "work_key": prior.work_key })))
+            }
+            AdmissionDecision::ClockDiscontinuity(disc) => {
+                IpcResponse::refused("clock_discontinuity", disc, None)
+            }
             AdmissionDecision::BlockedDisposition {
                 disposition,
                 latest_attempt,
@@ -1577,7 +1651,7 @@ impl TargetDaemon {
                     "work_key": prior.work_key,
                     "disposition": disposition.as_str(),
                     "attempt_ref": latest_attempt.as_ref().map(|a| a.attempt_ref.clone()),
-                    "revision": latest_attempt.as_ref().map(|a| a.intent_revision),
+                    "revision": latest_attempt.as_ref().map(|a| a.revision),
                 })),
             ),
             _ => IpcResponse::uncertain("unexpected_admission_state", UNCERTAIN_DIRECTIVE, None),

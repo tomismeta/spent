@@ -312,9 +312,7 @@ impl Drop for ChildDaemonGuard {
 
 fn corpus_target_toml(relay_addr: SocketAddr, extra_limits: &str) -> String {
     format!(
-        r#"schema = 1
-
-[target]
+        r#"[target]
 origin = "https://api.github.com"
 traffic = "github"
 identity_path = "/user"
@@ -399,8 +397,16 @@ fn make_inproc_target(relay_addr: SocketAddr, extra_limits: &str) -> (PathBuf, P
     )
     .unwrap();
     let canon = canonicalize_root_and_check_sockets(&root).unwrap();
-    let store =
-        AuthorityStore::init(&canon.path, "https://api.github.com", "none", Some(&anchor)).unwrap();
+    let pd = "0".repeat(64);
+    let store = AuthorityStore::init(
+        &canon.path,
+        "https://api.github.com",
+        "none",
+        &pd,
+        None,
+        Some(&anchor),
+    )
+    .unwrap();
     drop(store);
     (base, canon.path, anchor)
 }
@@ -508,7 +514,7 @@ fn group_01_kill_before_admission_commit() {
         read_preface(&mut partial, Instant::now() + Duration::from_secs(3)),
         Ok(ServerPreface::Ready { .. })
     ));
-    partial.write_all(b"SPQ2\x00\x00\x00\x40{").unwrap();
+    partial.write_all(b"SPRQ\x00\x00\x00\x40{").unwrap();
     partial.flush().unwrap();
     thread::sleep(Duration::from_millis(30));
     guard.kill_now();
@@ -518,9 +524,11 @@ fn group_01_kill_before_admission_commit() {
     {
         let db = Connection::open(root.join("effects.sqlite3")).unwrap();
         let seq: i64 = db
-            .query_row("SELECT dispatch_seq FROM authority WHERE id = 1", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT admission_seq FROM authority WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         let cnt: i64 = db
             .query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get(0))
@@ -567,8 +575,12 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
 
     let prefix = sha256_hex(root.to_string_lossy().as_bytes())[..32].to_owned();
     let witness_path = anchor.join(format!("{prefix}.witness"));
-    let before_w: Value = serde_json::from_slice(&std::fs::read(&witness_path).unwrap()).unwrap();
-    assert_eq!(before_w["dispatch_seq"], 0);
+    let read_w = |p: &Path| -> Value {
+        let raw = std::fs::read(p).unwrap();
+        serde_json::from_slice(&raw[b"SPENT-WITNESS-2\n".len()..]).unwrap()
+    };
+    let before_w = read_w(&witness_path);
+    assert_eq!(before_w["admission_seq"], 0);
 
     // Fail witness advancement on a real production submission after SQLite commit:
     // DispatchPermit is never issued, so zero HTTP bytes leave the process.
@@ -590,7 +602,7 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
     // Live inspect and list must expose unknown / operator_required (never phantom in_flight) before restart.
     let live_insp = d1.handle_agent_request(
         euid(),
-        AgentRequest::Inspect {
+        AgentRequest::InspectWork {
             work_key: "g2-wk".into(),
         },
     );
@@ -606,7 +618,7 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
             route: None,
             since_unix: None,
             limit: Some(10),
-            unresolved: false,
+            scope: spent::ipc::AgentListScope::Works,
         },
     );
     assert_eq!(live_list.exit_code, 0);
@@ -620,7 +632,7 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
             route: None,
             since_unix: None,
             limit: Some(10),
-            unresolved: true,
+            scope: spent::ipc::AgentListScope::UnresolvedWorks,
         },
     );
     assert_eq!(live_unres.exit_code, 0);
@@ -633,9 +645,11 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
     let (att_ref, db_seq, att_state): (String, i64, String) = {
         let db_chk = Connection::open(root.join("effects.sqlite3")).unwrap();
         let seq: i64 = db_chk
-            .query_row("SELECT dispatch_seq FROM authority WHERE id = 1", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT admission_seq FROM authority WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         let (aref, st): (String, String) = db_chk
             .query_row("SELECT attempt_ref, state FROM attempts LIMIT 1", [], |r| {
@@ -646,8 +660,8 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
     };
     assert_eq!(db_seq, 1);
     assert_eq!(att_state, "admitted");
-    let still_zero: Value = serde_json::from_slice(&std::fs::read(&witness_path).unwrap()).unwrap();
-    assert_eq!(still_zero["dispatch_seq"], 0);
+    let still_zero = read_w(&witness_path);
+    assert_eq!(still_zero["admission_seq"], 0);
 
     // First recovery attempt while anchor is still unwritable must fail without settling orphan.
     assert!(AuthorityStore::open_existing(&root, Some(&anchor)).is_err());
@@ -664,7 +678,7 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
     };
     assert_eq!(state_after_failed_repair, "admitted");
 
-    // Second crash window: witness repairs to seq 1, then orphan scan fails on SQLite write.
+    // Extra trigger tampering must be rejected before touching the witness.
     {
         let saboteur = Connection::open(root.join("effects.sqlite3")).unwrap();
         saboteur
@@ -674,14 +688,31 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
             )
             .unwrap();
     }
-    assert!(AuthorityStore::open_existing(&root, Some(&anchor)).is_err());
-    let repaired_w: Value = serde_json::from_slice(&std::fs::read(&witness_path).unwrap()).unwrap();
-    assert_eq!(repaired_w["dispatch_seq"], 1);
+    let trig_err = AuthorityStore::open_existing(&root, Some(&anchor))
+        .err()
+        .expect("extra trigger must fail schema verification before witness repair");
+    assert!(
+        trig_err.contains("effects schema mismatch"),
+        "err={trig_err}"
+    );
+    assert_eq!(read_w(&witness_path)["admission_seq"], 0);
     {
         let fixer = Connection::open(root.join("effects.sqlite3")).unwrap();
         fixer
             .execute_batch("DROP TRIGGER fail_orphan_scan;")
             .unwrap();
+    }
+
+    // Second crash window: witness repairs to seq 1, then orphan scan fails on SQLite write lock.
+    {
+        let mut locker = Connection::open(root.join("effects.sqlite3")).unwrap();
+        let tx = locker
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(AuthorityStore::open_existing(&root, Some(&anchor)).is_err());
+        let repaired_w = read_w(&witness_path);
+        assert_eq!(repaired_w["admission_seq"], 1);
+        drop(tx);
     }
 
     // Final recovery settles orphan to unknown; replay returns exit 4 with zero upstream writes:
@@ -702,15 +733,36 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
     assert_eq!(mock.committed(), 0);
     drop(d2);
 
-    // Witness lag without a matching admitted attempt must still fail closed.
-    let db3 = Connection::open(root.join("effects.sqlite3")).unwrap();
-    db3.execute("UPDATE authority SET dispatch_seq = 2 WHERE id = 1", [])
+    // Forged admission_seq without matching attempts fails relational invariants.
+    {
+        let db3 = Connection::open(root.join("effects.sqlite3")).unwrap();
+        db3.execute("UPDATE authority SET admission_seq = 2 WHERE id = 1", [])
+            .unwrap();
+    }
+    let rel_err = AuthorityStore::open_existing(&root, Some(&anchor))
+        .err()
+        .expect("forged admission_seq must fail relational invariant check");
+    assert!(
+        rel_err.contains("attempts relational invariant violation"),
+        "err={rel_err}"
+    );
+    // Forged 1-step continuity_seq with wrong prev_witness_digest fails witness continuity.
+    {
+        let db3 = Connection::open(root.join("effects.sqlite3")).unwrap();
+        let bad_prev = "f".repeat(64);
+        db3.execute(
+            "UPDATE authority SET admission_seq = 1, continuity_seq = continuity_seq + 1, prev_witness_digest = ?1 WHERE id = 1",
+            rusqlite::params![bad_prev],
+        )
         .unwrap();
-    drop(db3);
+    }
     let lag_err = AuthorityStore::open_existing(&root, Some(&anchor))
         .err()
-        .expect("witness lag without matching admitted attempt must fail closed");
-    assert!(lag_err.contains("without matching crash-window orphan"));
+        .expect("forged 1-step continuity_seq must fail witness continuity");
+    assert!(
+        lag_err.contains("witness continuity mismatch"),
+        "err={lag_err}"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -944,7 +996,7 @@ fn group_06_disconnect_client_after_durable_persist() {
     while Instant::now() < deadline {
         let insp = send_ipc_request(
             &canon.agent_socket,
-            &AgentRequest::Inspect {
+            &AgentRequest::InspectWork {
                 work_key: "g6-wk".into(),
             },
             256 * 1024,
@@ -1079,7 +1131,7 @@ fn group_08_race_live_sender_against_operator_resolve() {
     rx_entered.recv_timeout(Duration::from_secs(5)).unwrap();
     let insp = daemon.handle_agent_request(
         euid(),
-        AgentRequest::Inspect {
+        AgentRequest::InspectWork {
             work_key: "g8-wk".into(),
         },
     );
@@ -1253,14 +1305,30 @@ fn group_10_root_or_witness_removal_replacement_and_seq_mismatch() {
     std::fs::remove_file(&witness_path).unwrap();
     assert!(AuthorityStore::open_existing(&root, Some(&anchor)).is_err());
 
-    let mut bad_uuid: Value = serde_json::from_slice(&orig_witness).unwrap();
+    let mut bad_uuid: Value =
+        serde_json::from_slice(&orig_witness[b"SPENT-WITNESS-2\n".len()..]).unwrap();
     bad_uuid["authority_uuid"] = Value::String("00000000-0000-4000-8000-000000000000".into());
-    std::fs::write(&witness_path, serde_json::to_vec(&bad_uuid).unwrap()).unwrap();
+    std::fs::write(
+        &witness_path,
+        format!(
+            "SPENT-WITNESS-2\n{}\n",
+            serde_json::to_string(&bad_uuid).unwrap()
+        ),
+    )
+    .unwrap();
     assert!(AuthorityStore::open_existing(&root, Some(&anchor)).is_err());
 
-    let mut ahead: Value = serde_json::from_slice(&orig_witness).unwrap();
-    ahead["dispatch_seq"] = Value::Number(99.into());
-    std::fs::write(&witness_path, serde_json::to_vec(&ahead).unwrap()).unwrap();
+    let mut ahead: Value =
+        serde_json::from_slice(&orig_witness[b"SPENT-WITNESS-2\n".len()..]).unwrap();
+    ahead["admission_seq"] = Value::Number(99.into());
+    std::fs::write(
+        &witness_path,
+        format!(
+            "SPENT-WITNESS-2\n{}\n",
+            serde_json::to_string(&ahead).unwrap()
+        ),
+    )
+    .unwrap();
     assert!(AuthorityStore::open_existing(&root, Some(&anchor)).is_err());
 
     std::fs::write(&witness_path, &orig_witness).unwrap();
@@ -1269,6 +1337,7 @@ fn group_10_root_or_witness_removal_replacement_and_seq_mismatch() {
     let daemon = TargetDaemon::open(canon, Some(&anchor)).unwrap();
     daemon.verify_binding_live(true).unwrap();
     daemon.handle_admin_request(euid(), AdminRequest::Resume);
+    let live_witness = std::fs::read(&witness_path).unwrap();
 
     std::fs::remove_file(&witness_path).unwrap();
     let r_missing_w = daemon.handle_agent_request(
@@ -1283,7 +1352,7 @@ fn group_10_root_or_witness_removal_replacement_and_seq_mismatch() {
     assert_eq!(r_missing_w.exit_code, 4);
     assert_eq!(mock.physical(), 0);
 
-    std::fs::write(&witness_path, &orig_witness).unwrap();
+    std::fs::write(&witness_path, &live_witness).unwrap();
     std::fs::set_permissions(&witness_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let moved_root = base.join("r-moved");
     std::fs::rename(&root, &moved_root).unwrap();
@@ -2239,7 +2308,7 @@ fn group_20_sigint_drains_active_read_and_positive_lookup_reconciliation() {
     guard.child = Some(spawn_child_daemon(&root));
     let insp = send_ipc_request(
         &canon.admin_socket,
-        &AdminRequest::Inspect {
+        &AdminRequest::InspectWork {
             work_key: "g20-wk".into(),
         },
         256 * 1024,
@@ -3215,8 +3284,1112 @@ fn group_24_real_stale_db_restore_and_killed_caller_process() {
     }
     let combined = format!("{out_buf}\n{err_buf}");
     assert!(
-        combined.contains("witness dispatch_seq (2) is ahead of database dispatch_seq (1); stale database restore detected"),
-        "expected exact stale-DB witness diagnosis, got: {combined}"
+        combined.contains("witness continuity mismatch"),
+        "expected stale-DB witness continuity mismatch diagnosis, got: {combined}"
     );
+    assert_eq!(mock.physical(), 2);
+}
+
+fn corpus_alt_gid() -> u32 {
+    let out = Command::new("id").arg("-G").output().unwrap();
+    assert!(out.status.success());
+    let my_gid = spent::os::egid();
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .find(|&g| g != my_gid)
+        .expect("test user must belong to at least one supplementary group")
+}
+
+fn approval_corpus_toml(
+    relay_addr: SocketAddr,
+    op_uid: u32,
+    adm_limit: i64,
+    sum_limit: i64,
+    above_val: i64,
+    ttl_secs: u64,
+) -> String {
+    format!(
+        r#"[target]
+origin = "https://api.example.com"
+identity_path = "/user"
+identity_pointer = "/id"
+loopback_relay = "http://{relay_addr}"
+operator_uid = {op_uid}
+
+[allowance.admissions]
+limit = {adm_limit}
+
+[allowance.sum]
+field = "amount"
+unit_field = "currency"
+unit_value = "usd"
+limit = {sum_limit}
+
+[routes.pay]
+kind = "mutation"
+method = "POST"
+path = "/pay"
+idempotency_key_header = "Idempotency-Key"
+body_required = ["amount", "currency"]
+body_allowed = ["amount", "currency"]
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+
+[routes.pay.body_bounds]
+amount = {{ min_int = 0, max_int = 10000 }}
+currency = {{ enum = ["usd"] }}
+
+[routes.pay.approval]
+above = {{ field = "amount", value = {above_val} }}
+ttl_secs = {ttl_secs}
+"#
+    )
+}
+
+fn make_two_uid_child_target(toml: &str) -> (PathBuf, PathBuf, PathBuf, Vec<PathBuf>) {
+    let id = random_uuid_v4().unwrap();
+    let base = PathBuf::from(format!("/tmp/spent-cc4-{}", &id[..8]));
+    let root = base.join("r");
+    std::fs::create_dir_all(&root).unwrap();
+    spent::os::lchown_gid(&root, corpus_alt_gid()).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o710)).unwrap();
+    std::fs::write(root.join("target.toml"), toml).unwrap();
+    std::fs::set_permissions(
+        root.join("target.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    let home = account_home_for_uid(euid()).unwrap();
+    let prefix = sha256_hex(canon.path.to_string_lossy().as_bytes())[..32].to_owned();
+    let anchor_dir = home.join(".spent-targets");
+    let witness_path = anchor_dir.join(format!("{prefix}.witness"));
+    let anchor_files = vec![
+        anchor_dir.join(format!("{prefix}.lock")),
+        witness_path.clone(),
+    ];
+
+    let bin = env!("CARGO_BIN_EXE_spent");
+    let chk = Command::new(bin)
+        .args(["--root", canon.path.to_str().unwrap(), "check"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        chk.status.code(),
+        Some(0),
+        "two-UID check failed: {}",
+        String::from_utf8_lossy(&chk.stdout)
+    );
+    let init = Command::new(bin)
+        .args(["--root", canon.path.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "two-UID init failed: {}",
+        String::from_utf8_lossy(&init.stdout)
+    );
+    std::fs::set_permissions(
+        canon.path.join("effects.sqlite3"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    (base, canon.path, witness_path, anchor_files)
+}
+
+#[test]
+fn group_25_approval_creation_crash_and_idempotent_retry() {
+    let mock = CorpusUpstream::start();
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(100).max(1000);
+    let toml = approval_corpus_toml(mock.addr, op_uid, 10, 50000, 1000, 600);
+    let (base, root, witness_path, anchor_files) = make_two_uid_child_target(&toml);
+    let mut guard = ChildDaemonGuard {
+        child: None,
+        base,
+        anchor_files,
+    };
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+
+    let (aref, exp1) = {
+        let d = TargetDaemon::open(canon.clone(), None).unwrap();
+        assert_eq!(
+            d.handle_admin_request(op_uid, AdminRequest::Resume)
+                .exit_code,
+            0
+        );
+        let witness_before_create = std::fs::read(&witness_path).unwrap();
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g25-wk".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2);
+        assert_eq!(r.status, "approval_pending");
+        let aref = r.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let exp1 = r.data.as_ref().unwrap()["expires_at_unix"]
+            .as_i64()
+            .unwrap();
+        drop(d);
+        std::fs::write(&witness_path, witness_before_create).unwrap();
+        (aref, exp1)
+    };
+    assert_eq!(mock.physical(), 0);
+
+    guard.child = Some(spawn_child_daemon(&root));
+    let (rc_list, v_list) = run_spent_cli_json(&root, &["list", "--pending-approvals"]);
+    assert_eq!(rc_list, 0);
+    assert_eq!(v_list["data"]["approvals"][0]["approval_ref"], aref);
+
+    guard.kill_now();
+    guard.child = Some(spawn_child_daemon(&root));
+    let (rc_insp, v_insp) = run_spent_cli_json(&root, &["inspect", "--approval-ref", &aref]);
+    assert_eq!(rc_insp, 0);
+    assert_eq!(v_insp["data"]["state"], "pending");
+    assert_eq!(v_insp["data"]["expires_at_unix"], exp1);
+
+    send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
+    assert_eq!(
+        wait_child_exit(guard.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    guard.child = None;
+
+    {
+        let d = TargetDaemon::open(canon, None).unwrap();
+        let retry = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g25-wk".into()),
+                params_json: r#"{"currency":"usd","amount":3000}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(retry.exit_code, 2);
+        assert_eq!(retry.status, "approval_pending");
+        assert_eq!(retry.data.as_ref().unwrap()["approval_ref"], aref);
+        assert_eq!(retry.data.as_ref().unwrap()["expires_at_unix"], exp1);
+    }
+    assert_eq!(mock.physical(), 0);
+
+    guard.child = Some(spawn_child_daemon(&root));
+    mock.push(CorpusAction::Respond {
+        status: 201,
+        headers: vec![],
+        body: r#"{"id":"g25-ok"}"#.into(),
+    });
+    let (rc_app, v_app) =
+        run_spent_cli_json(&root, &["approve", &aref, "--confirm", "--wait", "5"]);
+    assert_eq!(rc_app, 0, "approve failed: {v_app}");
+    assert_eq!(v_app["data"]["approval_ref"], aref);
+    assert_eq!(mock.physical(), 1);
+}
+
+#[test]
+fn group_26_approval_denial_witness_rollback_refusal() {
+    let mock = CorpusUpstream::start();
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(100).max(1000);
+    let toml = approval_corpus_toml(mock.addr, op_uid, 10, 50000, 1000, 600);
+    let (base, root, _witness_path, anchor_files) = make_two_uid_child_target(&toml);
+    let backup_db = base.join("pre_deny.sqlite3");
+    let mut guard = ChildDaemonGuard {
+        child: None,
+        base,
+        anchor_files,
+    };
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+
+    let aref = {
+        let d = TargetDaemon::open(canon, None).unwrap();
+        assert_eq!(
+            d.handle_admin_request(op_uid, AdminRequest::Resume)
+                .exit_code,
+            0
+        );
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g26-wk".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2);
+        r.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    std::fs::copy(root.join("effects.sqlite3"), &backup_db).unwrap();
+
+    guard.child = Some(spawn_child_daemon(&root));
+    let (rc_deny, v_deny) =
+        run_spent_cli_json(&root, &["deny", &aref, "--reason", "blocked-by-ops"]);
+    assert_eq!(rc_deny, 0, "deny failed: {v_deny}");
+    assert_eq!(v_deny["data"]["state"], "denied");
+
+    send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
+    assert_eq!(
+        wait_child_exit(guard.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    guard.child = None;
+
+    let _ = std::fs::remove_file(root.join("effects.sqlite3-wal"));
+    let _ = std::fs::remove_file(root.join("effects.sqlite3-shm"));
+    std::fs::copy(&backup_db, root.join("effects.sqlite3")).unwrap();
+    std::fs::set_permissions(
+        root.join("effects.sqlite3"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_spent");
+    let out = Command::new(bin)
+        .env_remove("NOTIFY_SOCKET")
+        .args(["--root", root.to_str().unwrap(), "run"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("witness continuity mismatch"),
+        "expected denial rollback refusal, got: {combined}"
+    );
+    assert_eq!(mock.physical(), 0);
+}
+
+#[test]
+fn group_27_approval_commit_crash_before_witness_and_double_crash() {
+    let mock = CorpusUpstream::start();
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(100).max(1000);
+    let toml = approval_corpus_toml(mock.addr, op_uid, 10, 50000, 1000, 600);
+    let (base, root, witness_path, anchor_files) = make_two_uid_child_target(&toml);
+    let mut guard = ChildDaemonGuard {
+        child: None,
+        base,
+        anchor_files,
+    };
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+
+    let aref = {
+        let d = TargetDaemon::open(canon.clone(), None).unwrap();
+        assert_eq!(
+            d.handle_admin_request(op_uid, AdminRequest::Resume)
+                .exit_code,
+            0
+        );
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g27-wk".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2);
+        r.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let (tx_in, rx_in) = mpsc::channel();
+    let (tx_rel, rx_rel) = mpsc::channel();
+    mock.push(CorpusAction::CommitAndHold {
+        entered: tx_in,
+        release: rx_rel,
+    });
+    guard.child = Some(spawn_child_daemon(&root));
+    let root_c = root.clone();
+    let aref_c = aref.clone();
+    let app_thread = thread::spawn(move || {
+        run_spent_cli_json(&root_c, &["approve", &aref_c, "--confirm", "--wait", "5"])
+    });
+    rx_in
+        .recv_timeout(Duration::from_secs(5))
+        .expect("approved write did not reach mock upstream");
+    guard.kill_now();
+    let _ = tx_rel.send(None);
+    let (rc_lost, _) = app_thread.join().unwrap();
+    assert_eq!(rc_lost, 4);
+    assert_eq!(mock.physical(), 1);
+
+    guard.child = Some(spawn_child_daemon(&root));
+    let (rc_twice, v_twice) =
+        run_spent_cli_json(&root, &["approve", &aref, "--confirm", "--wait", "5"]);
+    assert_eq!(rc_twice, 3);
+    assert_eq!(v_twice["status"], "approval_consumed");
+    let (rc_insp, v_insp) = run_spent_cli_json(&root, &["inspect", "--approval-ref", &aref]);
+    assert_eq!(rc_insp, 0);
+    assert_eq!(v_insp["data"]["state"], "consumed");
+    assert_eq!(v_insp["data"]["attempt"]["state"], "unknown");
+    assert_eq!(mock.physical(), 1);
+    send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
+    assert_eq!(
+        wait_child_exit(guard.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    guard.child = None;
+
+    let aref2 = {
+        let d = TargetDaemon::open(canon.clone(), None).unwrap();
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g27-wk2".into()),
+                params_json: r#"{"amount":2000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2);
+        r.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let witness_before_consume = std::fs::read(&witness_path).unwrap();
+    let (tx_in2, rx_in2) = mpsc::channel();
+    let (tx_rel2, rx_rel2) = mpsc::channel();
+    mock.push(CorpusAction::CommitAndHold {
+        entered: tx_in2,
+        release: rx_rel2,
+    });
+    guard.child = Some(spawn_child_daemon(&root));
+    let root_c2 = root.clone();
+    let aref2_c = aref2.clone();
+    let app_t2 = thread::spawn(move || {
+        run_spent_cli_json(&root_c2, &["approve", &aref2_c, "--confirm", "--wait", "5"])
+    });
+    rx_in2
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second approved write did not reach upstream");
+    guard.kill_now();
+    let _ = tx_rel2.send(None);
+    let _ = app_t2.join().unwrap();
+    std::fs::write(&witness_path, witness_before_consume).unwrap();
+
+    let locker = Connection::open(root.join("effects.sqlite3")).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    assert!(AuthorityStore::open_existing(&canon.path, None).is_err());
+    locker.execute_batch("ROLLBACK;").unwrap();
+    drop(locker);
+
+    let (store, orphans) = AuthorityStore::open_existing(&canon.path, None).unwrap();
+    assert_eq!(orphans, 1);
+    drop(store);
+    assert_eq!(mock.physical(), 2);
+}
+
+#[test]
+fn group_28_last_allowance_concurrent_approvals_admissions_and_sum() {
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(100).max(1000);
+
+    for (adm_lim, sum_lim, expected_err) in [
+        (1, 50000, "admission_limit_exceeded"),
+        (10, 5000, "sum_limit_exceeded"),
+    ] {
+        let mock = CorpusUpstream::start();
+        let toml = approval_corpus_toml(mock.addr, op_uid, adm_lim, sum_lim, 1000, 600);
+        let (base, root, _w, anchor_files) = make_two_uid_child_target(&toml);
+        let mut guard = ChildDaemonGuard {
+            child: None,
+            base,
+            anchor_files,
+        };
+        let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+
+        let (ref_a, ref_b) = {
+            let d = TargetDaemon::open(canon, None).unwrap();
+            assert_eq!(
+                d.handle_admin_request(op_uid, AdminRequest::Resume)
+                    .exit_code,
+                0
+            );
+            let ra = d.handle_agent_request(
+                agent_uid,
+                AgentRequest::Call {
+                    route: "pay".into(),
+                    work_key: Some("g28-a".into()),
+                    params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                    wait_secs: 5,
+                },
+            );
+            let rb = d.handle_agent_request(
+                agent_uid,
+                AgentRequest::Call {
+                    route: "pay".into(),
+                    work_key: Some("g28-b".into()),
+                    params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                    wait_secs: 5,
+                },
+            );
+            assert_eq!(ra.exit_code, 2);
+            assert_eq!(rb.exit_code, 2);
+            (
+                ra.data.as_ref().unwrap()["approval_ref"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                rb.data.as_ref().unwrap()["approval_ref"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+
+        guard.child = Some(spawn_child_daemon(&root));
+        mock.push(CorpusAction::Respond {
+            status: 201,
+            headers: vec![],
+            body: r#"{"id":"g28-win"}"#.into(),
+        });
+        let r1 = root.clone();
+        let r2 = root.clone();
+        let a1 = ref_a.clone();
+        let a2 = ref_b.clone();
+        let t1 = thread::spawn(move || {
+            run_spent_cli_json(&r1, &["approve", &a1, "--confirm", "--wait", "5"])
+        });
+        let t2 = thread::spawn(move || {
+            run_spent_cli_json(&r2, &["approve", &a2, "--confirm", "--wait", "5"])
+        });
+        let res1 = t1.join().unwrap();
+        let res2 = t2.join().unwrap();
+        let results = [res1, res2];
+        let winners: Vec<_> = results.iter().filter(|(rc, _)| *rc == 0).collect();
+        let losers: Vec<_> = results.iter().filter(|(rc, _)| *rc == 3).collect();
+        assert_eq!(winners.len(), 1, "expected 1 winner: {results:?}");
+        assert_eq!(losers.len(), 1, "expected 1 loser: {results:?}");
+        assert_eq!(losers[0].1["status"], expected_err);
+        assert!(losers[0].1.get("retry_after").is_none());
+        assert_eq!(mock.physical(), 1);
+
+        let (rc_list, v_list) = run_spent_cli_json(&root, &["list", "--pending-approvals"]);
+        assert_eq!(rc_list, 0);
+        assert_eq!(
+            v_list["data"]["approvals"].as_array().unwrap().len(),
+            1,
+            "losing approval row must remain intact pending"
+        );
+    }
+}
+
+#[test]
+fn group_29_policy_operator_and_credential_drift_between_review_and_approve() {
+    let mock = CorpusUpstream::start();
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(100).max(1000);
+    let toml1 = approval_corpus_toml(mock.addr, op_uid, 10, 50000, 1000, 600);
+    let (base, root, _w, anchor_files) = make_two_uid_child_target(&toml1);
+    let mut guard = ChildDaemonGuard {
+        child: None,
+        base,
+        anchor_files,
+    };
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+
+    let aref_policy = {
+        let d = TargetDaemon::open(canon.clone(), None).unwrap();
+        assert_eq!(
+            d.handle_admin_request(op_uid, AdminRequest::Resume)
+                .exit_code,
+            0
+        );
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g29-pol".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2);
+        r.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let toml_drift = approval_corpus_toml(mock.addr, op_uid, 10, 50000, 1500, 600);
+    std::fs::write(root.join("target.toml"), &toml_drift).unwrap();
+    guard.child = Some(spawn_child_daemon(&root));
+    let (rc_p, v_p) = run_spent_cli_json(&root, &["approve", &aref_policy, "--confirm"]);
+    assert_eq!(rc_p, 3);
+    assert_eq!(v_p["status"], "approval_invalidated");
+    send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
+    assert_eq!(
+        wait_child_exit(guard.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    guard.child = None;
+
+    let aref_op = {
+        let d = TargetDaemon::open(canon.clone(), None).unwrap();
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g29-op".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2);
+        r.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let toml_op_drift =
+        approval_corpus_toml(mock.addr, op_uid.wrapping_add(1), 10, 50000, 1500, 600);
+    std::fs::write(root.join("target.toml"), &toml_op_drift).unwrap();
+    guard.child = Some(spawn_child_daemon(&root));
+    let (rc_op_i, v_op_i) = run_spent_cli_json(&root, &["inspect", "--approval-ref", &aref_op]);
+    assert_eq!(rc_op_i, 0);
+    assert_eq!(v_op_i["data"]["state"], "invalidated");
+    send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
+    assert_eq!(
+        wait_child_exit(guard.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    guard.child = None;
+
+    let aref_cred = {
+        std::fs::write(root.join("target.toml"), &toml1).unwrap();
+        let d = TargetDaemon::open(canon.clone(), None).unwrap();
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g29-cred".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2);
+        r.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    {
+        let (mut store, _) = AuthorityStore::open_existing(&canon.path, None).unwrap();
+        let auth = store.load_authority().unwrap();
+        assert!(
+            store
+                .activate_rotated_credential(
+                    &auth.authority_uuid,
+                    &auth.target_origin,
+                    auth.principal_id.as_deref().unwrap(),
+                    auth.binding_fp.as_deref().unwrap(),
+                    &auth.credential_fp,
+                    &"f".repeat(64),
+                )
+                .unwrap()
+        );
+    }
+    guard.child = Some(spawn_child_daemon(&root));
+    let (rc_paused, v_paused) = run_spent_cli_json(&root, &["approve", &aref_cred, "--confirm"]);
+    assert_eq!(rc_paused, 2);
+    assert_eq!(v_paused["status"], "paused");
+    let (rc_h, v_h) = run_spent_cli_json(&root, &["health"]);
+    assert_eq!(rc_h, 0);
+    assert_eq!(v_h["data"]["pause_reason"], "credential_drift_detected");
+    assert_eq!(mock.physical(), 0);
+}
+
+#[test]
+fn group_30_aborted_local_retry_with_approval_and_idempotency_parity() {
+    let mock = CorpusUpstream::start();
+    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(100).max(1000);
+    let toml_dead = approval_corpus_toml(dead_addr, op_uid, 10, 50000, 1000, 600);
+    let (base, root, _w, anchor_files) = make_two_uid_child_target(&toml_dead);
+    let mut guard = ChildDaemonGuard {
+        child: None,
+        base,
+        anchor_files,
+    };
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+
+    let toml_live = approval_corpus_toml(mock.addr, op_uid, 10, 50000, 1000, 600);
+    std::fs::write(root.join("target.toml"), &toml_live).unwrap();
+    let aref1 = {
+        let d = TargetDaemon::open(canon.clone(), None).unwrap();
+        assert_eq!(
+            d.handle_admin_request(op_uid, AdminRequest::Resume)
+                .exit_code,
+            0
+        );
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g30-wk".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2);
+        r.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    std::fs::write(root.join("target.toml"), &toml_live).unwrap();
+    let idem1 = {
+        let db = Connection::open(root.join("effects.sqlite3")).unwrap();
+        let raw_frozen: String = db
+            .query_row(
+                "SELECT frozen_request_json FROM approvals WHERE approval_ref = ?1",
+                rusqlite::params![aref1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let fv: Value = serde_json::from_str(&raw_frozen).unwrap();
+        fv["projection"]["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    guard.child = Some(spawn_child_daemon(&root));
+    let (rc_pause, _) = run_spent_cli_json(&root, &["pause", "--reason", "hold"]);
+    assert_eq!(rc_pause, 0);
+    let (rc_res, _) = run_spent_cli_json(&root, &["resume"]);
+    assert_eq!(rc_res, 0);
+    send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
+    assert_eq!(
+        wait_child_exit(guard.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    guard.child = None;
+
+    std::fs::write(root.join("target.toml"), &toml_live).unwrap();
+    let dead_mock = CorpusUpstream::start();
+    let dead_port_addr = dead_mock.addr;
+    drop(dead_mock);
+    let toml_no_id_dead = approval_corpus_toml(dead_port_addr, op_uid, 10, 50000, 1000, 600)
+        .replace(
+            "identity_path = \"/user\"\nidentity_pointer = \"/id\"\n",
+            "",
+        );
+    let toml_no_id_live = approval_corpus_toml(mock.addr, op_uid, 10, 50000, 1000, 600).replace(
+        "identity_path = \"/user\"\nidentity_pointer = \"/id\"\n",
+        "",
+    );
+    let _ = idem1;
+    drop(guard);
+
+    let (base2, root2, _w2, anchor_files2) = make_two_uid_child_target(&toml_no_id_dead);
+    let mut guard2 = ChildDaemonGuard {
+        child: None,
+        base: base2,
+        anchor_files: anchor_files2,
+    };
+    let canon2 = canonicalize_root_and_check_sockets(&root2).unwrap();
+    let aref_ab = {
+        let d = TargetDaemon::open(canon2.clone(), None).unwrap();
+        assert_eq!(
+            d.handle_admin_request(op_uid, AdminRequest::Resume)
+                .exit_code,
+            0
+        );
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g30-abort-wk".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2);
+        r.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    guard2.child = Some(spawn_child_daemon(&root2));
+    let (rc_ab, v_ab) =
+        run_spent_cli_json(&root2, &["approve", &aref_ab, "--confirm", "--wait", "5"]);
+    assert_eq!(rc_ab, 2, "expected aborted_local: {v_ab}");
+    assert_eq!(v_ab["status"], "aborted_local");
+    let att1 = v_ab["data"]["attempt_ref"].as_str().unwrap().to_owned();
+    send_signal_to_child(guard2.child.as_mut().unwrap(), "-TERM");
+    assert_eq!(
+        wait_child_exit(guard2.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    guard2.child = None;
+
+    let first_idem: String = Connection::open(root2.join("effects.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT idempotency_key FROM attempts WHERE attempt_ref = ?1",
+            rusqlite::params![att1],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    std::fs::write(root2.join("target.toml"), &toml_no_id_live).unwrap();
+    let aref_retry = {
+        let d = TargetDaemon::open(canon2, None).unwrap();
+        let r = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g30-abort-wk".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r.exit_code, 2);
+        assert_eq!(r.status, "approval_pending");
+        r.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    guard2.child = Some(spawn_child_daemon(&root2));
+    let (rc_ir, v_ir) = run_spent_cli_json(&root2, &["inspect", "--approval-ref", &aref_retry]);
+    assert_eq!(rc_ir, 0);
+    assert_eq!(v_ir["data"]["prior_attempt_ref"], att1);
+    assert_eq!(v_ir["data"]["request"]["idempotency_key"], first_idem);
+
+    mock.push(CorpusAction::Respond {
+        status: 201,
+        headers: vec![],
+        body: r#"{"id":"g30-ok"}"#.into(),
+    });
+    let (rc_ok, v_ok) = run_spent_cli_json(
+        &root2,
+        &["approve", &aref_retry, "--confirm", "--wait", "5"],
+    );
+    assert_eq!(rc_ok, 0, "retry approve failed: {v_ok}");
+    assert_eq!(mock.physical(), 1);
+    assert_eq!(
+        mock.recorded.lock().unwrap()[0].idem_key.as_deref(),
+        Some(first_idem.as_str())
+    );
+}
+
+#[test]
+fn group_31_allowance_limit_bump_restart_preserves_usage_and_approvals() {
+    let mock = CorpusUpstream::start();
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(100).max(1000);
+    let toml_hi = approval_corpus_toml(mock.addr, op_uid, 2, 6000, 2500, 600);
+    let (base, root, _w, anchor_files) = make_two_uid_child_target(&toml_hi);
+    let mut guard = ChildDaemonGuard {
+        child: None,
+        base,
+        anchor_files,
+    };
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+
+    let aref = {
+        let d = TargetDaemon::open(canon, None).unwrap();
+        assert_eq!(
+            d.handle_admin_request(op_uid, AdminRequest::Resume)
+                .exit_code,
+            0
+        );
+        mock.push(CorpusAction::Respond {
+            status: 201,
+            headers: vec![],
+            body: r#"{"id":"g31-1"}"#.into(),
+        });
+        let r1 = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g31-ungated".into()),
+                params_json: r#"{"amount":2000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r1.exit_code, 0);
+        let r2 = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g31-gated".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r2.exit_code, 2);
+        r2.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let cseq_before: i64 = Connection::open(root.join("effects.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT continuity_seq FROM authority WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    let toml_low = approval_corpus_toml(mock.addr, op_uid, 2, 4000, 2500, 600);
+    std::fs::write(root.join("target.toml"), &toml_low).unwrap();
+    guard.child = Some(spawn_child_daemon(&root));
+    let cseq_after_low: i64 = Connection::open(root.join("effects.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT continuity_seq FROM authority WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cseq_before, cseq_after_low);
+
+    let (rc_low, v_low) = run_spent_cli_json(&root, &["approve", &aref, "--confirm"]);
+    assert_eq!(rc_low, 3);
+    assert_eq!(v_low["status"], "sum_limit_exceeded");
+    assert!(v_low.get("retry_after").is_none());
+    send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
+    assert_eq!(
+        wait_child_exit(guard.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    guard.child = None;
+
+    std::fs::write(root.join("target.toml"), &toml_hi).unwrap();
+    guard.child = Some(spawn_child_daemon(&root));
+    mock.push(CorpusAction::Respond {
+        status: 201,
+        headers: vec![],
+        body: r#"{"id":"g31-2"}"#.into(),
+    });
+    let (rc_ok, v_ok) = run_spent_cli_json(&root, &["approve", &aref, "--confirm", "--wait", "5"]);
+    assert_eq!(rc_ok, 0, "approve after limit bump failed: {v_ok}");
+    let (rc_h, v_h) = run_spent_cli_json(&root, &["health"]);
+    assert_eq!(rc_h, 0);
+    assert_eq!(v_h["data"]["allowance"]["admissions"]["used"], 2);
+    assert_eq!(v_h["data"]["allowance"]["sum"]["used"], 5000);
+    assert_eq!(mock.physical(), 2);
+}
+
+#[test]
+fn group_32_operator_gated_replacement_and_clock_rollback_invalidation() {
+    let mock = CorpusUpstream::start();
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(100).max(1000);
+    let toml = approval_corpus_toml(mock.addr, op_uid, 10, 50000, 2500, 600);
+    let (base, root, _w, anchor_files) = make_two_uid_child_target(&toml);
+    let mut guard = ChildDaemonGuard {
+        child: None,
+        base,
+        anchor_files,
+    };
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+
+    let (unk_att, live_ref, exp_ref) = {
+        let d = TargetDaemon::open(canon.clone(), None).unwrap();
+        assert_eq!(
+            d.handle_admin_request(op_uid, AdminRequest::Resume)
+                .exit_code,
+            0
+        );
+        mock.push(CorpusAction::Respond {
+            status: 500,
+            headers: vec![],
+            body: r#"{"error":"boom"}"#.into(),
+        });
+        let r_unk = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g32-rep".into()),
+                params_json: r#"{"amount":500,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r_unk.exit_code, 4);
+        let unk_att = r_unk.data.as_ref().unwrap()["attempt_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let r_live = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g32-live".into()),
+                params_json: r#"{"amount":3000,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r_live.exit_code, 2);
+        let live_ref = r_live.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let r_exp = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g32-exp".into()),
+                params_json: r#"{"amount":3100,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r_exp.exit_code, 2);
+        let exp_ref = r_exp.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (rc_nonexec, _) = {
+            let resp = d.handle_admin_request(
+                op_uid,
+                AdminRequest::ResolveNotExecuted {
+                    attempt_ref: unk_att.clone(),
+                    reason: "verified-500".into(),
+                    confirm: true,
+                },
+            );
+            (resp.exit_code, resp)
+        };
+        assert_eq!(rc_nonexec, 0);
+
+        let non_op = d.handle_admin_request(
+            op_uid.wrapping_add(50),
+            AdminRequest::ResolveReplace {
+                attempt_ref: unk_att.clone(),
+                params_json: r#"{"amount":500,"currency":"usd"}"#.into(),
+                confirm: true,
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(non_op.exit_code, 3);
+        assert_eq!(non_op.status, "replacement_requires_operator");
+        (unk_att, live_ref, exp_ref)
+    };
+
+    guard.child = Some(spawn_child_daemon(&root));
+    mock.push(CorpusAction::Respond {
+        status: 201,
+        headers: vec![],
+        body: r#"{"id":"g32-rep-ok"}"#.into(),
+    });
+    let (rc_rep, v_rep) = run_spent_cli_json(
+        &root,
+        &[
+            "resolve",
+            &unk_att,
+            "--replace",
+            "--json",
+            r#"{"amount":500,"currency":"usd"}"#,
+            "--confirm",
+            "--wait",
+            "5",
+        ],
+    );
+    assert_eq!(rc_rep, 0, "operator replacement failed: {v_rep}");
+    assert_eq!(v_rep["data"]["revision"], 1);
+    let rep_att = v_rep["data"]["attempt_ref"].as_str().unwrap().to_owned();
+    let (rep_app_ref, rep_by): (Option<String>, Option<u32>) =
+        Connection::open(root.join("effects.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT approval_ref, approved_by_uid FROM attempts WHERE attempt_ref = ?1",
+                rusqlite::params![rep_att],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert!(rep_app_ref.is_none());
+    assert_eq!(rep_by, Some(op_uid));
+
+    send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
+    assert_eq!(
+        wait_child_exit(guard.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    guard.child = None;
+
+    let toml_short = approval_corpus_toml(mock.addr, op_uid, 10, 50000, 2500, 1);
+    std::fs::write(root.join("target.toml"), &toml_short).unwrap();
+    let short_ref = {
+        let d = TargetDaemon::open(canon.clone(), None).unwrap();
+        let r_s = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("g32-short-exp".into()),
+                params_json: r#"{"amount":3200,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r_s.exit_code, 2);
+        r_s.data.as_ref().unwrap()["approval_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    thread::sleep(Duration::from_millis(1200));
+
+    {
+        let mut store = AuthorityStore::open_existing(&canon.path, None).unwrap().0;
+        store
+            .latch_clock_discontinuity("simulated_clock_rollback")
+            .unwrap();
+    }
+
+    guard.child = Some(spawn_child_daemon(&root));
+    let (rc_clk, v_clk) = run_spent_cli_json(&root, &["approve", &short_ref, "--confirm"]);
+    assert_eq!(rc_clk, 3);
+    assert_eq!(v_clk["status"], "clock_discontinuity");
+
+    let (rc_res, v_res) = run_spent_cli_json(&root, &["resume"]);
+    assert_eq!(rc_res, 0, "resume clock reset failed: {v_res}");
+
+    for aref in [live_ref, exp_ref, short_ref] {
+        let (rc_i, v_i) = run_spent_cli_json(&root, &["inspect", "--approval-ref", &aref]);
+        assert_eq!(rc_i, 0);
+        assert_eq!(
+            v_i["data"]["state"], "invalidated",
+            "approval {aref} must be invalidated on resume clock reset, got: {v_i}"
+        );
+        let (rc_a, v_a) = run_spent_cli_json(&root, &["approve", &aref, "--confirm"]);
+        assert_eq!(rc_a, 3);
+        assert_eq!(v_a["status"], "approval_invalidated");
+    }
     assert_eq!(mock.physical(), 2);
 }

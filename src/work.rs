@@ -402,6 +402,172 @@ pub const fn permits_replacement_admission(
     operator_confirmed && matches!(disposition, WorkDisposition::ReplacementRequired)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhaseADecisionCore {
+    Unauthorized,
+    WorkBindingConflict,
+    ReplaySettled,
+    ReturnExistingDisposition,
+    ProceedToPolicy,
+}
+
+pub const fn evaluate_phase_a_precedence(
+    work_exists: bool,
+    caller_matches: bool,
+    route_and_params_match: bool,
+    disposition: WorkDisposition,
+    new_policy_allows: bool,
+) -> PhaseADecisionCore {
+    let _ = new_policy_allows;
+    if !work_exists {
+        return PhaseADecisionCore::ProceedToPolicy;
+    }
+    if !caller_matches {
+        return PhaseADecisionCore::Unauthorized;
+    }
+    if !route_and_params_match {
+        return PhaseADecisionCore::WorkBindingConflict;
+    }
+    match disposition {
+        WorkDisposition::Accepted | WorkDisposition::DispatchedUnverified => {
+            PhaseADecisionCore::ReplaySettled
+        }
+        WorkDisposition::InFlight
+        | WorkDisposition::Unknown
+        | WorkDisposition::Disputed
+        | WorkDisposition::BlockedCapacity
+        | WorkDisposition::ReplacementRequired
+        | WorkDisposition::LocalAbortLimit => PhaseADecisionCore::ReturnExistingDisposition,
+        WorkDisposition::Unseen | WorkDisposition::Eligible => PhaseADecisionCore::ProceedToPolicy,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalLifecycleCore {
+    Pending,
+    Denied,
+    Invalidated,
+    Consumed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalActionCore {
+    Approve,
+    Deny,
+    InvalidateDrift,
+    ResumeClockReset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApprovalTransitionInputCore {
+    pub state: ApprovalLifecycleCore,
+    pub expired: bool,
+    pub operator_distinct: bool,
+    pub policy_and_digest_match: bool,
+    pub allowance_ok: bool,
+    pub lifecycle_running: bool,
+    pub clock_discontinuity: bool,
+    pub action: ApprovalActionCore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApprovalTransitionResultCore {
+    pub next_state: ApprovalLifecycleCore,
+    pub permitted_consumption: bool,
+    pub mutated: bool,
+}
+
+pub const fn apply_approval_transition_core(
+    input: ApprovalTransitionInputCore,
+) -> ApprovalTransitionResultCore {
+    match input.action {
+        ApprovalActionCore::ResumeClockReset => match input.state {
+            ApprovalLifecycleCore::Pending => ApprovalTransitionResultCore {
+                next_state: ApprovalLifecycleCore::Invalidated,
+                permitted_consumption: false,
+                mutated: true,
+            },
+            other => ApprovalTransitionResultCore {
+                next_state: other,
+                permitted_consumption: false,
+                mutated: false,
+            },
+        },
+        ApprovalActionCore::InvalidateDrift => match input.state {
+            ApprovalLifecycleCore::Pending => ApprovalTransitionResultCore {
+                next_state: ApprovalLifecycleCore::Invalidated,
+                permitted_consumption: false,
+                mutated: true,
+            },
+            other => ApprovalTransitionResultCore {
+                next_state: other,
+                permitted_consumption: false,
+                mutated: false,
+            },
+        },
+        ApprovalActionCore::Deny => {
+            if !matches!(input.state, ApprovalLifecycleCore::Pending)
+                || input.expired
+                || !input.operator_distinct
+                || input.clock_discontinuity
+            {
+                return ApprovalTransitionResultCore {
+                    next_state: input.state,
+                    permitted_consumption: false,
+                    mutated: false,
+                };
+            }
+            ApprovalTransitionResultCore {
+                next_state: ApprovalLifecycleCore::Denied,
+                permitted_consumption: false,
+                mutated: true,
+            }
+        }
+        ApprovalActionCore::Approve => {
+            if !matches!(input.state, ApprovalLifecycleCore::Pending) {
+                return ApprovalTransitionResultCore {
+                    next_state: input.state,
+                    permitted_consumption: false,
+                    mutated: false,
+                };
+            }
+            if input.expired || !input.operator_distinct || input.clock_discontinuity {
+                return ApprovalTransitionResultCore {
+                    next_state: ApprovalLifecycleCore::Pending,
+                    permitted_consumption: false,
+                    mutated: false,
+                };
+            }
+            if !input.lifecycle_running {
+                return ApprovalTransitionResultCore {
+                    next_state: ApprovalLifecycleCore::Pending,
+                    permitted_consumption: false,
+                    mutated: false,
+                };
+            }
+            if !input.policy_and_digest_match {
+                return ApprovalTransitionResultCore {
+                    next_state: ApprovalLifecycleCore::Invalidated,
+                    permitted_consumption: false,
+                    mutated: true,
+                };
+            }
+            if !input.allowance_ok {
+                return ApprovalTransitionResultCore {
+                    next_state: ApprovalLifecycleCore::Pending,
+                    permitted_consumption: false,
+                    mutated: false,
+                };
+            }
+            ApprovalTransitionResultCore {
+                next_state: ApprovalLifecycleCore::Consumed,
+                permitted_consumption: true,
+                mutated: true,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,5 +1208,183 @@ mod kani_proofs {
         kani::cover!(any_blocking && disp == WorkDisposition::Accepted);
         kani::cover!(!any_blocking && disp == WorkDisposition::ReplacementRequired);
         kani::cover!(!any_blocking && disp == WorkDisposition::Eligible);
+    }
+
+    #[kani::proof]
+    fn w_existing_disposition_precedes_new_policy() {
+        let work_exists: bool = kani::any();
+        let caller_matches: bool = kani::any();
+        let route_and_params_match: bool = kani::any();
+        let new_policy_allows: bool = kani::any();
+        let d_sel: u8 = kani::any();
+        kani::assume(d_sel < 10);
+        let disp = match d_sel {
+            0 => WorkDisposition::Disputed,
+            1 => WorkDisposition::InFlight,
+            2 => WorkDisposition::Unknown,
+            3 => WorkDisposition::Accepted,
+            4 => WorkDisposition::DispatchedUnverified,
+            5 => WorkDisposition::BlockedCapacity,
+            6 => WorkDisposition::ReplacementRequired,
+            7 => WorkDisposition::LocalAbortLimit,
+            8 => WorkDisposition::Unseen,
+            _ => WorkDisposition::Eligible,
+        };
+        let dec = evaluate_phase_a_precedence(
+            work_exists,
+            caller_matches,
+            route_and_params_match,
+            disp,
+            new_policy_allows,
+        );
+        let dec_alt = evaluate_phase_a_precedence(
+            work_exists,
+            caller_matches,
+            route_and_params_match,
+            disp,
+            !new_policy_allows,
+        );
+        assert_eq!(dec, dec_alt);
+
+        if !work_exists {
+            assert_eq!(dec, PhaseADecisionCore::ProceedToPolicy);
+        } else if !caller_matches {
+            assert_eq!(dec, PhaseADecisionCore::Unauthorized);
+        } else if !route_and_params_match {
+            assert_eq!(dec, PhaseADecisionCore::WorkBindingConflict);
+        } else {
+            match disp {
+                WorkDisposition::Accepted | WorkDisposition::DispatchedUnverified => {
+                    assert_eq!(dec, PhaseADecisionCore::ReplaySettled);
+                }
+                WorkDisposition::InFlight
+                | WorkDisposition::Unknown
+                | WorkDisposition::Disputed
+                | WorkDisposition::BlockedCapacity
+                | WorkDisposition::ReplacementRequired
+                | WorkDisposition::LocalAbortLimit => {
+                    assert_eq!(dec, PhaseADecisionCore::ReturnExistingDisposition);
+                }
+                WorkDisposition::Unseen | WorkDisposition::Eligible => {
+                    assert_eq!(dec, PhaseADecisionCore::ProceedToPolicy);
+                }
+            }
+        }
+        kani::cover!(dec == PhaseADecisionCore::Unauthorized);
+        kani::cover!(dec == PhaseADecisionCore::WorkBindingConflict);
+        kani::cover!(dec == PhaseADecisionCore::ReplaySettled && !new_policy_allows);
+        kani::cover!(dec == PhaseADecisionCore::ReturnExistingDisposition && !new_policy_allows);
+        kani::cover!(dec == PhaseADecisionCore::ProceedToPolicy && work_exists);
+    }
+
+    #[kani::proof]
+    fn w_approval_state_transitions_and_one_shot_consumption() {
+        let s_sel: u8 = kani::any();
+        kani::assume(s_sel < 4);
+        let state = match s_sel {
+            0 => ApprovalLifecycleCore::Pending,
+            1 => ApprovalLifecycleCore::Denied,
+            2 => ApprovalLifecycleCore::Invalidated,
+            _ => ApprovalLifecycleCore::Consumed,
+        };
+        let a_sel: u8 = kani::any();
+        kani::assume(a_sel < 4);
+        let action = match a_sel {
+            0 => ApprovalActionCore::Approve,
+            1 => ApprovalActionCore::Deny,
+            2 => ApprovalActionCore::InvalidateDrift,
+            _ => ApprovalActionCore::ResumeClockReset,
+        };
+        let input = ApprovalTransitionInputCore {
+            state,
+            expired: kani::any(),
+            operator_distinct: kani::any(),
+            policy_and_digest_match: kani::any(),
+            allowance_ok: kani::any(),
+            lifecycle_running: kani::any(),
+            clock_discontinuity: kani::any(),
+            action,
+        };
+        let res = apply_approval_transition_core(input);
+
+        if res.permitted_consumption {
+            assert_eq!(state, ApprovalLifecycleCore::Pending);
+            assert_eq!(action, ApprovalActionCore::Approve);
+            assert_eq!(res.next_state, ApprovalLifecycleCore::Consumed);
+            assert!(!input.expired);
+            assert!(input.operator_distinct);
+            assert!(input.policy_and_digest_match);
+            assert!(input.allowance_ok);
+            assert!(input.lifecycle_running);
+            assert!(!input.clock_discontinuity);
+
+            let second = apply_approval_transition_core(ApprovalTransitionInputCore {
+                state: res.next_state,
+                ..input
+            });
+            assert!(!second.permitted_consumption);
+            assert!(!second.mutated);
+            assert_eq!(second.next_state, ApprovalLifecycleCore::Consumed);
+        }
+
+        if matches!(
+            state,
+            ApprovalLifecycleCore::Denied
+                | ApprovalLifecycleCore::Invalidated
+                | ApprovalLifecycleCore::Consumed
+        ) {
+            assert!(!res.permitted_consumption);
+            assert!(!res.mutated);
+            assert_eq!(res.next_state, state);
+        }
+
+        if action == ApprovalActionCore::Approve
+            && state == ApprovalLifecycleCore::Pending
+            && !input.expired
+            && input.operator_distinct
+            && !input.clock_discontinuity
+            && input.lifecycle_running
+            && !input.policy_and_digest_match
+        {
+            assert_eq!(res.next_state, ApprovalLifecycleCore::Invalidated);
+            assert!(!res.permitted_consumption);
+        }
+
+        if action == ApprovalActionCore::Deny
+            && state == ApprovalLifecycleCore::Pending
+            && !input.expired
+            && input.operator_distinct
+            && !input.clock_discontinuity
+        {
+            assert_eq!(res.next_state, ApprovalLifecycleCore::Denied);
+            assert!(!res.permitted_consumption);
+        }
+
+        if action == ApprovalActionCore::ResumeClockReset && state == ApprovalLifecycleCore::Pending
+        {
+            assert_eq!(res.next_state, ApprovalLifecycleCore::Invalidated);
+        }
+
+        kani::cover!(res.permitted_consumption);
+        kani::cover!(
+            action == ApprovalActionCore::Deny
+                && !input.lifecycle_running
+                && res.next_state == ApprovalLifecycleCore::Denied
+        );
+        kani::cover!(
+            action == ApprovalActionCore::Approve
+                && res.next_state == ApprovalLifecycleCore::Invalidated
+        );
+        kani::cover!(
+            action == ApprovalActionCore::Approve
+                && !input.allowance_ok
+                && res.next_state == ApprovalLifecycleCore::Pending
+                && !res.mutated
+        );
+        kani::cover!(
+            action == ApprovalActionCore::ResumeClockReset
+                && input.expired
+                && res.next_state == ApprovalLifecycleCore::Invalidated
+        );
     }
 }

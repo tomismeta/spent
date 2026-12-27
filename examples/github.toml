@@ -1,10 +1,10 @@
-schema = 1
-
 [target]
 origin = "https://api.github.com"
 traffic = "github"
 identity_path = "/user"
 identity_pointer = "/id"
+# Two-UID approval opt-in: set a non-zero approving operator UID and run under 0710 two-UID custody.
+# operator_uid = <numeric_uid_of_approving_operator>
 
 [target.auth]
 credential_file = "credential"
@@ -13,6 +13,9 @@ credential_file = "credential"
 Accept = "application/vnd.github+json"
 User-Agent = "spent"
 X-GitHub-Api-Version = "2022-11-28"
+
+[allowance.admissions]
+limit = 100
 
 [routes.get_issue]
 kind = "read"
@@ -36,6 +39,10 @@ receipt_pointer = "/id"
 work_key_guidance = "Authority-wide stable ticket key, e.g. gh:repo-123:issue:ticket-481"
 example = '{"title":"Release checklist","body":"Created via spent"}'
 
+[routes.create_issue.body_bounds]
+title = { max_bytes = 256 }
+body = { max_bytes = 16384 }
+
 [routes.post_comment]
 kind = "mutation"
 method = "POST"
@@ -49,6 +56,9 @@ receipt_pointer = "/id"
 work_key_guidance = "Authority-wide repo + PR + review event key, e.g. gh:repo-123:pr-42:review-7:verdict"
 example = '{"number":42,"body":"Verified local build."}'
 
+[routes.post_comment.body_bounds]
+body = { max_bytes = 16384 }
+
 [routes.merge_pr]
 kind = "mutation"
 method = "PUT"
@@ -60,8 +70,17 @@ success_statuses = [200]
 response = "json"
 assert_json = { "/merged" = true }
 receipt_pointer = "/sha"
-work_key_guidance = "Authority-wide repo + PR + expected head SHA, e.g. gh:repo-123:merge:42:<expected-sha>"
+work_key_template = "github:OWNER/REPO:pr:{number}:merge:{sha}"
+work_key_guidance = "Authority-wide repo + PR + expected head SHA matching work_key_template, e.g. github:OWNER/REPO:pr:12:merge:<expected-sha>"
 example = '{"number":12,"sha":"0123456789abcdef0123456789abcdef01234567","merge_method":"squash"}'
+
+[routes.merge_pr.body_bounds]
+sha = { max_bytes = 40 }
+merge_method = { enum = ["squash", "rebase"] }
+
+# Uncomment with target.operator_uid and two-UID custody (0710 root) to require operator approval:
+# [routes.merge_pr.approval]
+# ttl_secs = 900
 
 [routes.dispatch_workflow]
 kind = "mutation"
@@ -74,3 +93,10 @@ success_statuses = [204]
 response = "empty"
 work_key_guidance = "Authority-wide repo + workflow + deployment event, e.g. gh:repo-123:workflow-17:deployment-481"
 example = '{"workflow_id":123456,"ref":"main"}'
+
+[routes.dispatch_workflow.body_bounds]
+ref = { enum = ["main"] }
+
+# Uncomment with target.operator_uid and two-UID custody (0710 root) to require operator approval:
+# [routes.dispatch_workflow.approval]
+# ttl_secs = 900

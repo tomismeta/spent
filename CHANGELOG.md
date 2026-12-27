@@ -2,6 +2,43 @@
 
 All notable changes to `spent` are documented in this file.
 
+## [v0.3.0] - 2026-12-26
+
+At-most-once HTTP write dispatch for agents with optional field bounds (`body_bounds`), validation-only `work_key_template`, finite non-renewing `[allowance]`, and OS-authenticated two-UID operator `approval` — with clean-break storage, witness, and IPC v3 contracts and zero new dependencies.
+
+### Action Required
+- **Clean-break machine contracts (zero silent migration):** `v0.3.0` uses SQLite `PRAGMA application_id = SPNT` + `PRAGMA user_version = 2` with structural `sqlite_schema` verification, `SPENT-WITNESS-2` external checkpoints, and IPC protocol v3 (`SPNT\x03`). Existing `v0.2.x` databases, witnesses, and `schema = 1` configs fail closed without modifying durable state. Drain and reconcile existing `v0.2.x` authorities, remove any legacy `schema = 1` key from `target.toml`, and initialize fresh `v0.3.0` target directories via `spent check && spent init`.
+- **Rust library callers (`spent::ipc`):** `AgentRequest` and `AdminRequest` now use closed `AgentListScope` / `AdminListScope` enums and explicit `InspectWork` / `InspectApproval` / `Approve` / `Deny` variants; `protocol_schema` is removed from `capabilities`.
+
+### For Agents
+- **Strict request bounds (`body_bounds`) and key templates (`work_key_template`):** Per-route `min_int`, `max_int`, `max_bytes`, and `enum` bounds enforce strict scalar validation (`body_bound_violation`, exit `1`). Optional validation-only `work_key_template` rules verify caller-supplied `--work-key` values match required request parameters (`work_key_mismatch`, exit `1`) while preserving replay-before-policy precedence (`Phase A`) for already-settled works.
+- **Finite, non-renewing `[allowance]`:** Optional `[allowance.admissions]` and homogeneous `[allowance.sum]` ceilings cap cumulative admitted requests and summed integer fields. Allowance debits at admission and never refunds or auto-renews; settled replays, reads, pending approvals, and denials consume zero allowance.
+- **Approval-aware `call`, `inspect`, and `preview`:** Calls triggering route `approval` freeze the credential-free request without sending HTTP bytes and return exit `2` (`approval_pending`, `next: "inspect"`). `spent inspect <work_key>` returns a composite work + active approval view (never leaking private operator denial reasons on `agent.sock`). `spent preview <route> [--work-key KEY]` reports template validation, approval requirement, and proposed allowance debit offline.
+
+### For Operators
+- **OS-authenticated two-UID operator approval (`approve`, `deny`, `inspect --approval-ref`, `list --pending-approvals`):** Routes declaring `[routes.<name>.approval]` (`ttl_secs` with optional strict `>` `above` threshold) require non-zero `target.operator_uid` and two-UID `0710` custody in `check`, `init`, and `run`. Operators review frozen credential-free requests via `spent inspect --approval-ref <ref>` and dispatch verified requests directly from the daemon via `spent approve <ref> --confirm [--wait SECS]` (or block via `spent deny <ref> --reason TEXT`, permitted even while `paused`).
+- **Live allowance limit tuning & operational health:** Allowance ceilings live in `target.toml` (only cumulative usage and the pinned sum domain persist in SQLite); adjusting limits and restarting takes effect immediately with zero DB write and without invalidating pending approvals. `spent health` reports `admission_seq`, remaining `allowance`, `approvals` counts/bytes, and `clock_discontinuity`.
+- **Monotonic clock safety & drift invalidation:** Backward wall-clock steps exceeding `5` seconds latch `clock_discontinuity` and block approval transitions; `spent resume` atomically invalidates all retained `'pending'` approval rows (including derived-`expired` rows) and resets the high-water clock. Policy, operator, binding, or credential drift invalidates pending approvals cleanly.
+- **Diagnostic approval event:** `spent run` emits non-blocking `spent event=approval_pending approval_ref=... route=... expires_at_unix=...` on stderr when a new approval is durably created (zero payload, `work_key`, or secret bytes).
+
+### Security & Verification
+- **Minimal footprint:** Zero new Cargo dependencies (`aws-lc-rs` hybrid post-quantum TLS key exchange + SHA-256; `#![forbid(unsafe_code)]` everywhere outside `src/os.rs`, zero explanatory comments in `src/`).
+- **Verified release gates:** 33 real-process crash corpus groups (`tests/crash_corpus.rs`), expanded blind-wire-oracle stateful simulation (`tests/stateful_sim.rs`), comprehensive custody/clean-break/hardening suite (`tests/security_hardening.rs`), 25/25 Kani bounded-verification harnesses (`formal/kani/`), CI-validated `examples/stripe.toml` and `examples/github.toml`, and clean RustSec audit.
+
+### Install
+- Source (Rust 1.96+): `cargo install spent --locked`
+- Prebuilt archives attached below: `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-musl` (static), and `aarch64-apple-darwin`.
+
+### Verify
+- Linux archives and SPDX SBOM: `sha256sum -c SHA256SUMS`
+- macOS archive: `shasum -a 256 -c spent-v0.3.0-aarch64-apple-darwin.tar.gz.sha256`
+- Build provenance (run once per artifact):
+  - `gh attestation verify spent-v0.3.0-x86_64-unknown-linux-musl.tar.gz -R tomismeta/spent`
+  - `gh attestation verify spent-v0.3.0-aarch64-unknown-linux-musl.tar.gz -R tomismeta/spent`
+  - `gh attestation verify spent-v0.3.0-aarch64-apple-darwin.tar.gz -R tomismeta/spent`
+
+[README](https://github.com/tomismeta/spent/blob/v0.3.0/README.md) · [SECURITY](https://github.com/tomismeta/spent/blob/v0.3.0/SECURITY.md) · [Changelog](https://github.com/tomismeta/spent/blob/v0.3.0/CHANGELOG.md)
+
 ## [v0.2.1] - 2026-12-24
 
 Higher read, replay, and concurrent-IPC throughput with tighter memory bounds and local file/transport hardening — zero new dependencies, zero SQLite/config schema changes, and IPC protocol schema v2 preserved.
