@@ -159,7 +159,7 @@ jobs:
           done
           cargo test --locked
           list="$(cargo package --locked --list)"
-          for must_have in CHANGELOG.md README.md SECURITY.md LICENSE examples/github.toml examples/stripe.toml tests/stateful_sim.rs; do
+          for must_have in CHANGELOG.md README.md SECURITY.md LICENSE examples/github.toml examples/stripe.toml tests/stateful_sim.rs tests/contract_golden.rs tests/fixtures/contract_v1.json tests/fixtures/strict_json_and_selectors.json tests/fixtures/lifecycle_and_phase2.json; do
             grep -Fxq "$must_have" <<<"$list"
           done
           for must_omit in .local/ .github/ formal/; do
@@ -209,11 +209,11 @@ jobs:
           cargo kani setup --use-local-bundle /tmp/kani.tar.gz
           rm -f /tmp/kani.tar.gz
 
-      - name: Verify 25/25 Kani harnesses
+      - name: Verify 30/30 Kani harnesses
         run: |
           set -o pipefail
           cargo kani --manifest-path formal/kani/Cargo.toml --jobs 4 --output-format terse | tee /tmp/kani.log
-          grep -Fq "Complete - 25 successfully verified harnesses, 0 failures, 25 total." /tmp/kani.log
+          grep -Fq "Complete - 30 successfully verified harnesses, 0 failures, 30 total." /tmp/kani.log
           if grep -Fq "UNSATISFIABLE" /tmp/kani.log; then
             echo "ERROR: unsatisfiable kani::cover! property detected" >&2
             exit 1
@@ -368,6 +368,7 @@ jobs:
 
       - name: Verify expected artifacts and generate checksums
         env:
+          GH_TOKEN: ${{ github.token }}
           LANE: ${{ needs.resolve-ref.outputs.lane }}
           TAG: ${{ needs.resolve-ref.outputs.tag }}
         run: |
@@ -379,13 +380,27 @@ jobs:
             for f in "$x64" "$arm" "$sbom"; do
               test -f "$f"
             done
-            sha256sum "$x64" "$arm" "$sbom" > SHA256SUMS
+            sha256sum "$x64" "$arm" "$sbom" | LC_ALL=C sort -k2 > SHA256SUMS
             cat SHA256SUMS
           else
             file="spent-${TAG}-aarch64-apple-darwin.tar.gz"
             test -f "$file"
             sha256sum "$file" > "${file}.sha256"
-            cat "${file}.sha256"
+            gh release download "$TAG" --pattern SHA256SUMS --output SHA256SUMS.linux
+            grep -Fv "  ${file}" SHA256SUMS.linux > SHA256SUMS.merged || true
+            cat "${file}.sha256" >> SHA256SUMS.merged
+            LC_ALL=C sort -k2 SHA256SUMS.merged > SHA256SUMS
+            rm -f SHA256SUMS.linux SHA256SUMS.merged
+            for expected in \
+              "spent-${TAG}-x86_64-unknown-linux-musl.tar.gz" \
+              "spent-${TAG}-aarch64-unknown-linux-musl.tar.gz" \
+              "spent-${TAG}-aarch64-apple-darwin.tar.gz" \
+              "spent-${TAG}.spdx.json"; do
+              grep -Fq "  ${expected}" SHA256SUMS
+            done
+            test "$(wc -l < SHA256SUMS)" -eq 4
+            sha256sum -c "${file}.sha256"
+            cat SHA256SUMS
           fi
 
       - name: Attest build provenance
@@ -437,6 +452,7 @@ jobs:
             gh release upload "$TAG" \
               "release-assets/$file" \
               "release-assets/${file}.sha256"
+            gh release upload "$TAG" --clobber "release-assets/SHA256SUMS"
           fi
 
   publish-crates-io:

@@ -234,7 +234,7 @@ impl Drop for MockUpstream {
 
 fn make_target_custom(relay_addr: SocketAddr, extra_limits: &str) -> (PathBuf, PathBuf, PathBuf) {
     let id = random_uuid_v4().unwrap();
-    let base = std::env::temp_dir().join(format!("spent-w1-{}", &id[..8]));
+    let base = std::env::temp_dir().join(format!("spent-fix-{}", &id[..8]));
     let root = base.join("r");
     let anchor = base.join("a");
     std::fs::create_dir_all(&root).unwrap();
@@ -298,7 +298,7 @@ receipt_pointer = "/id"
 path = "/lookup/{{attempt_ref}}"
 correlation_header = "X-Spent-Attempt-Ref"
 match_attempt_ref_pointer = "/attempt_ref"
-acceptance_id_pointer = "/acceptance_id"
+execution_id_pointer = "/execution_id"
 receipt_pointer = "/id"
 max_lookups = 1
 
@@ -382,7 +382,11 @@ fn lost_response_prevents_duplicate_across_restart_and_reconciles() {
         },
     );
     assert_eq!(resp1.exit_code, 4);
-    assert_eq!(resp1.directive.as_deref(), Some(UNCERTAIN_DIRECTIVE));
+    assert!(
+        resp1
+            .error_message()
+            .is_some_and(|m| m.contains(UNCERTAIN_DIRECTIVE))
+    );
     assert_eq!(mock.mutations(), 1);
     assert_eq!(mock.committed(), 1);
     let att_ref = resp1.data.as_ref().unwrap()["attempt_ref"]
@@ -412,7 +416,7 @@ fn lost_response_prevents_duplicate_across_restart_and_reconciles() {
         },
     );
     assert_eq!(conflict.exit_code, 3);
-    assert_eq!(conflict.status, "work_binding_conflict");
+    assert_eq!(conflict.error_code(), Some("work_binding_conflict"));
     assert_eq!(mock.mutations(), 1);
 
     drop(daemon);
@@ -431,10 +435,10 @@ fn lost_response_prevents_duplicate_across_restart_and_reconciles() {
 
     let resolved = daemon2.handle_admin_request(
         euid(),
-        AdminRequest::ResolveAccepted {
+        AdminRequest::ResolveExecuted {
             attempt_ref: att_ref,
             reason: "verified issue #101 exists on upstream".into(),
-            acceptance_id: Some("101".into()),
+            execution_id: Some("101".into()),
             confirm: true,
         },
     );
@@ -450,7 +454,10 @@ fn lost_response_prevents_duplicate_across_restart_and_reconciles() {
         },
     );
     assert_eq!(replayed.exit_code, 0);
-    assert_eq!(replayed.replayed, Some(true));
+    assert_eq!(
+        replayed.data.as_ref().unwrap()["replayed"],
+        serde_json::json!(true)
+    );
     assert_eq!(mock.mutations(), 1);
 
     drop(daemon2);
@@ -499,7 +506,10 @@ fn redirects_204_empty_github_403_and_operator_retry_contract() {
         },
     );
     assert_eq!(r204.exit_code, 0);
-    assert_eq!(r204.status, "dispatched_unverified");
+    assert_eq!(
+        r204.data.as_ref().unwrap()["disposition"],
+        serde_json::json!("http_success_validated")
+    );
     assert_eq!(mock.mutations(), 2);
 
     let r204_replay = daemon.handle_agent_request(
@@ -512,7 +522,10 @@ fn redirects_204_empty_github_403_and_operator_retry_contract() {
         },
     );
     assert_eq!(r204_replay.exit_code, 0);
-    assert_eq!(r204_replay.replayed, Some(true));
+    assert_eq!(
+        r204_replay.data.as_ref().unwrap()["replayed"],
+        serde_json::json!(true)
+    );
     assert_eq!(mock.mutations(), 2);
 
     mock.push(MockAction::Respond {
@@ -540,6 +553,7 @@ fn redirects_204_empty_github_403_and_operator_retry_contract() {
         AdminRequest::ResolveNotExecuted {
             attempt_ref: att1.clone(),
             reason: "upstream 500 before DB commit".into(),
+            close: false,
             confirm: true,
         },
     );
@@ -573,6 +587,7 @@ fn redirects_204_empty_github_403_and_operator_retry_contract() {
         AdminRequest::ResolveNotExecuted {
             attempt_ref: b_ref.clone(),
             reason: "Fixture did not commit B".into(),
+            close: false,
             confirm: true,
         },
     );
@@ -695,7 +710,7 @@ fn capacity_delete_read_lookup_partial_and_ipc_regressions() {
         },
     );
     assert_eq!(bad_read.exit_code, 3);
-    assert_eq!(bad_read.status, "read_contract_violation");
+    assert_eq!(bad_read.error_code(), Some("read_contract_violation"));
     assert_eq!(bad_read.next, spent::ipc::NextAction::OperatorRequired);
 
     // Replacement honors max_unresolved_attempts = 1.
@@ -724,6 +739,7 @@ fn capacity_delete_read_lookup_partial_and_ipc_regressions() {
                 AdminRequest::ResolveNotExecuted {
                     attempt_ref: a_ref.clone(),
                     reason: "not committed".into(),
+                    close: false,
                     confirm: true,
                 },
             )
@@ -757,14 +773,17 @@ fn capacity_delete_read_lookup_partial_and_ipc_regressions() {
         },
     );
     assert_eq!(gated_retry.exit_code, 2);
-    assert_eq!(gated_retry.status, "max_unresolved_attempts_reached");
+    assert_eq!(
+        gated_retry.error_code(),
+        Some("max_unresolved_attempts_reached")
+    );
     assert_eq!(mock.mutations(), before_cap_retry);
 
-    // Lookup rejects null acceptance_id (does not strengthen to accepted).
+    // Lookup rejects null execution_id (does not strengthen to execution_confirmed).
     mock.push(MockAction::Respond {
         status: 200,
         headers: vec![],
-        body: format!(r#"{{"attempt_ref":"{b_ref}","acceptance_id":null,"id":5}}"#),
+        body: format!(r#"{{"attempt_ref":"{b_ref}","execution_id":null,"id":5}}"#),
     });
     let bad_lookup = daemon.handle_admin_request(
         euid(),
@@ -782,17 +801,17 @@ fn capacity_delete_read_lookup_partial_and_ipc_regressions() {
         },
     );
     assert_eq!(exhausted.exit_code, 3);
-    assert_eq!(exhausted.status, "lookup_limit_reached");
+    assert_eq!(exhausted.error_code(), Some("lookup_limit_reached"));
 
     // Resolve b so unknowns drop to 0, then verify 429 + Retry-After + >1MiB body handling.
     assert_eq!(
         daemon
             .handle_admin_request(
                 euid(),
-                AdminRequest::ResolveAccepted {
+                AdminRequest::ResolveExecuted {
                     attempt_ref: b_ref,
                     reason: "verified".into(),
-                    acceptance_id: Some("b-ok".into()),
+                    execution_id: Some("b-ok".into()),
                     confirm: true,
                 },
             )
@@ -932,10 +951,10 @@ receipt_pointer = "/id"
     for (idx, aref) in open_refs.iter().enumerate() {
         let res = daemon.handle_admin_request(
             euid(),
-            AdminRequest::ResolveAccepted {
+            AdminRequest::ResolveExecuted {
                 attempt_ref: aref.clone(),
                 reason: "reconciled".into(),
-                acceptance_id: Some(format!("acc-{idx}")),
+                execution_id: Some(format!("acc-{idx}")),
                 confirm: true,
             },
         );
@@ -952,18 +971,20 @@ receipt_pointer = "/id"
         },
     );
     assert_eq!(blocked.exit_code, 2);
-    assert_eq!(blocked.status, "circuit_breaker_open");
+    assert_eq!(blocked.error_code(), Some("circuit_breaker_open"));
     assert_eq!(blocked.next, spent::ipc::NextAction::OperatorRequired);
     assert!(blocked.retry_after.is_none());
 
     let h_open = daemon.handle_admin_request(euid(), AdminRequest::Health);
-    assert_eq!(h_open.status, "needs_operator");
+    assert_eq!(
+        h_open.data.as_ref().unwrap()["health"],
+        serde_json::json!("needs_operator")
+    );
     assert_eq!(h_open.next, spent::ipc::NextAction::OperatorRequired);
     assert!(h_open.retry_after.is_none());
     assert!(
-        h_open
-            .directive
-            .as_deref()
+        h_open.data.as_ref().unwrap()["note"]
+            .as_str()
             .is_some_and(|d| d.contains("spent resume"))
     );
 
@@ -1020,7 +1041,7 @@ fn cli_resolve_flag_guards() {
             clean_dir.to_str().unwrap(),
             "resolve",
             "att-1",
-            "--accepted",
+            "--executed",
             "--not-executed",
             "--reason",
             "test",
@@ -1190,7 +1211,7 @@ receipt_pointer = "/id"
 path = "/events"
 correlation_header = "X-Spent-Attempt-Ref"
 match_attempt_ref_pointer = "/attempt_ref"
-acceptance_id_pointer = "/id"
+execution_id_pointer = "/id"
 receipt_pointer = "/receipt"
 max_lookups = 3
 [routes.create_order.lookup.query]
@@ -1366,7 +1387,10 @@ view = "{lookup_view}"
         },
     );
     assert_eq!(lk.exit_code, 0, "lookup failed: {lk:?}");
-    assert_eq!(lk.status, "accepted");
+    assert_eq!(
+        lk.data.as_ref().unwrap()["attempt"]["state"],
+        serde_json::json!("execution_confirmed")
+    );
 
     let all = mock.recorded_all.lock().unwrap();
     let last = all.last().unwrap();

@@ -12,31 +12,35 @@ pub(crate) use admission::{
     ReplacementAdmissionRequest,
 };
 pub(crate) use approval::{
-    ApprovalCreateOutcome, ApprovalDenyOutcome, FrozenRequest, MAX_APPROVAL_FROZEN_BYTES,
-    MAX_APPROVAL_REASON_BYTES, MAX_APPROVAL_ROW_BYTES, MAX_PENDING_APPROVALS,
-    MAX_RETAINED_APPROVALS, PendingApprovalRequest, PhaseBApproval,
+    ApprovalCreateOutcome, ApprovalDenyOutcome, ApprovalStoreError, ApprovalWithdrawOutcome,
+    FrozenRequest, MAX_APPROVAL_FROZEN_BYTES, MAX_APPROVAL_REASON_BYTES, MAX_APPROVAL_ROW_BYTES,
+    MAX_PENDING_APPROVALS, MAX_RETAINED_APPROVALS, PendingApprovalRequest, PhaseBApproval,
 };
-pub use evidence::{
-    normalize_acceptance_id_json, normalize_acceptance_id_str, operator_attestation_id,
-};
+pub(crate) use evidence::{CloseWorkError, CloseWorkOutcome, EvidenceInput};
+pub use evidence::{normalize_execution_id_json, normalize_execution_id_str};
 pub use query::{AdminWorkView, AgentWorkView, AttemptView, EvidenceView, WorkListItem};
-pub(crate) use query::{PhaseALookup, PhaseAWork, WorkListQuery};
+pub(crate) use query::{
+    NeedsActionQuery, PhaseALookup, PhaseAWork, WorkActionCounts, WorkListQuery,
+};
+pub(crate) use witness::HealthContinuitySnapshot;
 pub use witness::{WitnessCheckpoint, default_anchor_dir_path, witness_digest};
 
 use crate::json_strict::fingerprint_u64;
 use crate::os::{
-    db_has_moved, euid, fchmod_fd, fstat_identity, now_unix_secs, open_dir_nofollow,
-    openat_create_new, openat_nofollow_rdonly_nonblock, random_uuid_v4, stat_path_identity,
-    unlink_in_dir,
+    db_has_moved, euid, fchmod_fd, fchmodat_regular_if_needed, fstat_identity, now_unix_secs,
+    open_dir_nofollow, openat_create_new, openat_nofollow_rdonly_nonblock, random_uuid_v4,
+    stat_path_identity, unlink_in_dir, verify_regular_if_present,
 };
 use crate::policy_core::{
-    LifecycleCore, StoredApprovalStateCore, resume_stored_approval_state_core,
+    LifecycleCore, StoredApprovalStateCore, SumUnitModeCore, WitnessRecoveryDecisionCore,
+    evaluate_witness_startup_recovery_core, resume_stored_approval_state_core,
 };
 use crate::route::RouteConfig;
 use crate::traffic::{Breaker, RestrictionObservation, deserialize_breaker, serialize_breaker};
 use crate::work::{
-    ApprovalActionCore, ApprovalLifecycleCore, ApprovalTransitionInputCore, AttemptState,
-    apply_approval_transition_core,
+    ActionBasis, ApprovalActionCore, ApprovalLifecycleCore, ApprovalTransitionInputCore,
+    AttemptState, AttemptStateKind, ExecutionSource, apply_approval_transition_core,
+    derive_action_basis, empty_work_summary, fold_attempt_into_summary,
 };
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -51,12 +55,54 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use witness::{
     AuthorityLockGuard, acquire_lock_file, anchor_prefix, compute_checkpoint_conn,
     compute_checkpoint_with_authority_conn, open_verified_anchor_dir, read_witness,
-    write_witness_atomic,
+    seal_genesis_digest, verify_seal_chain_streaming_conn, write_witness_atomic,
 };
 
+#[cfg(test)]
+pub(crate) use approval::encode_frozen_request;
+#[cfg(test)]
+pub(crate) use witness::{CloseoutSealInput, closeout_seal_step_digest};
+#[cfg(test)]
+pub(crate) fn seal_genesis_digest_for_test(authority_uuid: &str) -> String {
+    seal_genesis_digest(authority_uuid)
+}
+
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"SPNT");
-const EFFECTS_VERSION: i32 = 2;
+const EFFECTS_VERSION: i32 = 3;
 const SCHEMA_SQL: &str = include_str!("storage/schema.sql");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SumDomainSpec<'a> {
+    BodyField {
+        field: &'a str,
+        unit_field: &'a str,
+        unit_value: &'a str,
+    },
+    Implicit {
+        field: &'a str,
+        unit_value: &'a str,
+    },
+}
+
+impl<'a> SumDomainSpec<'a> {
+    pub fn as_columns(self) -> (&'a str, &'static str, Option<&'a str>, &'a str) {
+        match self {
+            Self::BodyField {
+                field,
+                unit_field,
+                unit_value,
+            } => (
+                field,
+                SumUnitModeCore::BodyField.as_str(),
+                Some(unit_field),
+                unit_value,
+            ),
+            Self::Implicit { field, unit_value } => {
+                (field, SumUnitModeCore::Implicit.as_str(), None, unit_value)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,6 +159,8 @@ pub struct AuthorityRow {
     pub admission_seq: u64,
     pub continuity_seq: u64,
     pub prev_witness_digest: Option<String>,
+    pub seal_seq: u64,
+    pub seal_commitment: String,
     pub policy_digest: String,
     pub clock_high_water_unix: i64,
     pub clock_discontinuity: Option<String>,
@@ -124,6 +172,7 @@ pub struct AuthorityRow {
 #[derive(Clone, Debug)]
 pub struct AllowanceRow {
     pub sum_field: Option<String>,
+    pub sum_unit_mode: Option<String>,
     pub sum_unit_field: Option<String>,
     pub sum_unit_value: Option<String>,
     pub sum_used: i64,
@@ -149,7 +198,8 @@ pub struct AttemptRecord {
     pub approved_by_uid: Option<u32>,
     pub receipt_fp: Option<u64>,
     pub receipt_json: Option<String>,
-    pub acceptance_id: Option<String>,
+    pub execution_id: Option<String>,
+    pub execution_source: Option<String>,
     pub nonexec_id: Option<String>,
     pub lookup_count: u32,
     pub created_at_unix: i64,
@@ -161,24 +211,30 @@ impl AttemptRecord {
         match self.state.as_str() {
             "admitted" => Ok(AttemptState::Admitted),
             "aborted_local" => Ok(AttemptState::AbortedLocal),
-            "unknown" => Ok(AttemptState::Unknown),
-            "dispatched_unverified" => Ok(AttemptState::DispatchedUnverified {
+            "outcome_unknown" => Ok(AttemptState::OutcomeUnknown),
+            "http_success_validated" => Ok(AttemptState::HttpSuccessValidated {
                 receipt_fp: self.receipt_fp,
             }),
-            "accepted" => {
-                let acc = self
-                    .acceptance_id
+            "http_refusal_validated" => Ok(AttemptState::HttpRefusalValidated),
+            "execution_confirmed" => {
+                let raw_src = self.execution_source.as_deref().ok_or_else(|| {
+                    "execution_confirmed attempt missing execution_source".to_owned()
+                })?;
+                let source = ExecutionSource::parse(raw_src)?;
+                let execution_id = self
+                    .execution_id
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| "accepted attempt missing acceptance_id".to_owned())?;
-                let acceptance_id = if acc.starts_with("operator-attestation:") {
-                    None
-                } else {
-                    Some(fingerprint_u64("spent.accept.v1", acc.as_bytes()))
-                };
-                Ok(AttemptState::Accepted {
-                    acceptance_id,
+                    .map(|id| fingerprint_u64("spent.exec.v1", id.as_bytes()));
+                if source == ExecutionSource::RouteLookup && execution_id.is_none() {
+                    return Err(
+                        "route_lookup execution_confirmed attempt missing execution_id".into(),
+                    );
+                }
+                Ok(AttemptState::ExecutionConfirmed {
+                    execution_id,
                     receipt_fp: self.receipt_fp,
+                    source,
                 })
             }
             "not_executed" => {
@@ -205,6 +261,7 @@ impl AttemptRecord {
 #[derive(Clone, Debug)]
 pub struct EvidenceRow {
     pub id: i64,
+    pub work_id: String,
     pub attempt_ref: String,
     pub kind: String,
     pub value_id: Option<String>,
@@ -228,6 +285,7 @@ pub enum AdmissionError {
 #[derive(Debug)]
 pub enum ReplacementError {
     Refused(String),
+    StorageFault(String),
     PostCommitUncertain {
         attempt_ref: Option<String>,
         message: String,
@@ -244,12 +302,15 @@ pub enum AdmissionDecision {
         disposition: crate::work::WorkDisposition,
         attempt: AttemptRecord,
     },
+    ReplayedRefusal {
+        attempt: AttemptRecord,
+    },
     Unauthorized,
     WorkBindingConflict(String),
     WorkIntentMismatch(String),
-    ApprovalDenied {
+    Tombstoned {
+        state: String,
         approval_ref: String,
-        expires_at_unix: i64,
     },
     ClockDiscontinuity(String),
     AllowanceExceeded {
@@ -305,7 +366,7 @@ pub(super) fn apply_failed_evidence_overlay(
 ) {
     for a in atts {
         if a.state == "admitted" && failed_evidence_attempts.contains(&a.attempt_ref) {
-            a.state = "unknown".to_owned();
+            a.state = "outcome_unknown".to_owned();
         }
     }
 }
@@ -338,9 +399,78 @@ pub struct AuthorityStore {
     pub(super) conn: Connection,
     pub(super) dirty_writes: u64,
     pub(super) committed_works: Option<u64>,
+    pub(super) committed_disjoint_tombstones: Option<u64>,
     pub(super) committed_unresolved: u32,
     pub(super) checkpoint_due: Arc<AtomicBool>,
     _lock_file: AuthorityLockGuard,
+}
+
+pub(super) fn recompute_and_update_work_projection_tx(
+    tx: &Transaction<'_>,
+    work_id: &str,
+    updated_at_unix: i64,
+) -> Result<(ActionBasis, u32, u32), String> {
+    let (work_key, current_revision, close_seal_seq): (String, u32, Option<i64>) = tx
+        .query_row(
+            "SELECT work_key, current_revision, close_seal_seq FROM works WHERE work_id = ?1",
+            params![work_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| format!("projection load work '{work_id}': {e}"))?;
+    let has_tombstone: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_tombstones WHERE work_key = ?1)",
+            params![work_key],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| format!("projection tombstone check '{work_id}': {e}"))?
+        != 0;
+    let mut stmt = tx
+        .prepare("SELECT revision, state FROM attempts WHERE work_id = ?1")
+        .map_err(|e| format!("projection prepare attempts: {e}"))?;
+    let mut rows = stmt
+        .query(params![work_id])
+        .map_err(|e| format!("projection query attempts: {e}"))?;
+    let mut summary = empty_work_summary(
+        true,
+        close_seal_seq.is_some(),
+        current_revision.saturating_add(1),
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+    );
+    summary.is_tombstoned = has_tombstone;
+    while let Some(r) = rows
+        .next()
+        .map_err(|e| format!("projection next attempt: {e}"))?
+    {
+        let rev: u32 = r.get(0).map_err(|e| format!("projection rev: {e}"))?;
+        let state: String = r.get(1).map_err(|e| format!("projection state: {e}"))?;
+        let kind = AttemptStateKind::parse(&state)?;
+        summary = fold_attempt_into_summary(summary, current_revision, rev, kind);
+    }
+    drop(rows);
+    drop(stmt);
+
+    let basis = derive_action_basis(summary);
+    tx.execute(
+        "UPDATE works
+         SET action_basis = ?1, attempt_count = ?2, local_abort_count = ?3, updated_at_unix = ?4
+         WHERE work_id = ?5",
+        params![
+            basis.as_str(),
+            summary.total_attempts,
+            summary.current_rev_local_aborts,
+            updated_at_unix,
+            work_id
+        ],
+    )
+    .map_err(|e| format!("projection update work '{work_id}': {e}"))?;
+    Ok((
+        basis,
+        summary.total_attempts,
+        summary.current_rev_local_aborts,
+    ))
 }
 
 type SchemaRow = (String, String, String, Option<String>);
@@ -395,6 +525,42 @@ fn verify_format_and_schema_non_mutating(conn: &Connection) -> Result<(), String
     Ok(())
 }
 
+fn verify_sqlite_sidecars_regular(root_dir: &File) -> Result<(), String> {
+    for name in [
+        "effects.sqlite3",
+        "effects.sqlite3-wal",
+        "effects.sqlite3-shm",
+        "effects.sqlite3-journal",
+    ] {
+        match verify_regular_if_present(root_dir, OsStr::new(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("invalid sqlite sidecar '{name}': {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tighten_sqlite_sidecar_modes(root_dir: &File) -> Result<(), String> {
+    for name in [
+        "effects.sqlite3",
+        "effects.sqlite3-wal",
+        "effects.sqlite3-shm",
+        "effects.sqlite3-journal",
+    ] {
+        match fchmodat_regular_if_needed(root_dir, OsStr::new(name), 0o600) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("tighten sqlite sidecar '{name}' failed: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn activate_wal_and_durability(conn: &Connection) -> Result<(), String> {
     let mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
@@ -423,6 +589,215 @@ fn activate_wal_and_durability(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("sqlite fullfsync readback failed: {e}"))?;
     if fullfsync != 1 {
         return Err(format!("sqlite fullfsync expected 1, found {fullfsync}"));
+    }
+    Ok(())
+}
+
+fn verify_work_projections_conn(conn: &Connection) -> Result<(), String> {
+    let mut w_stmt = conn
+        .prepare(
+            "SELECT w.work_id, w.work_key, w.current_revision, w.close_seal_seq, w.close_attempt_ref,
+                    w.action_basis, w.attempt_count, w.local_abort_count,
+                    EXISTS(SELECT 1 FROM work_tombstones t WHERE t.work_key = w.work_key)
+             FROM works w ORDER BY w.work_id ASC",
+        )
+        .map_err(|e| format!("works projection verify prepare: {e}"))?;
+    let mut a_stmt = conn
+        .prepare(
+            "SELECT attempt_ref, revision, state, execution_id, execution_source, nonexec_id, receipt_json
+             FROM attempts WHERE work_id = ?1 ORDER BY admission_seq ASC",
+        )
+        .map_err(|e| format!("works projection attempts prepare: {e}"))?;
+    let mut close_ev_stmt = conn
+        .prepare(
+            "SELECT EXISTS(SELECT 1 FROM evidence WHERE work_id = ?1 AND attempt_ref = ?2 AND kind = 'work_closed')",
+        )
+        .map_err(|e| format!("closeout evidence prepare: {e}"))?;
+
+    let mut w_rows = w_stmt
+        .query([])
+        .map_err(|e| format!("works projection verify query: {e}"))?;
+    while let Some(r) = w_rows
+        .next()
+        .map_err(|e| format!("works projection verify next: {e}"))?
+    {
+        let wid: String = r.get(0).map_err(|e| format!("proj wid: {e}"))?;
+        let _wkey: String = r.get(1).map_err(|e| format!("proj wkey: {e}"))?;
+        let cur_rev: u32 = r.get(2).map_err(|e| format!("proj rev: {e}"))?;
+        let close_seq: Option<i64> = r.get(3).map_err(|e| format!("proj close: {e}"))?;
+        let close_att_ref: Option<String> = r.get(4).map_err(|e| format!("proj close_att: {e}"))?;
+        let stored_basis_str: String = r.get(5).map_err(|e| format!("proj basis: {e}"))?;
+        let stored_att_cnt: u32 = r.get(6).map_err(|e| format!("proj att_cnt: {e}"))?;
+        let stored_abort_cnt: u32 = r.get(7).map_err(|e| format!("proj abort_cnt: {e}"))?;
+        let has_tombstone: bool = r.get::<_, i64>(8).map_err(|e| format!("proj tomb: {e}"))? != 0;
+        let stored_basis = ActionBasis::parse(&stored_basis_str)?;
+
+        let mut summary = empty_work_summary(
+            true,
+            close_seq.is_some(),
+            cur_rev.saturating_add(1),
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+        );
+        summary.is_tombstoned = has_tombstone;
+
+        let mut a_rows = a_stmt
+            .query(params![wid])
+            .map_err(|e| format!("proj att query: {e}"))?;
+        let mut prev_rev: Option<u32> = None;
+        let mut prev_rev_had_replacement_basis = false;
+        let mut close_att_matched = false;
+
+        while let Some(ar) = a_rows.next().map_err(|e| format!("proj att next: {e}"))? {
+            let aref: String = ar.get(0).map_err(|e| format!("proj att ref: {e}"))?;
+            let rev: u32 = ar.get(1).map_err(|e| format!("proj att rev: {e}"))?;
+            let state: String = ar.get(2).map_err(|e| format!("proj att state: {e}"))?;
+            let exec_id: Option<String> =
+                ar.get(3).map_err(|e| format!("proj att exec_id: {e}"))?;
+            let exec_src: Option<String> =
+                ar.get(4).map_err(|e| format!("proj att exec_src: {e}"))?;
+            let nonexec_id: Option<String> =
+                ar.get(5).map_err(|e| format!("proj att nonexec_id: {e}"))?;
+            let receipt_raw: Option<String> =
+                ar.get(6).map_err(|e| format!("proj att receipt: {e}"))?;
+
+            let kind = AttemptStateKind::parse(&state)?;
+            if kind == AttemptStateKind::NotExecuted
+                && nonexec_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(format!("attempt '{aref}' not_executed missing nonexec_id"));
+            }
+            if kind == AttemptStateKind::ExecutionConfirmed {
+                match exec_src.as_deref() {
+                    Some("route_lookup") => {
+                        if exec_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                            return Err(format!(
+                                "attempt '{aref}' route_lookup execution_confirmed missing execution_id"
+                            ));
+                        }
+                    }
+                    Some("operator_attestation") => {}
+                    _ => {
+                        return Err(format!(
+                            "attempt '{aref}' execution_confirmed has invalid execution_source"
+                        ));
+                    }
+                }
+            }
+            if let Some(ref raw_rcpt) = receipt_raw {
+                serde_json::from_str::<serde_json::Value>(raw_rcpt)
+                    .map_err(|e| format!("attempt '{aref}' corrupt receipt_json: {e}"))?;
+            }
+
+            if rev > cur_rev {
+                return Err(format!(
+                    "work '{wid}' has attempt '{aref}' at revision {rev} > current_revision {cur_rev}"
+                ));
+            }
+            match prev_rev {
+                None => {
+                    if rev != 0 {
+                        return Err(format!(
+                            "work '{wid}' first attempt '{aref}' starts at revision {rev}, expected 0"
+                        ));
+                    }
+                    prev_rev = Some(0);
+                    prev_rev_had_replacement_basis = matches!(
+                        kind,
+                        AttemptStateKind::NotExecuted | AttemptStateKind::Disputed
+                    );
+                }
+                Some(pr) if rev == pr => {
+                    if matches!(
+                        kind,
+                        AttemptStateKind::NotExecuted | AttemptStateKind::Disputed
+                    ) {
+                        prev_rev_had_replacement_basis = true;
+                    }
+                }
+                Some(pr) if rev == pr.saturating_add(1) => {
+                    if !prev_rev_had_replacement_basis {
+                        return Err(format!(
+                            "work '{wid}' advanced from revision {pr} to {rev} without not_executed or disputed prior revision"
+                        ));
+                    }
+                    prev_rev = Some(rev);
+                    prev_rev_had_replacement_basis = matches!(
+                        kind,
+                        AttemptStateKind::NotExecuted | AttemptStateKind::Disputed
+                    );
+                }
+                Some(pr) => {
+                    return Err(format!(
+                        "work '{wid}' has non-monotonic or gapped revision sequence ({pr} -> {rev})"
+                    ));
+                }
+            }
+
+            if close_att_ref.as_deref() == Some(aref.as_str()) && rev == cur_rev {
+                close_att_matched = true;
+            }
+            summary = fold_attempt_into_summary(summary, cur_rev, rev, kind);
+        }
+
+        if summary.total_attempts == 0 {
+            return Err(format!("work '{wid}' has zero attempts"));
+        }
+        if prev_rev != Some(cur_rev) {
+            return Err(format!(
+                "work '{wid}' missing attempts for current_revision {cur_rev}"
+            ));
+        }
+
+        if let Some(ref cref) = close_att_ref {
+            if !close_att_matched {
+                return Err(format!(
+                    "closed work '{wid}' close_attempt_ref '{cref}' does not match an attempt in current_revision {cur_rev}"
+                ));
+            }
+            let has_close_ev: bool = close_ev_stmt
+                .query_row(params![wid, cref], |r| r.get::<_, i64>(0))
+                .map_err(|e| format!("closeout evidence query: {e}"))?
+                != 0;
+            if !has_close_ev {
+                return Err(format!(
+                    "closed work '{wid}' missing work_closed evidence for '{cref}'"
+                ));
+            }
+            if !summary.any_disputed {
+                let valid_close_basis = summary.current_rev_not_executed
+                    || (summary.current_rev_attempts > 0
+                        && summary.current_rev_local_aborts == summary.current_rev_attempts);
+                if !valid_close_basis
+                    || summary.any_in_flight
+                    || summary.any_unknown
+                    || summary.any_execution_confirmed
+                    || summary.any_http_success_validated
+                    || summary.any_http_refusal_validated
+                {
+                    return Err(format!(
+                        "closed work '{wid}' has incompatible non-disputed attempt history"
+                    ));
+                }
+            }
+        }
+
+        let expected_basis = derive_action_basis(summary);
+        if stored_basis != expected_basis
+            || stored_att_cnt != summary.total_attempts
+            || stored_abort_cnt != summary.current_rev_local_aborts
+        {
+            return Err(format!(
+                "work '{wid}' projection mismatch: stored=({}, {}, {}), expected=({}, {}, {})",
+                stored_basis.as_str(),
+                stored_att_cnt,
+                stored_abort_cnt,
+                expected_basis.as_str(),
+                summary.total_attempts,
+                summary.current_rev_local_aborts
+            ));
+        }
     }
     Ok(())
 }
@@ -510,21 +885,117 @@ fn verify_sqlite_integrity_and_invariants(conn: &Connection) -> Result<(), Strin
         ));
     }
 
-    let overlap: i64 = conn
+    let overlap_att: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM approvals a JOIN attempts t ON a.approval_ref = t.approval_ref",
             [],
             |r| r.get(0),
         )
         .map_err(|e| format!("approval overlap invariant query failed: {e}"))?;
-    if overlap != 0 {
+    if overlap_att != 0 {
         return Err(
             "relational invariant violation: approval_ref present in both approvals and attempts"
                 .into(),
         );
     }
 
-    approval::verify_approvals_invariants_conn(conn)?;
+    let overlap_tomb_ref: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM approvals a JOIN work_tombstones t ON a.approval_ref = t.approval_ref",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("approval tombstone ref overlap query failed: {e}"))?;
+    if overlap_tomb_ref != 0 {
+        return Err(
+            "relational invariant violation: approval_ref present in both approvals and work_tombstones"
+                .into(),
+        );
+    }
+
+    let overlap_pending_tomb_key: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM approvals a JOIN work_tombstones t ON a.work_key = t.work_key WHERE a.state = 'pending'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("pending tombstone work_key overlap query failed: {e}"))?;
+    if overlap_pending_tomb_key != 0 {
+        return Err(
+            "relational invariant violation: work_key has both pending approval and permanent tombstone"
+                .into(),
+        );
+    }
+
+    let overlap_tomb_att_ref: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM work_tombstones t JOIN attempts a ON t.approval_ref = a.approval_ref",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("tombstone attempt ref overlap query failed: {e}"))?;
+    if overlap_tomb_att_ref != 0 {
+        return Err(
+            "relational invariant violation: approval_ref present in both work_tombstones and attempts"
+                .into(),
+        );
+    }
+
+    let overlap_withdrawn_works: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM work_tombstones t JOIN works w ON t.work_key = w.work_key WHERE t.state = 'withdrawn'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("withdrawn work overlap query failed: {e}"))?;
+    if overlap_withdrawn_works != 0 {
+        return Err(
+            "relational invariant violation: withdrawn tombstone overlaps admitted work".into(),
+        );
+    }
+
+    let missing_consumed_ev: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM attempts a
+             WHERE a.approval_ref IS NOT NULL
+               AND (
+                   a.approved_by_uid IS NULL
+                   OR NOT EXISTS (
+                       SELECT 1 FROM evidence e
+                       WHERE e.work_id = a.work_id
+                         AND e.attempt_ref = a.attempt_ref
+                         AND e.kind = 'approval_consumed'
+                         AND e.value_id = a.approval_ref
+                         AND e.operator_uid = a.approved_by_uid
+                   )
+               )",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("consumed approval provenance query failed: {e}"))?;
+    if missing_consumed_ev != 0 {
+        return Err(
+            "relational invariant violation: consumed approval attempt missing matching approval_consumed evidence"
+                .into(),
+        );
+    }
+
+    let ev_work_mismatch: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM evidence e JOIN attempts a ON e.attempt_ref = a.attempt_ref WHERE e.work_id <> a.work_id",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("evidence work_id invariant query failed: {e}"))?;
+    if ev_work_mismatch != 0 {
+        return Err(
+            "relational invariant violation: evidence.work_id disagrees with attempts.work_id"
+                .into(),
+        );
+    }
+
+    let startup_now = now_unix_secs().max(auth.clock_high_water_unix);
+    approval::verify_approvals_invariants_conn(conn, startup_now)?;
 
     Ok(())
 }
@@ -534,7 +1005,8 @@ pub(super) fn load_authority_conn(conn: &Connection) -> Result<AuthorityRow, Str
         .prepare(
             "SELECT a.authority_uuid, a.root_path, a.target_origin, a.principal_id,
                     a.credential_fp, a.binding_fp, a.lifecycle_state, a.pause_reason,
-                    a.admission_seq, a.continuity_seq, a.prev_witness_digest, a.policy_digest,
+                    a.admission_seq, a.continuity_seq, a.prev_witness_digest,
+                    a.seal_seq, a.seal_commitment, a.policy_digest,
                     a.clock_high_water_unix, a.clock_discontinuity,
                     t.server_not_before_unix, t.restriction_reason, t.breaker_json
              FROM authority a JOIN traffic_state t ON a.id = t.id
@@ -555,12 +1027,14 @@ pub(super) fn load_authority_conn(conn: &Connection) -> Result<AuthorityRow, Str
                 r.get::<_, i64>(8)?,
                 r.get::<_, i64>(9)?,
                 r.get::<_, Option<String>>(10)?,
-                r.get::<_, String>(11)?,
-                r.get::<_, i64>(12)?,
-                r.get::<_, Option<String>>(13)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
                 r.get::<_, i64>(14)?,
                 r.get::<_, Option<String>>(15)?,
-                r.get::<_, String>(16)?,
+                r.get::<_, i64>(16)?,
+                r.get::<_, Option<String>>(17)?,
+                r.get::<_, String>(18)?,
             ))
         })
         .map_err(|e| format!("failed to load authority row: {e}"))?;
@@ -569,7 +1043,9 @@ pub(super) fn load_authority_conn(conn: &Connection) -> Result<AuthorityRow, Str
         .map_err(|_| format!("invalid negative admission_seq in authority: {}", row.8))?;
     let continuity_seq = u64::try_from(row.9)
         .map_err(|_| format!("invalid negative continuity_seq in authority: {}", row.9))?;
-    let breaker = deserialize_breaker(&row.16)?;
+    let seal_seq = u64::try_from(row.11)
+        .map_err(|_| format!("invalid negative seal_seq in authority: {}", row.11))?;
+    let breaker = deserialize_breaker(&row.18)?;
     Ok(AuthorityRow {
         authority_uuid: row.0,
         root_path: row.1,
@@ -582,11 +1058,13 @@ pub(super) fn load_authority_conn(conn: &Connection) -> Result<AuthorityRow, Str
         admission_seq,
         continuity_seq,
         prev_witness_digest: row.10,
-        policy_digest: row.11,
-        clock_high_water_unix: row.12,
-        clock_discontinuity: row.13,
-        server_not_before_unix: row.14,
-        restriction_reason: row.15,
+        seal_seq,
+        seal_commitment: row.12,
+        policy_digest: row.13,
+        clock_high_water_unix: row.14,
+        clock_discontinuity: row.15,
+        server_not_before_unix: row.16,
+        restriction_reason: row.17,
         breaker,
     })
 }
@@ -597,7 +1075,7 @@ impl AuthorityStore {
         target_origin: &str,
         credential_fp: &str,
         policy_digest: &str,
-        sum_domain: Option<(&str, &str, &str)>,
+        sum_domain: Option<SumDomainSpec<'_>>,
         anchor_base: Option<&Path>,
     ) -> Result<Self, String> {
         let now = now_unix_secs();
@@ -636,6 +1114,7 @@ impl AuthorityStore {
             );
         }
 
+        verify_sqlite_sidecars_regular(&root_dir)?;
         let db_file = openat_create_new(&root_dir, OsStr::new("effects.sqlite3"), 0o600)
             .map_err(|e| format!("cannot create effects.sqlite3: {e}"))?;
         fchmod_fd(&db_file, 0o600).map_err(|e| format!("chmod effects.sqlite3 failed: {e}"))?;
@@ -647,13 +1126,18 @@ impl AuthorityStore {
         )
         .map_err(|e| format!("cannot open effects.sqlite3: {e}"))?;
         activate_wal_and_durability(&conn)?;
+        tighten_sqlite_sidecar_modes(&root_dir)?;
 
         let authority_uuid = random_uuid_v4().map_err(|e| format!("entropy failed: {e}"))?;
+        let seal_commitment = seal_genesis_digest(&authority_uuid);
         let breaker_json = serialize_breaker(&Breaker::new())?;
         let root_str = canonical_root.to_string_lossy().to_string();
-        let (sum_field, sum_unit_field, sum_unit_value) = match sum_domain {
-            Some((f, uf, uv)) => (Some(f), Some(uf), Some(uv)),
-            None => (None, None, None),
+        let (sum_field, sum_unit_mode, sum_unit_field, sum_unit_value) = match sum_domain {
+            Some(spec) => {
+                let (f, m, uf, uv) = spec.as_columns();
+                (Some(f), Some(m), uf, Some(uv))
+            }
+            None => (None, None, None, None),
         };
 
         let genesis_cp = {
@@ -671,13 +1155,15 @@ impl AuthorityStore {
                     id, authority_uuid, root_path, target_origin, principal_id,
                     credential_fp, binding_fp, lifecycle_state, pause_reason,
                     admission_seq, continuity_seq, prev_witness_digest,
-                    policy_digest, clock_high_water_unix, clock_discontinuity
-                 ) VALUES (1, ?1, ?2, ?3, NULL, ?4, NULL, 'unbound', 'initial_init', 0, 0, NULL, ?5, ?6, NULL)",
+                    seal_seq, seal_commitment, policy_digest,
+                    clock_high_water_unix, clock_discontinuity
+                 ) VALUES (1, ?1, ?2, ?3, NULL, ?4, NULL, 'unbound', 'initial_init', 0, 0, NULL, 0, ?5, ?6, ?7, NULL)",
                 params![
                     authority_uuid,
                     root_str,
                     target_origin,
                     credential_fp,
+                    seal_commitment,
                     policy_digest,
                     now
                 ],
@@ -690,9 +1176,9 @@ impl AuthorityStore {
             )
             .map_err(|e| format!("traffic_state insert failed: {e}"))?;
             tx.execute(
-                "INSERT INTO allowance (id, sum_field, sum_unit_field, sum_unit_value, sum_used)
-                 VALUES (1, ?1, ?2, ?3, 0)",
-                params![sum_field, sum_unit_field, sum_unit_value],
+                "INSERT INTO allowance (id, sum_field, sum_unit_mode, sum_unit_field, sum_unit_value, sum_used)
+                 VALUES (1, ?1, ?2, ?3, ?4, 0)",
+                params![sum_field, sum_unit_mode, sum_unit_field, sum_unit_value],
             )
             .map_err(|e| format!("allowance insert failed: {e}"))?;
             let cp = compute_checkpoint_conn(&tx)?;
@@ -707,6 +1193,7 @@ impl AuthorityStore {
             &witness_tmp_filename,
             &genesis_cp,
         )?;
+        tighten_sqlite_sidecar_modes(&root_dir)?;
 
         Ok(Self {
             root_path: canonical_root.to_path_buf(),
@@ -719,6 +1206,7 @@ impl AuthorityStore {
             conn,
             dirty_writes: 0,
             committed_works: Some(0),
+            committed_disjoint_tombstones: Some(0),
             committed_unresolved: 0,
             checkpoint_due: Arc::new(AtomicBool::new(false)),
         })
@@ -809,6 +1297,7 @@ impl AuthorityStore {
         let witness_tmp_filename = format!("{prefix}.witness.tmp");
         let lock_file = acquire_lock_file(&anchor_dir, &lock_name)?;
         let _ = unlink_in_dir(&anchor_dir, OsStr::new(&witness_tmp_filename));
+        verify_sqlite_sidecars_regular(&root_dir)?;
 
         let conn = Connection::open_with_flags(
             &db_path,
@@ -825,6 +1314,7 @@ impl AuthorityStore {
 
         verify_format_and_schema_non_mutating(&conn)?;
         activate_wal_and_durability(&conn)?;
+        tighten_sqlite_sidecar_modes(&root_dir)?;
         verify_sqlite_integrity_and_invariants(&conn)?;
 
         let mut store = Self {
@@ -838,45 +1328,49 @@ impl AuthorityStore {
             conn,
             dirty_writes: 0,
             committed_works: None,
+            committed_disjoint_tombstones: None,
             committed_unresolved: 0,
             checkpoint_due: Arc::new(AtomicBool::new(false)),
         };
 
         let auth = store.load_authority()?;
+        verify_seal_chain_streaming_conn(&store.conn, &auth)?;
+        verify_work_projections_conn(&store.conn)?;
+
         let db_cp = compute_checkpoint_conn(&store.conn)?;
         let witness = read_witness(&store.anchor_dir, &store.witness_filename)?.ok_or_else(|| {
             "missing external witness for existing authority; refusing automatic recreation — operator reconciliation required"
                 .to_owned()
         })?;
 
-        if db_cp == witness {
-            if store.has_any_admitted_attempt()? {
-                store
-                    .anchor_dir
-                    .sync_all()
-                    .map_err(|e| format!("anchor dir sync before orphan recovery failed: {e}"))?;
+        let expected_prev = witness_digest(&witness)?;
+        let recovery_decision = evaluate_witness_startup_recovery_core(
+            true,
+            db_cp.authority_uuid == witness.authority_uuid,
+            db_cp == witness,
+            db_cp.continuity_seq,
+            witness.continuity_seq,
+            db_cp.admission_seq,
+            witness.admission_seq,
+            auth.prev_witness_digest.as_deref() == Some(expected_prev.as_str()),
+        );
+        match recovery_decision {
+            WitnessRecoveryDecisionCore::Matched => {
+                if store.has_any_admitted_attempt()? {
+                    store.anchor_dir.sync_all().map_err(|e| {
+                        format!("anchor dir sync before orphan recovery failed: {e}")
+                    })?;
+                }
             }
-        } else {
-            let expected_prev = witness_digest(&witness)?;
-            let valid_one_step = db_cp.authority_uuid == witness.authority_uuid
-                && witness
-                    .continuity_seq
-                    .checked_add(1)
-                    .is_some_and(|next| db_cp.continuity_seq == next)
-                && (db_cp.admission_seq == witness.admission_seq
-                    || witness
-                        .admission_seq
-                        .checked_add(1)
-                        .is_some_and(|next| db_cp.admission_seq == next))
-                && auth.prev_witness_digest.as_deref() == Some(expected_prev.as_str());
-            if valid_one_step {
+            WitnessRecoveryDecisionCore::AdvanceOneStep => {
                 write_witness_atomic(
                     &store.anchor_dir,
                     &store.witness_filename,
                     &store.witness_tmp_filename,
                     &db_cp,
                 )?;
-            } else {
+            }
+            WitnessRecoveryDecisionCore::RejectMismatch => {
                 return Err(format!(
                     "witness continuity mismatch (db={}/c{}/a{}, witness={}/c{}/a{}); operator investigation required",
                     db_cp.authority_uuid,
@@ -891,6 +1385,7 @@ impl AuthorityStore {
 
         let orphans = store.recover_orphans()?;
         store.committed_works = Some(store.count_works()?);
+        store.committed_disjoint_tombstones = Some(store.count_disjoint_tombstones()?);
         store.committed_unresolved = store.count_unresolved_unknowns()?;
         Ok((store, orphans))
     }
@@ -999,6 +1494,21 @@ impl AuthorityStore {
         &self.root_dir
     }
 
+    #[cfg(test)]
+    pub(crate) fn resync_witness_for_test(
+        canonical_root: &Path,
+        anchor_dir_path: &Path,
+    ) -> Result<(), String> {
+        let db_path = canonical_root.join("effects.sqlite3");
+        let conn = Connection::open(&db_path).map_err(|e| format!("open db: {e}"))?;
+        let cp = compute_checkpoint_conn(&conn)?;
+        let anchor_dir = open_verified_anchor_dir(anchor_dir_path)?;
+        let prefix = anchor_prefix(canonical_root);
+        let witness_filename = format!("{prefix}.witness");
+        let witness_tmp_filename = format!("{prefix}.witness.tmp");
+        write_witness_atomic(&anchor_dir, &witness_filename, &witness_tmp_filename, &cp)
+    }
+
     pub(crate) fn root_dir_arc(&self) -> Arc<File> {
         Arc::clone(&self.root_dir)
     }
@@ -1052,24 +1562,7 @@ impl AuthorityStore {
             .map_err(|e| format!("load work caller_uid failed: {e}"))
     }
 
-    pub fn load_allowance(&self) -> Result<AllowanceRow, String> {
-        self.conn
-            .query_row(
-                "SELECT sum_field, sum_unit_field, sum_unit_value, sum_used
-                 FROM allowance WHERE id = 1",
-                [],
-                |r| {
-                    Ok(AllowanceRow {
-                        sum_field: r.get(0)?,
-                        sum_unit_field: r.get(1)?,
-                        sum_unit_value: r.get(2)?,
-                        sum_used: r.get(3)?,
-                    })
-                },
-            )
-            .map_err(|e| format!("failed to load allowance row: {e}"))
-    }
-
+    #[cfg(test)]
     pub fn update_binding(
         &mut self,
         principal_id: &str,
@@ -1077,7 +1570,7 @@ impl AuthorityStore {
         binding_fp: &str,
         transition_to_paused_if_unbound: bool,
     ) -> Result<(), String> {
-        self.run_witnessed_tx(|tx, auth| {
+        flatten_witnessed_error(self.run_witnessed_tx(|tx, auth| {
             let next_lifecycle =
                 if auth.lifecycle == LifecycleState::Unbound && transition_to_paused_if_unbound {
                     LifecycleState::Paused
@@ -1101,12 +1594,7 @@ impl AuthorityStore {
                 clock: ClockWaterUpdate::Max(now_unix_secs()),
                 attempt_ref: None,
             })
-        })
-        .map_err(|e| match e {
-            WitnessedError::PreCommit(m)
-            | WitnessedError::Continuity(m)
-            | WitnessedError::PostCommit { detail: m, .. } => m,
-        })
+        }))
     }
 
     pub fn activate_rotated_credential(
@@ -1118,7 +1606,7 @@ impl AuthorityStore {
         prior_credential_fp: &str,
         new_credential_fp: &str,
     ) -> Result<bool, String> {
-        self.run_witnessed_tx(|tx, _auth| {
+        flatten_witnessed_error(self.run_witnessed_tx(|tx, _auth| {
             let affected = tx
                 .execute(
                     "UPDATE authority
@@ -1147,7 +1635,11 @@ impl AuthorityStore {
             if new_credential_fp != prior_credential_fp {
                 tx.execute(
                     "UPDATE approvals
-                     SET state = 'invalidated', decided_at_unix = ?1, operator_uid = NULL, reason = 'credential_drift'
+                     SET state = 'invalidated',
+                         frozen_request_digest = NULL,
+                         frozen_request_json = NULL,
+                         decided_at_unix = ?1,
+                         invalidation_reason = 'credential_drift'
                      WHERE state = 'pending'",
                     params![now],
                 )
@@ -1158,12 +1650,7 @@ impl AuthorityStore {
                 clock: ClockWaterUpdate::Max(now),
                 attempt_ref: None,
             })
-        })
-        .map_err(|e| match e {
-            WitnessedError::PreCommit(m)
-            | WitnessedError::Continuity(m)
-            | WitnessedError::PostCommit { detail: m, .. } => m,
-        })
+        }))
     }
 
     pub(crate) fn commit_guarded_binding(
@@ -1224,10 +1711,15 @@ impl AuthorityStore {
                             .as_str();
                     let tr = apply_approval_transition_core(ApprovalTransitionInputCore {
                         state: ApprovalLifecycleCore::Pending,
+                        work_exists: false,
+                        approval_ref_matches: true,
+                        caller_matches: false,
                         expired: false,
                         operator_distinct: false,
                         policy_and_digest_match: false,
+                        credential_matches: false,
                         allowance_ok: false,
+                        risk_headroom_ok: false,
                         lifecycle_running: false,
                         clock_discontinuity: true,
                         action: ApprovalActionCore::ResumeClockReset,
@@ -1237,23 +1729,15 @@ impl AuthorityStore {
                     }
                     tx.execute(
                         "UPDATE approvals
-                         SET state = ?1, decided_at_unix = ?2, operator_uid = NULL, reason = 'clock_discontinuity_reset'
+                         SET state = ?1,
+                             frozen_request_digest = NULL,
+                             frozen_request_json = NULL,
+                             decided_at_unix = ?2,
+                             invalidation_reason = 'clock_discontinuity_reset'
                          WHERE state = 'pending'",
                         params![next_pending, wall_now],
                     )
                     .map_err(|e| format!("clock reset approval invalidation: {e}"))?;
-                    tx.execute(
-                        "UPDATE approvals
-                         SET expires_at_unix = MIN(expires_at_unix, ?1 + MAX(1, expires_at_unix - COALESCE(decided_at_unix, created_at_unix))),
-                             decided_at_unix = MIN(COALESCE(decided_at_unix, ?1), ?1),
-                             created_at_unix = MIN(created_at_unix, ?1)
-                         WHERE state = 'denied'
-                           AND (created_at_unix > ?1
-                                OR decided_at_unix > ?1
-                                OR expires_at_unix > ?1 + MAX(1, expires_at_unix - COALESCE(decided_at_unix, created_at_unix)))",
-                        params![wall_now],
-                    )
-                    .map_err(|e| format!("clock reset denied clamp: {e}"))?;
                     ClockWaterUpdate::Reset(wall_now)
                 }
                 None => {
@@ -1263,7 +1747,11 @@ impl AuthorityStore {
                     {
                         tx.execute(
                             "UPDATE approvals
-                             SET state = 'invalidated', decided_at_unix = ?1, operator_uid = NULL, reason = 'credential_drift'
+                             SET state = 'invalidated',
+                                 frozen_request_digest = NULL,
+                                 frozen_request_json = NULL,
+                                 decided_at_unix = ?1,
+                                 invalidation_reason = 'credential_drift'
                              WHERE state = 'pending'",
                             params![now],
                         )
@@ -1285,7 +1773,7 @@ impl AuthorityStore {
         state: LifecycleState,
         pause_reason: Option<&str>,
     ) -> Result<(), String> {
-        self.run_witnessed_tx(|tx, _auth| {
+        flatten_witnessed_error(self.run_witnessed_tx(|tx, _auth| {
             tx.execute(
                 "UPDATE authority SET lifecycle_state = ?1, pause_reason = ?2 WHERE id = 1",
                 params![state.as_str(), pause_reason],
@@ -1296,40 +1784,44 @@ impl AuthorityStore {
                 clock: ClockWaterUpdate::Max(now_unix_secs()),
                 attempt_ref: None,
             })
-        })
-        .map_err(|e| match e {
-            WitnessedError::PreCommit(m)
-            | WitnessedError::Continuity(m)
-            | WitnessedError::PostCommit { detail: m, .. } => m,
-        })
+        }))
     }
 
     pub fn apply_startup_state(
         &mut self,
         new_policy_digest: &str,
-        configured_sum_domain: Option<(&str, &str, &str)>,
+        configured_sum_domain: Option<SumDomainSpec<'_>>,
         pause_reason: Option<&str>,
         clock_discontinuity: Option<&str>,
         effective_now: i64,
     ) -> Result<(), String> {
-        self.run_witnessed_tx(|tx, auth| {
-            let stored_domain: (Option<String>, Option<String>, Option<String>) = tx
+        flatten_witnessed_error(self.run_witnessed_tx(|tx, auth| {
+            let stored_domain: (Option<String>, Option<String>, Option<String>, Option<String>) = tx
                 .query_row(
-                    "SELECT sum_field, sum_unit_field, sum_unit_value FROM allowance WHERE id = 1",
+                    "SELECT sum_field, sum_unit_mode, sum_unit_field, sum_unit_value FROM allowance WHERE id = 1",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .map_err(|e| format!("startup allowance load: {e}"))?;
-            let stored_tuple = match (
+            let stored_spec = match (
                 stored_domain.0.as_deref(),
                 stored_domain.1.as_deref(),
                 stored_domain.2.as_deref(),
+                stored_domain.3.as_deref(),
             ) {
-                (Some(f), Some(uf), Some(uv)) => Some((f, uf, uv)),
-                (None, None, None) => None,
+                (Some(f), Some("body_field"), Some(uf), Some(uv)) => Some(SumDomainSpec::BodyField {
+                    field: f,
+                    unit_field: uf,
+                    unit_value: uv,
+                }),
+                (Some(f), Some("implicit"), None, Some(uv)) => Some(SumDomainSpec::Implicit {
+                    field: f,
+                    unit_value: uv,
+                }),
+                (None, None, None, None) => None,
                 _ => return Err("corrupt allowance sum domain in effects.sqlite3".into()),
             };
-            let domain_changed = stored_tuple != configured_sum_domain;
+            let domain_changed = stored_spec != configured_sum_domain;
             if domain_changed && auth.admission_seq > 0 {
                 return Err(
                     "cannot add, change, or remove [allowance.sum] domain after admissions have occurred (admission_seq > 0)"
@@ -1343,20 +1835,27 @@ impl AuthorityStore {
                 return Ok(WitnessedAction::NoChange(()));
             }
             if domain_changed {
-                let (sf, suf, suv) = match configured_sum_domain {
-                    Some((f, uf, uv)) => (Some(f), Some(uf), Some(uv)),
-                    None => (None, None, None),
+                let (sf, sm, suf, suv) = match configured_sum_domain {
+                    Some(spec) => {
+                        let (f, m, uf, uv) = spec.as_columns();
+                        (Some(f), Some(m), uf, Some(uv))
+                    }
+                    None => (None, None, None, None),
                 };
                 tx.execute(
-                    "UPDATE allowance SET sum_field = ?1, sum_unit_field = ?2, sum_unit_value = ?3 WHERE id = 1",
-                    params![sf, suf, suv],
+                    "UPDATE allowance SET sum_field = ?1, sum_unit_mode = ?2, sum_unit_field = ?3, sum_unit_value = ?4 WHERE id = 1",
+                    params![sf, sm, suf, suv],
                 )
                 .map_err(|e| format!("startup allowance domain update: {e}"))?;
             }
             if policy_changed {
                 tx.execute(
                     "UPDATE approvals
-                     SET state = 'invalidated', decided_at_unix = ?1, operator_uid = NULL, reason = 'policy_drift'
+                     SET state = 'invalidated',
+                         frozen_request_digest = NULL,
+                         frozen_request_json = NULL,
+                         decided_at_unix = ?1,
+                         invalidation_reason = 'policy_drift'
                      WHERE state = 'pending' AND policy_digest <> ?2",
                     params![effective_now, new_policy_digest],
                 )
@@ -1370,7 +1869,11 @@ impl AuthorityStore {
             if need_clock && let Some(disc) = clock_discontinuity {
                 tx.execute(
                     "UPDATE approvals
-                     SET state = 'invalidated', decided_at_unix = ?1, operator_uid = NULL, reason = 'clock_discontinuity'
+                     SET state = 'invalidated',
+                         frozen_request_digest = NULL,
+                         frozen_request_json = NULL,
+                         decided_at_unix = ?1,
+                         invalidation_reason = 'clock_discontinuity'
                      WHERE state = 'pending'",
                     params![effective_now],
                 )
@@ -1393,16 +1896,11 @@ impl AuthorityStore {
                 clock: ClockWaterUpdate::Max(effective_now),
                 attempt_ref: None,
             })
-        })
-        .map_err(|e| match e {
-            WitnessedError::PreCommit(m)
-            | WitnessedError::Continuity(m)
-            | WitnessedError::PostCommit { detail: m, .. } => m,
-        })
+        }))
     }
 
     pub fn latch_clock_discontinuity(&mut self, reason: &str) -> Result<(), String> {
-        self.run_witnessed_tx(|tx, auth| {
+        flatten_witnessed_error(self.run_witnessed_tx(|tx, auth| {
             if auth.clock_discontinuity.as_deref() == Some(reason) {
                 return Ok(WitnessedAction::NoChange(()));
             }
@@ -1416,12 +1914,7 @@ impl AuthorityStore {
                 clock: ClockWaterUpdate::Keep,
                 attempt_ref: None,
             })
-        })
-        .map_err(|e| match e {
-            WitnessedError::PreCommit(m)
-            | WitnessedError::Continuity(m)
-            | WitnessedError::PostCommit { detail: m, .. } => m,
-        })
+        }))
     }
 
     pub fn persist_traffic_state(
@@ -1460,7 +1953,7 @@ impl AuthorityStore {
     pub fn count_unresolved_unknowns(&self) -> Result<u32, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT COUNT(*) FROM attempts WHERE state IN ('unknown', 'disputed')")
+            .prepare("SELECT COUNT(*) FROM attempts WHERE state IN ('outcome_unknown', 'disputed')")
             .map_err(|e| format!("prepare count unknowns: {e}"))?;
         let c: i64 = stmt
             .query_row([], |r| r.get(0))
@@ -1502,6 +1995,31 @@ impl AuthorityStore {
         u64::try_from(c).map_err(|_| format!("invalid work count: {c}"))
     }
 
+    pub fn count_disjoint_tombstones(&self) -> Result<u64, String> {
+        let c: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM work_tombstones t
+                 WHERE NOT EXISTS (SELECT 1 FROM works w WHERE w.work_key = t.work_key)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count disjoint tombstones: {e}"))?;
+        u64::try_from(c).map_err(|_| format!("invalid tombstone count: {c}"))
+    }
+
+    pub(crate) fn committed_works_and_disjoint_tombstones(&self) -> Result<(u64, u64), String> {
+        let w = match self.committed_works {
+            Some(n) => n,
+            None => self.count_works()?,
+        };
+        let t = match self.committed_disjoint_tombstones {
+            Some(n) => n,
+            None => self.count_disjoint_tombstones()?,
+        };
+        Ok((w, t))
+    }
+
     pub fn periodic_maintenance(&self) {
         let _ = self
             .conn
@@ -1514,1324 +2032,4 @@ impl AuthorityStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::json_strict::sha256_hex;
-    use crate::route::{TargetConfig, TargetLimits};
-
-    fn test_dirs() -> (PathBuf, PathBuf) {
-        let id = random_uuid_v4().unwrap();
-        let base = std::env::temp_dir().join(format!("spent-st-{}", &id[..8]));
-        let root = base.join("r");
-        let anchor = base.join("a");
-        std::fs::create_dir_all(&root).unwrap();
-        let root_c = std::fs::canonicalize(&root).unwrap();
-        (root_c, anchor)
-    }
-
-    #[test]
-    fn schema_sql_sha256_change_guard_is_pinned() {
-        let actual = sha256_hex(SCHEMA_SQL.as_bytes());
-        assert_eq!(
-            actual,
-            "bf658d199eb0fcc45928053ccc667d96a15f904e99d6e372d7fb1a727a7cdc0c"
-        );
-        assert!(!SCHEMA_SQL.contains("--"));
-        assert!(!SCHEMA_SQL.contains("IF NOT EXISTS"));
-        assert!(!SCHEMA_SQL.contains("AUTOINCREMENT"));
-    }
-
-    #[test]
-    fn witness_regression_and_orphan_recovery_work_end_to_end() {
-        let (root, anchor) = test_dirs();
-        let cfg = TargetConfig::parse_str(include_str!("../examples/github.toml")).unwrap();
-        let policy_digest = cfg.policy_digest().unwrap();
-        let route = &cfg.routes["create_issue"];
-        let prep = route
-            .prepare_request(
-                "create_issue",
-                "bfp",
-                &cfg.target.headers,
-                br#"{"title":"hi"}"#,
-            )
-            .unwrap();
-
-        let mut st = AuthorityStore::init(
-            &root,
-            &cfg.target.origin,
-            "none",
-            &policy_digest,
-            None,
-            Some(&anchor),
-        )
-        .unwrap();
-        st.update_binding("1", "none", "bfp", true).unwrap();
-        st.set_lifecycle(LifecycleState::Running, None).unwrap();
-
-        let dec = st
-            .admit_ordinary_mutation(OrdinaryAdmissionRequest {
-                work_key: "k-1",
-                caller_uid: 501,
-                effective_now: now_unix_secs(),
-                binding_fp: "bfp",
-                policy_digest: &policy_digest,
-                allowance: AllowanceLimits {
-                    admissions: None,
-                    sum: None,
-                },
-                sum_debit: 0,
-                prepared: &prep,
-                route,
-                limits: &cfg.target.limits,
-                traffic_deferral: None,
-                active_senders_at_limit: false,
-                reconciling_works: &std::collections::HashSet::new(),
-            })
-            .unwrap();
-        let att_ref = match dec {
-            AdmissionDecision::Admitted { permit, .. } => permit.attempt().attempt_ref.clone(),
-            other => panic!("expected Admitted, got {other:?}"),
-        };
-        st.conn
-            .execute(
-                "UPDATE works SET updated_at_unix = 100 WHERE work_key = 'k-1'",
-                [],
-            )
-            .unwrap();
-        drop(st);
-
-        let (st2, orphans) = AuthorityStore::open_existing(&root, Some(&anchor)).unwrap();
-        assert_eq!(orphans, 1);
-        let att = st2.load_attempt_by_ref(&att_ref).unwrap().unwrap();
-        assert_eq!(att.state, "unknown");
-        let touched: i64 = st2
-            .conn
-            .query_row(
-                "SELECT updated_at_unix FROM works WHERE work_key = 'k-1'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(touched > 100);
-        drop(st2);
-
-        let prefix = anchor_prefix(&root);
-        let wpath = anchor.join(format!("{prefix}.witness"));
-        let raw = std::fs::read(&wpath).unwrap();
-        let mut cp: WitnessCheckpoint =
-            serde_json::from_slice(&raw[b"SPENT-WITNESS-2\n".len()..]).unwrap();
-        cp.admission_seq += 5;
-        let tampered = format!("SPENT-WITNESS-2\n{}\n", serde_json::to_string(&cp).unwrap());
-        std::fs::write(&wpath, tampered).unwrap();
-        assert!(AuthorityStore::open_existing(&root, Some(&anchor)).is_err());
-
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
-    }
-
-    #[test]
-    fn clean_break_format_and_structural_rejections_leave_db_unmutated() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (root, anchor) = test_dirs();
-        let cfg = TargetConfig::parse_str(include_str!("../examples/github.toml")).unwrap();
-        let policy_digest = cfg.policy_digest().unwrap();
-        let st = AuthorityStore::init(
-            &root,
-            &cfg.target.origin,
-            "none",
-            &policy_digest,
-            None,
-            Some(&anchor),
-        )
-        .unwrap();
-        drop(st);
-
-        let db_path = root.join("effects.sqlite3");
-        let prefix = anchor_prefix(&root);
-        let wpath = anchor.join(format!("{prefix}.witness"));
-
-        let saved_witness = std::fs::read(&wpath).unwrap();
-        for bad_w in [
-            br#"{"schema":1,"authority_uuid":"x","dispatch_seq":0}"#.as_slice(),
-            b"SPENT-WITNESS-1\n{}\n".as_slice(),
-            b"SPENT-WITNESS-".as_slice(),
-        ] {
-            std::fs::write(&wpath, bad_w).unwrap();
-            let err = AuthorityStore::open_existing(&root, Some(&anchor))
-                .err()
-                .expect("bad witness header must fail");
-            assert!(
-                err.contains("invalid or unsupported witness header"),
-                "unexpected err: {err}"
-            );
-        }
-        std::fs::write(&wpath, &saved_witness).unwrap();
-
-        let (root_old, anchor_old) = test_dirs();
-        let old_db = root_old.join("effects.sqlite3");
-        {
-            let c = Connection::open(&old_db).unwrap();
-            c.execute_batch("CREATE TABLE t (x INTEGER); PRAGMA user_version = 1;")
-                .unwrap();
-        }
-        std::fs::set_permissions(&old_db, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let bytes_before = std::fs::read(&old_db).unwrap();
-        let err_app = AuthorityStore::open_existing(&root_old, Some(&anchor_old))
-            .err()
-            .unwrap();
-        assert!(err_app.contains("not a spent effects database"));
-        assert_eq!(std::fs::read(&old_db).unwrap(), bytes_before);
-        assert!(!root_old.join("effects.sqlite3-wal").exists());
-
-        {
-            let c = Connection::open(&old_db).unwrap();
-            c.execute_batch(&format!(
-                "PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = 1;"
-            ))
-            .unwrap();
-        }
-        let bytes_before_ver = std::fs::read(&old_db).unwrap();
-        let err_ver = AuthorityStore::open_existing(&root_old, Some(&anchor_old))
-            .err()
-            .unwrap();
-        assert!(err_ver.contains("unsupported effects format: expected 2, found 1"));
-        assert_eq!(std::fs::read(&old_db).unwrap(), bytes_before_ver);
-        assert!(!root_old.join("effects.sqlite3-wal").exists());
-
-        {
-            let c = Connection::open(&db_path).unwrap();
-            c.execute_batch("DROP INDEX idx_works_updated;").unwrap();
-        }
-        let err_schema = AuthorityStore::open_existing(&root, Some(&anchor))
-            .err()
-            .unwrap();
-        assert!(err_schema.contains("effects schema mismatch"));
-
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
-        let _ = std::fs::remove_dir_all(root_old.parent().unwrap());
-    }
-
-    #[test]
-    fn sqlite_check_constraints_and_fail_closed_decoding_reject_corrupt_states() {
-        let (root, anchor) = test_dirs();
-        let cfg = TargetConfig::parse_str(include_str!("../examples/github.toml")).unwrap();
-        let policy_digest = cfg.policy_digest().unwrap();
-        let route = &cfg.routes["create_issue"];
-        let prep = route
-            .prepare_request(
-                "create_issue",
-                "bfp",
-                &cfg.target.headers,
-                br#"{"title":"hi"}"#,
-            )
-            .unwrap();
-
-        let mut st = AuthorityStore::init(
-            &root,
-            &cfg.target.origin,
-            "none",
-            &policy_digest,
-            None,
-            Some(&anchor),
-        )
-        .unwrap();
-        st.update_binding("1", "none", "bfp", true).unwrap();
-        st.set_lifecycle(LifecycleState::Running, None).unwrap();
-
-        let dec = st
-            .admit_ordinary_mutation(OrdinaryAdmissionRequest {
-                work_key: "k-chk",
-                caller_uid: 501,
-                effective_now: now_unix_secs(),
-                binding_fp: "bfp",
-                policy_digest: &policy_digest,
-                allowance: AllowanceLimits {
-                    admissions: None,
-                    sum: None,
-                },
-                sum_debit: 0,
-                prepared: &prep,
-                route,
-                limits: &cfg.target.limits,
-                traffic_deferral: None,
-                active_senders_at_limit: false,
-                reconciling_works: &std::collections::HashSet::new(),
-            })
-            .unwrap();
-        let att_ref = match dec {
-            AdmissionDecision::Admitted { permit, .. } => permit.attempt().attempt_ref.clone(),
-            other => panic!("expected Admitted, got {other:?}"),
-        };
-
-        assert!(
-            st.conn
-                .execute(
-                    "UPDATE attempts SET state = 'bogus_state' WHERE attempt_ref = ?1",
-                    params![att_ref],
-                )
-                .is_err()
-        );
-        assert!(
-            st.conn
-                .execute("UPDATE authority SET admission_seq = -1 WHERE id = 1", [])
-                .is_err()
-        );
-
-        st.conn
-            .execute(
-                "UPDATE attempts SET state = 'accepted', acceptance_id = NULL WHERE attempt_ref = ?1",
-                params![att_ref],
-            )
-            .unwrap();
-        assert!(st.load_attempt_by_ref(&att_ref).is_err());
-        st.conn
-            .execute(
-                "UPDATE attempts SET acceptance_id = '101', receipt_json = '{not-json' WHERE attempt_ref = ?1",
-                params![att_ref],
-            )
-            .unwrap();
-        assert!(st.load_attempt_by_ref(&att_ref).is_err());
-
-        let norm_num = normalize_acceptance_id_json(&serde_json::json!(101)).unwrap();
-        let norm_str = normalize_acceptance_id_json(&serde_json::json!("101")).unwrap();
-        let norm_cli = normalize_acceptance_id_str(" 101 ").unwrap();
-        assert_eq!(norm_num, "101");
-        assert_eq!(norm_str, "101");
-        assert_eq!(norm_cli, "101");
-        assert!(normalize_acceptance_id_str("operator-attestation:att-1").is_err());
-        assert!(normalize_acceptance_id_json(&serde_json::Value::Null).is_err());
-
-        drop(st);
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
-    }
-
-    #[test]
-    fn bounded_list_cte_uses_ordered_indexes_and_matches_canonical_dispositions() {
-        let (root, anchor) = test_dirs();
-        let cfg = TargetConfig::parse_str(include_str!("../examples/github.toml")).unwrap();
-        let policy_digest = cfg.policy_digest().unwrap();
-        let mut st = AuthorityStore::init(
-            &root,
-            "https://api.example.com",
-            "none",
-            &policy_digest,
-            None,
-            Some(&anchor),
-        )
-        .unwrap();
-        st.update_binding("p1", "none", "bfp-1", true).unwrap();
-        st.set_lifecycle(LifecycleState::Running, None).unwrap();
-
-        let route_snap = serde_json::to_string(&cfg.routes["create_issue"]).unwrap();
-        let limits = TargetLimits::default();
-        let now = crate::os::now_unix_secs();
-        let dummy_dig = "a".repeat(64);
-
-        {
-            let tx = st.conn.transaction().unwrap();
-            for i in 0..600i64 {
-                let wid = format!("wrk-{i:04}");
-                let wkey = format!("wk-{i:04}");
-                let route = if i % 3 == 0 { "route_a" } else { "route_b" };
-                let uid = if i % 4 == 0 { 1001 } else { 2002 };
-                let ts = now - (i / 5);
-                let cur_rev = if i % 10 == 0 { 1 } else { 0 };
-                tx.execute(
-                    "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix)
-                     VALUES (?1, ?2, ?3, 'bfp-1', ?4, ?4, ?5, ?6, ?7, ?7)",
-                    params![wid, wkey, route, dummy_dig, cur_rev, uid, ts],
-                )
-                .unwrap();
-                let state = match i % 7 {
-                    0 => "accepted",
-                    1 => "unknown",
-                    2 => "disputed",
-                    3 => "admitted",
-                    4 => "aborted_local",
-                    5 => "dispatched_unverified",
-                    _ => "not_executed",
-                };
-                let acc_id = (state == "accepted").then_some("acc-1");
-                let ne_id = (state == "not_executed").then_some("ne-1");
-                tx.execute(
-                    "INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, policy_digest, sum_debit, acceptance_id, nonexec_id, created_at_unix, updated_at_unix)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, '{}', '/x', 'POST', ?7, 0, ?8, ?9, ?10, ?10)",
-                    params![
-                        format!("att-{i:04}"),
-                        wid,
-                        cur_rev,
-                        i + 1,
-                        state,
-                        route_snap,
-                        policy_digest,
-                        acc_id,
-                        ne_id,
-                        ts
-                    ],
-                )
-                .unwrap();
-            }
-            tx.commit().unwrap();
-        }
-
-        let expected_indexes = [
-            (true, false, "idx_works_updated"),
-            (true, true, "idx_works_route_updated"),
-            (false, false, "idx_works_uid_updated"),
-            (false, true, "idx_works_uid_route_updated"),
-        ];
-        for (is_admin, has_route, expected_idx) in expected_indexes {
-            let sql = format!(
-                "EXPLAIN QUERY PLAN {}",
-                query::list_works_sql(is_admin, has_route)
-            );
-            let mut stmt = st.conn.prepare(&sql).unwrap();
-            let details: Vec<String> = match (is_admin, has_route) {
-                (true, false) => stmt
-                    .query_map(rusqlite::named_params! { ":since": 0i64, ":limit": 20i64 }, |r| {
-                        r.get::<_, String>(3)
-                    })
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect(),
-                (true, true) => stmt
-                    .query_map(
-                        rusqlite::named_params! { ":route": "route_a", ":since": 0i64, ":limit": 20i64 },
-                        |r| r.get::<_, String>(3),
-                    )
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect(),
-                (false, false) => stmt
-                    .query_map(
-                        rusqlite::named_params! { ":uid": 1001u32, ":since": 0i64, ":limit": 20i64 },
-                        |r| r.get::<_, String>(3),
-                    )
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect(),
-                (false, true) => stmt
-                    .query_map(
-                        rusqlite::named_params! { ":uid": 1001u32, ":route": "route_a", ":since": 0i64, ":limit": 20i64 },
-                        |r| r.get::<_, String>(3),
-                    )
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect(),
-            };
-            let joined = details.join(" | ");
-            assert!(joined.contains("MATERIALIZE page"));
-            assert!(joined.contains(expected_idx));
-            assert!(joined.contains("idx_attempts_work_id"));
-        }
-
-        let mut failed = std::collections::HashSet::new();
-        failed.insert("att-0003".to_owned());
-
-        let page_uid = st
-            .list_works_for_caller(WorkListQuery {
-                caller_uid: 1001,
-                viewer_is_admin: false,
-                route_filter: None,
-                since_unix: Some(now - 50),
-                limit: 25,
-                unresolved_only: false,
-                limits: &limits,
-                failed_evidence_attempts: &failed,
-            })
-            .unwrap();
-        assert_eq!(page_uid.len(), 25);
-        for item in &page_uid {
-            let canonical = st
-                .inspect_work_admin(&item.work_key, &limits, &failed)
-                .unwrap()
-                .unwrap();
-            assert_eq!(canonical.caller_uid, 1001);
-            assert!(item.updated_at_unix >= now - 50);
-            assert_eq!(item.disposition, canonical.disposition);
-            assert_eq!(item.next, canonical.next);
-        }
-
-        let page_admin = st
-            .list_works_for_caller(WorkListQuery {
-                caller_uid: 9999,
-                viewer_is_admin: true,
-                route_filter: Some("route_a"),
-                since_unix: Some(now - 2),
-                limit: 20,
-                unresolved_only: false,
-                limits: &limits,
-                failed_evidence_attempts: &failed,
-            })
-            .unwrap();
-        assert!(!page_admin.is_empty());
-        for w in page_admin.windows(2) {
-            assert!(
-                w[0].updated_at_unix > w[1].updated_at_unix
-                    || (w[0].updated_at_unix == w[1].updated_at_unix
-                        && w[0].work_key < w[1].work_key)
-            );
-        }
-        let all_top = st
-            .list_works_for_caller(WorkListQuery {
-                caller_uid: 0,
-                viewer_is_admin: true,
-                route_filter: None,
-                since_unix: None,
-                limit: 10,
-                unresolved_only: false,
-                limits: &limits,
-                failed_evidence_attempts: &failed,
-            })
-            .unwrap();
-        let wk3 = all_top.iter().find(|w| w.work_key == "wk-0003").unwrap();
-        assert_eq!(wk3.disposition, "unknown");
-
-        for (is_admin, has_route) in [(true, false), (true, true), (false, false), (false, true)] {
-            let sql = format!(
-                "EXPLAIN QUERY PLAN {}",
-                query::list_unresolved_works_sql(is_admin, has_route)
-            );
-            let mut stmt = st.conn.prepare(&sql).unwrap();
-            let details: Vec<String> = match (is_admin, has_route) {
-                (true, false) => stmt
-                    .query_map(rusqlite::named_params! { ":since": 0i64, ":limit": 20i64 }, |r| {
-                        r.get::<_, String>(3)
-                    })
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect(),
-                (true, true) => stmt
-                    .query_map(
-                        rusqlite::named_params! { ":route": "route_a", ":since": 0i64, ":limit": 20i64 },
-                        |r| r.get::<_, String>(3),
-                    )
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect(),
-                (false, false) => stmt
-                    .query_map(
-                        rusqlite::named_params! { ":uid": 1001u32, ":since": 0i64, ":limit": 20i64 },
-                        |r| r.get::<_, String>(3),
-                    )
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect(),
-                (false, true) => stmt
-                    .query_map(
-                        rusqlite::named_params! { ":uid": 1001u32, ":route": "route_a", ":since": 0i64, ":limit": 20i64 },
-                        |r| r.get::<_, String>(3),
-                    )
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect(),
-            };
-            let joined = details.join(" | ");
-            assert!(joined.contains("idx_attempts_state"));
-            assert!(joined.contains("MATERIALIZE page"));
-        }
-
-        let unres_uid = st
-            .list_works_for_caller(WorkListQuery {
-                caller_uid: 1001,
-                viewer_is_admin: false,
-                route_filter: Some("route_a"),
-                since_unix: None,
-                limit: 50,
-                unresolved_only: true,
-                limits: &limits,
-                failed_evidence_attempts: &failed,
-            })
-            .unwrap();
-        assert!(!unres_uid.is_empty());
-        for item in &unres_uid {
-            let canonical = st
-                .inspect_work_admin(&item.work_key, &limits, &failed)
-                .unwrap()
-                .unwrap();
-            assert_eq!(canonical.caller_uid, 1001);
-            assert_eq!(canonical.route, "route_a");
-            assert!(matches!(item.disposition.as_str(), "unknown" | "disputed"));
-            assert_eq!(item.disposition, canonical.disposition);
-            assert_eq!(item.next, canonical.next);
-        }
-
-        drop(st);
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
-    }
-
-    #[test]
-    fn list_unresolved_finds_buried_sparse_works_deduplicates_and_excludes_non_unresolved() {
-        let (root, anchor) = test_dirs();
-        let cfg = TargetConfig::parse_str(include_str!("../examples/github.toml")).unwrap();
-        let policy_digest = cfg.policy_digest().unwrap();
-        let mut st = AuthorityStore::init(
-            &root,
-            "https://api.example.com",
-            "none",
-            &policy_digest,
-            None,
-            Some(&anchor),
-        )
-        .unwrap();
-        st.update_binding("p1", "none", "bfp-1", true).unwrap();
-        st.set_lifecycle(LifecycleState::Running, None).unwrap();
-
-        let route_snap = serde_json::to_string(&cfg.routes["create_issue"]).unwrap();
-        let limits = TargetLimits::default();
-        let now = crate::os::now_unix_secs();
-        let dummy_dig = "b".repeat(64);
-
-        {
-            let tx = st.conn.transaction().unwrap();
-            let mut seq = 1i64;
-            for i in 0..350i64 {
-                let wid = format!("ok-w-{i:04}");
-                let wkey = format!("ok-k-{i:04}");
-                let uid = if i % 2 == 0 { 1001 } else { 2002 };
-                let ts = now - i;
-                tx.execute(
-                    "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix)
-                     VALUES (?1, ?2, 'shared_route', 'bfp-1', ?3, ?3, 0, ?4, ?5, ?5)",
-                    params![wid, wkey, dummy_dig, uid, ts],
-                )
-                .unwrap();
-                tx.execute(
-                    "INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, policy_digest, sum_debit, acceptance_id, created_at_unix, updated_at_unix)
-                     VALUES (?1, ?2, 0, ?3, 'accepted', ?4, '{}', '/x', 'POST', ?5, 0, 'acc', ?6, ?6)",
-                    params![format!("ok-a-{i:04}"), wid, seq, route_snap, policy_digest, ts],
-                )
-                .unwrap();
-                seq += 1;
-            }
-
-            let special_ts = now - 500;
-            for (wid, wkey, uid, state, count) in [
-                ("sp-inflight", "k-inflight", 1001, "admitted", 1),
-                ("sp-replace", "k-replace", 1001, "not_executed", 1),
-                ("sp-abort-lim", "k-abort-lim", 1001, "aborted_local", 3),
-                ("sp-cap", "k-cap", 1001, "aborted_local", 8),
-                ("sp-failed-ev", "k-failed-ev", 1001, "admitted", 1),
-                ("sp-buried-u1", "k-buried-u1", 1001, "unknown", 1),
-                ("sp-buried-u2", "k-buried-u2", 2002, "unknown", 1),
-                ("sp-multi", "k-multi", 1001, "unknown", 2),
-            ] {
-                tx.execute(
-                    "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix)
-                     VALUES (?1, ?2, 'shared_route', 'bfp-1', ?3, ?3, 0, ?4, ?5, ?5)",
-                    params![wid, wkey, dummy_dig, uid, special_ts],
-                )
-                .unwrap();
-                for n in 0..count {
-                    let st_i = if wid == "sp-multi" && n == 1 {
-                        "disputed"
-                    } else {
-                        state
-                    };
-                    let ne_id = (st_i == "not_executed").then_some("ne-1");
-                    tx.execute(
-                        "INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, policy_digest, sum_debit, nonexec_id, created_at_unix, updated_at_unix)
-                         VALUES (?1, ?2, 0, ?3, ?4, ?5, '{}', '/x', 'POST', ?6, 0, ?7, ?8, ?8)",
-                        params![
-                            format!("{wid}-a-{n}"),
-                            wid,
-                            seq,
-                            st_i,
-                            route_snap,
-                            policy_digest,
-                            ne_id,
-                            special_ts
-                        ],
-                    )
-                    .unwrap();
-                    seq += 1;
-                }
-            }
-            tx.commit().unwrap();
-        }
-
-        let mut failed = HashSet::new();
-        failed.insert("sp-failed-ev-a-0".to_owned());
-
-        let ordinary_top50 = st
-            .list_works_for_caller(WorkListQuery {
-                caller_uid: 0,
-                viewer_is_admin: true,
-                route_filter: Some("shared_route"),
-                since_unix: None,
-                limit: 50,
-                unresolved_only: false,
-                limits: &limits,
-                failed_evidence_attempts: &failed,
-            })
-            .unwrap();
-        assert_eq!(ordinary_top50.len(), 50);
-        assert!(
-            ordinary_top50
-                .iter()
-                .all(|w| w.work_key.starts_with("ok-k-"))
-        );
-
-        let admin_unres = st
-            .list_works_for_caller(WorkListQuery {
-                caller_uid: 0,
-                viewer_is_admin: true,
-                route_filter: Some("shared_route"),
-                since_unix: None,
-                limit: 50,
-                unresolved_only: true,
-                limits: &limits,
-                failed_evidence_attempts: &failed,
-            })
-            .unwrap();
-        let admin_keys: Vec<&str> = admin_unres.iter().map(|w| w.work_key.as_str()).collect();
-        assert_eq!(
-            admin_keys,
-            vec!["k-buried-u1", "k-buried-u2", "k-failed-ev", "k-multi"]
-        );
-
-        let uid1001_unres = st
-            .list_works_for_caller(WorkListQuery {
-                caller_uid: 1001,
-                viewer_is_admin: false,
-                route_filter: Some("shared_route"),
-                since_unix: None,
-                limit: 50,
-                unresolved_only: true,
-                limits: &limits,
-                failed_evidence_attempts: &failed,
-            })
-            .unwrap();
-        let uid1001_keys: Vec<&str> = uid1001_unres.iter().map(|w| w.work_key.as_str()).collect();
-        assert_eq!(uid1001_keys, vec!["k-buried-u1", "k-failed-ev", "k-multi"]);
-
-        let uid2002_unres = st
-            .list_works_for_caller(WorkListQuery {
-                caller_uid: 2002,
-                viewer_is_admin: false,
-                route_filter: Some("shared_route"),
-                since_unix: None,
-                limit: 50,
-                unresolved_only: true,
-                limits: &limits,
-                failed_evidence_attempts: &failed,
-            })
-            .unwrap();
-        let uid2002_keys: Vec<&str> = uid2002_unres.iter().map(|w| w.work_key.as_str()).collect();
-        assert_eq!(uid2002_keys, vec!["k-buried-u2"]);
-
-        let limited_unres = st
-            .list_works_for_caller(WorkListQuery {
-                caller_uid: 0,
-                viewer_is_admin: true,
-                route_filter: Some("shared_route"),
-                since_unix: None,
-                limit: 2,
-                unresolved_only: true,
-                limits: &limits,
-                failed_evidence_attempts: &failed,
-            })
-            .unwrap();
-        let limited_keys: Vec<&str> = limited_unres.iter().map(|w| w.work_key.as_str()).collect();
-        assert_eq!(limited_keys, vec!["k-buried-u1", "k-buried-u2"]);
-
-        let _ = std::fs::remove_dir_all(root.parent().unwrap());
-    }
-
-    #[test]
-    fn open_existing_and_witness_reject_fifos_without_blocking() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::process::Command;
-
-        let id = random_uuid_v4().unwrap();
-        let base = std::env::temp_dir().join(format!("spent-fifo-store-{}", &id[..8]));
-        let root = base.join("root");
-        let anchor = base.join("anchor");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&anchor).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        assert!(
-            Command::new("mkfifo")
-                .arg(root.join("effects.sqlite3"))
-                .status()
-                .unwrap()
-                .success()
-        );
-        let err = AuthorityStore::open_existing(&root, Some(&anchor))
-            .err()
-            .expect("fifo effects.sqlite3 must fail");
-        assert!(err.contains("regular"), "unexpected err: {err}");
-
-        let root2 = base.join("root2");
-        std::fs::create_dir_all(&root2).unwrap();
-        std::fs::set_permissions(&root2, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let cfg = TargetConfig::parse_str(include_str!("../examples/github.toml")).unwrap();
-        let policy_digest = cfg.policy_digest().unwrap();
-        let store = AuthorityStore::init(
-            &root2,
-            "https://api.example.com",
-            "unbound",
-            &policy_digest,
-            None,
-            Some(&anchor),
-        )
-        .unwrap();
-        drop(store);
-        let witness_path = anchor.join(format!("{}.witness", anchor_prefix(&root2)));
-        std::fs::remove_file(&witness_path).unwrap();
-        assert!(
-            Command::new("mkfifo")
-                .arg(&witness_path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        std::fs::set_permissions(&witness_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let err2 = AuthorityStore::open_existing(&root2, Some(&anchor))
-            .err()
-            .expect("fifo witness must fail");
-        assert!(err2.contains("witness"), "unexpected err: {err2}");
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn storage_hardening_clock_water_operator_uid_and_health_counter_parity() {
-        use crate::route::{BodyEncoding, FieldThreshold, RequestProjection, TargetConfig};
-        use crate::work::{AcceptanceSource, Evidence};
-        use std::collections::BTreeMap;
-        use std::os::unix::fs::PermissionsExt;
-
-        let id = random_uuid_v4().unwrap();
-        let base = std::env::temp_dir().join(format!("spent-store-{}", &id[..8]));
-        let root = base.join("root");
-        let anchor = base.join("anchor");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&anchor).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let toml = r#"
-[target]
-origin = "https://api.example.com"
-identity_path = "/user"
-identity_pointer = "/id"
-operator_uid = 1000
-
-[allowance.admissions]
-limit = 10
-
-[allowance.sum]
-field = "amount"
-unit_field = "currency"
-unit_value = "usd"
-limit = 1000
-
-[routes.pay]
-kind = "mutation"
-method = "POST"
-path = "/pay"
-body_encoding = "json"
-body_required = ["amount", "currency"]
-body_allowed = ["amount", "currency"]
-idempotency_key_header = "Idempotency-Key"
-success_statuses = [201]
-response = "json"
-receipt_pointer = "/id"
-
-[routes.pay.body_bounds]
-amount = { min_int = 1, max_int = 1000 }
-currency = { enum = ["usd"] }
-
-[routes.pay.approval]
-above = { field = "amount", value = 100 }
-ttl_secs = 60
-"#;
-        let cfg = TargetConfig::parse_str(toml).unwrap();
-        let policy_digest = cfg.policy_digest().unwrap();
-        let sum_domain = cfg.sum_domain_tuple();
-        let bfp = "a".repeat(64);
-        let cred_fp = "b".repeat(64);
-        let empty_failed = HashSet::new();
-
-        let mut store = AuthorityStore::init(
-            &root,
-            &cfg.target.origin,
-            &cred_fp,
-            &policy_digest,
-            sum_domain,
-            Some(&anchor),
-        )
-        .unwrap();
-        store
-            .update_binding("user-1", &cred_fp, &bfp, false)
-            .unwrap();
-        store.set_lifecycle(LifecycleState::Running, None).unwrap();
-
-        let base_t = now_unix_secs() + 10_000;
-        let make_frozen = |wid: &str, amt: i64| FrozenRequest {
-            work_id: wid.to_owned(),
-            revision: 0,
-            prior_attempt_ref: None,
-            binding_fp: bfp.clone(),
-            credential_fp: cred_fp.clone(),
-            canonical_params: format!(r#"{{"amount":{amt},"currency":"usd"}}"#),
-            intent_digest: "c".repeat(64),
-            sum_debit: amt,
-            threshold: Some(FieldThreshold {
-                field: "amount".into(),
-                value: 100,
-            }),
-            projection: RequestProjection {
-                method: "POST".into(),
-                origin: cfg.target.origin.clone(),
-                resolved_path: "/pay".into(),
-                headers: BTreeMap::new(),
-                body_encoding: BodyEncoding::Json,
-                wire_body: Some(format!(r#"{{"amount":{amt},"currency":"usd"}}"#)),
-                idempotency_key: Some("spent-00000000000000000000000000000001".into()),
-            },
-        };
-        let allowance_lim = AllowanceLimits {
-            admissions: cfg.admissions_limit(),
-            sum: cfg.sum_limit(),
-        };
-        let params_dig = "d".repeat(64);
-        let caller_uid = 2000u32;
-        let op_uid = 1000u32;
-        let bogus_op_uid = 777u32;
-
-        let create_a = store
-            .create_or_reuse_pending_approval(PendingApprovalRequest {
-                work_key: "wk-exp-deny",
-                route: "pay",
-                caller_uid,
-                params_digest: &params_dig,
-                policy_digest: &policy_digest,
-                binding_fp: &bfp,
-                credential_fp: &cred_fp,
-                frozen: &make_frozen("wrk-a", 200),
-                allowance: allowance_lim,
-                effective_now: base_t,
-                ttl_secs: 60,
-                limits: &cfg.target.limits,
-                failed_evidence_attempts: &empty_failed,
-            })
-            .unwrap();
-        let ref_a = match create_a {
-            ApprovalCreateOutcome::Created { approval_ref, .. } => approval_ref,
-            other => panic!("expected Created, got {other:?}"),
-        };
-
-        let seq_before_unauth = store.load_authority().unwrap().continuity_seq;
-        assert!(matches!(
-            store
-                .deny_approval(
-                    &ref_a,
-                    Some(op_uid),
-                    bogus_op_uid,
-                    "nope",
-                    base_t + 10,
-                    |_| Some(60)
-                )
-                .unwrap(),
-            ApprovalDenyOutcome::Unauthorized
-        ));
-        assert!(matches!(
-            store
-                .deny_approval(&ref_a, Some(op_uid), 0, "nope", base_t + 10, |_| Some(60))
-                .unwrap(),
-            ApprovalDenyOutcome::Unauthorized
-        ));
-        assert_eq!(
-            store.load_authority().unwrap().continuity_seq,
-            seq_before_unauth
-        );
-
-        let deny_ok = store
-            .deny_approval(&ref_a, Some(op_uid), op_uid, "denied", base_t + 5, |_| {
-                Some(60)
-            })
-            .unwrap();
-        assert!(matches!(deny_ok, ApprovalDenyOutcome::Denied { .. }));
-
-        let seq_before_unauth_exp = store.load_authority().unwrap().continuity_seq;
-        let hw_before_unauth_exp = store.load_authority().unwrap().clock_high_water_unix;
-        assert!(matches!(
-            store
-                .deny_approval(
-                    &ref_a,
-                    Some(op_uid),
-                    bogus_op_uid,
-                    "nope",
-                    base_t + 70,
-                    |_| Some(60)
-                )
-                .unwrap(),
-            ApprovalDenyOutcome::Unauthorized
-        ));
-        assert!(matches!(
-            store
-                .admit_approved_mutation(
-                    ApprovedAdmissionRequest {
-                        approval_ref: &ref_a,
-                        operator_uid: bogus_op_uid,
-                        configured_operator_uid: Some(op_uid),
-                        effective_now: base_t + 70,
-                        live_binding_fp: &bfp,
-                        live_credential_fp: &cred_fp,
-                        loaded_policy_digest: &policy_digest,
-                        allowance: allowance_lim,
-                        limits: &cfg.target.limits,
-                        traffic_deferral: None,
-                        active_senders_at_limit: false,
-                        reconciling_works: &HashSet::new(),
-                        failed_evidence_attempts: &HashSet::new(),
-                    },
-                    |_, _| Ok(None),
-                )
-                .unwrap(),
-            ApprovalConsumeOutcome::Unauthorized
-        ));
-        assert_eq!(
-            store.load_authority().unwrap().continuity_seq,
-            seq_before_unauth_exp
-        );
-        assert_eq!(
-            store.load_authority().unwrap().clock_high_water_unix,
-            hw_before_unauth_exp
-        );
-
-        let exp_via_deny = store
-            .deny_approval(&ref_a, Some(op_uid), op_uid, "late", base_t + 70, |_| {
-                Some(60)
-            })
-            .unwrap();
-        assert!(matches!(exp_via_deny, ApprovalDenyOutcome::Expired { .. }));
-        drop(store);
-
-        let (mut store, _) = AuthorityStore::open_existing(&root, Some(&anchor)).unwrap();
-        assert!(
-            store.load_authority().unwrap().clock_high_water_unix >= base_t + 70,
-            "expired denied row observed via deny must advance durable clock_high_water_unix"
-        );
-
-        let exp_via_approve = store
-            .admit_approved_mutation(
-                ApprovedAdmissionRequest {
-                    approval_ref: &ref_a,
-                    operator_uid: op_uid,
-                    configured_operator_uid: Some(op_uid),
-                    effective_now: base_t + 90,
-                    live_binding_fp: &bfp,
-                    live_credential_fp: &cred_fp,
-                    loaded_policy_digest: &policy_digest,
-                    allowance: allowance_lim,
-                    limits: &cfg.target.limits,
-                    traffic_deferral: None,
-                    active_senders_at_limit: false,
-                    reconciling_works: &HashSet::new(),
-                    failed_evidence_attempts: &HashSet::new(),
-                },
-                |_, _| Ok(None),
-            )
-            .unwrap();
-        assert!(matches!(
-            exp_via_approve,
-            ApprovalConsumeOutcome::Expired { .. }
-        ));
-        drop(store);
-
-        let (mut store, _) = AuthorityStore::open_existing(&root, Some(&anchor)).unwrap();
-        assert!(
-            store.load_authority().unwrap().clock_high_water_unix >= base_t + 90,
-            "expired denied row observed via approve must advance durable clock_high_water_unix"
-        );
-
-        let route = &cfg.routes["pay"];
-        let prep_ord = route
-            .prepare_request(
-                "pay",
-                &bfp,
-                &cfg.target.headers,
-                br#"{"amount":50,"currency":"usd"}"#,
-            )
-            .unwrap();
-        let adm = store
-            .admit_ordinary_mutation(OrdinaryAdmissionRequest {
-                work_key: "wk-ord-1",
-                caller_uid,
-                effective_now: base_t + 95,
-                binding_fp: &bfp,
-                policy_digest: &policy_digest,
-                allowance: allowance_lim,
-                sum_debit: 50,
-                prepared: &prep_ord,
-                route,
-                limits: &cfg.target.limits,
-                traffic_deferral: None,
-                active_senders_at_limit: false,
-                reconciling_works: &HashSet::new(),
-            })
-            .unwrap();
-        let permit = match adm {
-            AdmissionDecision::Admitted { permit, .. } => permit,
-            other => panic!("expected Admitted, got {other:?}"),
-        };
-        let att_ref = permit.attempt().attempt_ref.clone();
-        let snap1 = store.verify_continuity_for_health(|_| base_t + 95).unwrap();
-        assert!(snap1.continuity_verified);
-        assert_eq!(snap1.committed_works, 1);
-        assert_eq!(snap1.committed_unresolved, 0);
-        assert_eq!(snap1.allowance.sum_used, 50);
-
-        store
-            .record_evidence(
-                &att_ref,
-                Evidence::Uncertain,
-                None,
-                None,
-                "test",
-                "system",
-                None,
-                None,
-                "{}",
-            )
-            .unwrap();
-        let snap_unk = store.verify_continuity_for_health(|_| base_t + 96).unwrap();
-        assert_eq!(snap_unk.committed_unresolved, 1);
-        assert_eq!(
-            snap_unk.committed_unresolved,
-            store.count_unresolved_unknowns().unwrap()
-        );
-
-        store
-            .record_evidence(
-                &att_ref,
-                AuthorityStore::build_not_executed_evidence("ne-1"),
-                Some("ne-1"),
-                None,
-                "operator_resolve",
-                "operator_attestation",
-                Some(op_uid),
-                Some("confirmed not executed"),
-                "{}",
-            )
-            .unwrap();
-        let snap_ne = store.verify_continuity_for_health(|_| base_t + 97).unwrap();
-        assert_eq!(snap_ne.committed_unresolved, 0);
-        assert_eq!(
-            snap_ne.committed_unresolved,
-            store.count_unresolved_unknowns().unwrap()
-        );
-
-        let seq_before_repl = store.load_authority().unwrap().continuity_seq;
-        let bad_repl_unconfigured = store.admit_operator_replacement(ReplacementAdmissionRequest {
-            prior_attempt_ref: &att_ref,
-            operator_uid: bogus_op_uid,
-            configured_operator_uid: Some(op_uid),
-            binding_fp: &bfp,
-            policy_digest: &policy_digest,
-            allowance: allowance_lim,
-            sum_debit: 50,
-            approved_by_uid: Some(bogus_op_uid),
-            prepared: &prep_ord,
-            route,
-            limits: &cfg.target.limits,
-            traffic_deferral: None,
-            active_senders_at_limit: false,
-        });
-        assert!(matches!(
-            bad_repl_unconfigured,
-            Err(ReplacementError::Refused(_))
-        ));
-        let bad_repl_missing_meta = store.admit_operator_replacement(ReplacementAdmissionRequest {
-            prior_attempt_ref: &att_ref,
-            operator_uid: op_uid,
-            configured_operator_uid: Some(op_uid),
-            binding_fp: &bfp,
-            policy_digest: &policy_digest,
-            allowance: allowance_lim,
-            sum_debit: 50,
-            approved_by_uid: None,
-            prepared: &prep_ord,
-            route,
-            limits: &cfg.target.limits,
-            traffic_deferral: None,
-            active_senders_at_limit: false,
-        });
-        assert!(matches!(
-            bad_repl_missing_meta,
-            Err(ReplacementError::Refused(_))
-        ));
-        assert_eq!(
-            store.load_authority().unwrap().continuity_seq,
-            seq_before_repl
-        );
-
-        store
-            .record_evidence(
-                &att_ref,
-                AuthorityStore::build_accepted_evidence(
-                    Some("acc-conflict"),
-                    None,
-                    AcceptanceSource::OperatorAttestation,
-                ),
-                Some("acc-conflict"),
-                None,
-                "operator_resolve",
-                "operator_attestation",
-                Some(op_uid),
-                Some("conflict triggers disputed"),
-                "{}",
-            )
-            .unwrap();
-        let snap_disp = store.verify_continuity_for_health(|_| base_t + 98).unwrap();
-        assert_eq!(snap_disp.committed_unresolved, 1);
-        assert_eq!(
-            snap_disp.committed_unresolved,
-            store.count_unresolved_unknowns().unwrap()
-        );
-
-        store
-            .apply_startup_state(
-                &policy_digest,
-                sum_domain,
-                None,
-                Some("wall_clock_backward_60s_at_startup"),
-                base_t + 100,
-            )
-            .unwrap();
-        let auth_latched = store.load_authority().unwrap();
-        assert_eq!(
-            auth_latched.clock_discontinuity.as_deref(),
-            Some("wall_clock_backward_60s_at_startup")
-        );
-        let seq_latched = auth_latched.continuity_seq;
-        store
-            .apply_startup_state(
-                &policy_digest,
-                sum_domain,
-                None,
-                Some("wall_clock_backward_50s_at_startup"),
-                base_t + 105,
-            )
-            .unwrap();
-        let auth_after_restart = store.load_authority().unwrap();
-        assert_eq!(
-            auth_after_restart.clock_discontinuity.as_deref(),
-            Some("wall_clock_backward_60s_at_startup")
-        );
-        assert_eq!(auth_after_restart.continuity_seq, seq_latched);
-
-        let repl_root = base.join("root-evict");
-        let repl_anchor = base.join("anchor-evict");
-        std::fs::create_dir_all(&repl_root).unwrap();
-        std::fs::create_dir_all(&repl_anchor).unwrap();
-        std::fs::set_permissions(&repl_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&repl_anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut ev_store = AuthorityStore::init(
-            &repl_root,
-            &cfg.target.origin,
-            &cred_fp,
-            &policy_digest,
-            sum_domain,
-            Some(&repl_anchor),
-        )
-        .unwrap();
-        ev_store
-            .update_binding("user-1", &cred_fp, &bfp, false)
-            .unwrap();
-        ev_store
-            .set_lifecycle(LifecycleState::Running, None)
-            .unwrap();
-        let mut big_frozen = make_frozen("wrk-pad", 200);
-        big_frozen.projection.wire_body = Some("x".repeat(200_000));
-        for i in 0..41usize {
-            let created = ev_store
-                .create_or_reuse_pending_approval(PendingApprovalRequest {
-                    work_key: &format!("wk-pad-{i}"),
-                    route: "pay",
-                    caller_uid,
-                    params_digest: &params_dig,
-                    policy_digest: &policy_digest,
-                    binding_fp: &bfp,
-                    credential_fp: &cred_fp,
-                    frozen: &big_frozen,
-                    allowance: allowance_lim,
-                    effective_now: base_t,
-                    ttl_secs: 600,
-                    limits: &cfg.target.limits,
-                    failed_evidence_attempts: &empty_failed,
-                })
-                .unwrap();
-            let aref = match created {
-                ApprovalCreateOutcome::Created { approval_ref, .. } => approval_ref,
-                other => panic!("pad {i} expected Created, got {other:?}"),
-            };
-            ev_store
-                .deny_approval(&aref, Some(op_uid), op_uid, "hold", base_t + 1, |_| {
-                    Some(600)
-                })
-                .unwrap();
-        }
-        let small_frozen = make_frozen("wrk-rep", 200);
-        let rep_created = ev_store
-            .create_or_reuse_pending_approval(PendingApprovalRequest {
-                work_key: "wk-replaceable",
-                route: "pay",
-                caller_uid,
-                params_digest: &params_dig,
-                policy_digest: &policy_digest,
-                binding_fp: &bfp,
-                credential_fp: &cred_fp,
-                frozen: &small_frozen,
-                allowance: allowance_lim,
-                effective_now: base_t,
-                ttl_secs: 10,
-                limits: &cfg.target.limits,
-                failed_evidence_attempts: &empty_failed,
-            })
-            .unwrap();
-        let rep_ref = match rep_created {
-            ApprovalCreateOutcome::Created { approval_ref, .. } => approval_ref,
-            other => panic!("expected replaceable Created, got {other:?}"),
-        };
-        let seq_before_sat = ev_store.load_authority().unwrap().continuity_seq;
-        let sat_out = ev_store
-            .create_or_reuse_pending_approval(PendingApprovalRequest {
-                work_key: "wk-replaceable",
-                route: "pay",
-                caller_uid,
-                params_digest: &params_dig,
-                policy_digest: &policy_digest,
-                binding_fp: &bfp,
-                credential_fp: &cred_fp,
-                frozen: &big_frozen,
-                allowance: allowance_lim,
-                effective_now: base_t + 20,
-                ttl_secs: 60,
-                limits: &cfg.target.limits,
-                failed_evidence_attempts: &empty_failed,
-            })
-            .unwrap();
-        assert!(matches!(sat_out, ApprovalCreateOutcome::CapacityExceeded));
-        assert_eq!(
-            ev_store.load_authority().unwrap().continuity_seq,
-            seq_before_sat
-        );
-        let still_there: i64 = ev_store
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM approvals WHERE approval_ref = ?1",
-                params![rep_ref],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(still_there, 1);
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
+mod tests;

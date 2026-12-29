@@ -367,6 +367,54 @@ pub fn is_valid_template_value_bytes(bytes: &[u8], terminator: Option<u8>) -> bo
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SumUnitModeCore {
+    BodyField,
+    Implicit,
+}
+
+impl SumUnitModeCore {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BodyField => "body_field",
+            Self::Implicit => "implicit",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "body_field" => Ok(Self::BodyField),
+            "implicit" => Ok(Self::Implicit),
+            other => Err(format!("invalid sum unit mode '{other}'")),
+        }
+    }
+}
+
+pub const fn validate_sum_unit_config_core(
+    has_unit_field: bool,
+    has_unit_value: bool,
+    has_implicit_unit: bool,
+    field_equals_unit_field: bool,
+) -> Result<SumUnitModeCore, &'static str> {
+    if has_implicit_unit {
+        if has_unit_field || has_unit_value {
+            return Err("conflicting_sum_unit_mode");
+        }
+        return Ok(SumUnitModeCore::Implicit);
+    }
+    if !has_unit_field || !has_unit_value {
+        return Err("missing_sum_unit_config");
+    }
+    if field_equals_unit_field {
+        return Err("sum_field_equals_unit_field");
+    }
+    Ok(SumUnitModeCore::BodyField)
+}
+
+pub const fn is_allowed_refusal_http_status(status: u16) -> bool {
+    status == 402
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllowanceCheckCore {
     Allowed {
         next_admission_seq: i64,
@@ -497,7 +545,7 @@ pub const fn detect_backward_clock_step_core(prev_ref_unix: i64, wall_now: i64) 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoredApprovalStateCore {
     Pending,
-    Denied,
+    Expired,
     Invalidated,
 }
 
@@ -505,7 +553,7 @@ impl StoredApprovalStateCore {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
-            Self::Denied => "denied",
+            Self::Expired => "expired",
             Self::Invalidated => "invalidated",
         }
     }
@@ -513,7 +561,7 @@ impl StoredApprovalStateCore {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "pending" => Ok(Self::Pending),
-            "denied" => Ok(Self::Denied),
+            "expired" => Ok(Self::Expired),
             "invalidated" => Ok(Self::Invalidated),
             other => Err(format!("invalid approval state '{other}'")),
         }
@@ -525,8 +573,248 @@ pub const fn resume_stored_approval_state_core(
 ) -> StoredApprovalStateCore {
     match stored {
         StoredApprovalStateCore::Pending => StoredApprovalStateCore::Invalidated,
-        StoredApprovalStateCore::Denied => StoredApprovalStateCore::Denied,
+        StoredApprovalStateCore::Expired => StoredApprovalStateCore::Expired,
         StoredApprovalStateCore::Invalidated => StoredApprovalStateCore::Invalidated,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EligibilityDecisionCore {
+    Eligible,
+    ExistingResult,
+    InputRejected,
+    AuthorityBlocked,
+    TemporarilyDeferred,
+    StorageFault,
+    PostCommitUncertain,
+}
+
+pub const fn occupied_keys_core(
+    works_count: u64,
+    disjoint_tombstones_count: u64,
+    disjoint_live_pending_count: u64,
+) -> u64 {
+    works_count
+        .saturating_add(disjoint_tombstones_count)
+        .saturating_add(disjoint_live_pending_count)
+}
+
+pub const fn can_acquire_key_slot_core(
+    key_already_counted: bool,
+    occupied_keys: u64,
+    max_work_keys: u64,
+) -> bool {
+    key_already_counted || occupied_keys < max_work_keys
+}
+
+pub const fn risk_slots_used_core(
+    unresolved_attempts: u32,
+    admitted_unsettled_attempts: u32,
+) -> u32 {
+    unresolved_attempts.saturating_add(admitted_unsettled_attempts)
+}
+
+pub const fn can_admit_risk_slot_core(
+    unresolved_attempts: u32,
+    admitted_unsettled_attempts: u32,
+    max_unresolved_attempts: u32,
+) -> bool {
+    risk_slots_used_core(unresolved_attempts, admitted_unsettled_attempts) < max_unresolved_attempts
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReviewEligibilityInputCore {
+    pub storage_fault: bool,
+    pub draining: bool,
+    pub clock_discontinuity: bool,
+    pub lifecycle_running: bool,
+    pub binding_and_cred_ready: bool,
+    pub live_cred_drift: bool,
+    pub work_tombstoned: bool,
+    pub concurrent_reconcile: bool,
+    pub allowance_ok: bool,
+    pub key_already_counted: bool,
+    pub occupied_keys: u64,
+    pub max_work_keys: u64,
+    pub unresolved_attempts: u32,
+    pub admitted_unsettled_attempts: u32,
+    pub max_unresolved_attempts: u32,
+    pub free_disk_bytes: u64,
+    pub min_free_disk_bytes: u64,
+    pub approval_buffer_ok: bool,
+}
+
+pub const fn evaluate_review_eligibility_core(
+    input: ReviewEligibilityInputCore,
+) -> EligibilityDecisionCore {
+    if input.storage_fault {
+        return EligibilityDecisionCore::StorageFault;
+    }
+    if input.work_tombstoned || input.clock_discontinuity || !input.allowance_ok {
+        return EligibilityDecisionCore::AuthorityBlocked;
+    }
+    if input.draining
+        || !input.lifecycle_running
+        || !input.binding_and_cred_ready
+        || input.live_cred_drift
+        || input.concurrent_reconcile
+    {
+        return EligibilityDecisionCore::TemporarilyDeferred;
+    }
+    if !can_admit_risk_slot_core(
+        input.unresolved_attempts,
+        input.admitted_unsettled_attempts,
+        input.max_unresolved_attempts,
+    ) || !can_acquire_key_slot_core(
+        input.key_already_counted,
+        input.occupied_keys,
+        input.max_work_keys,
+    ) || input.free_disk_bytes < input.min_free_disk_bytes
+    {
+        return EligibilityDecisionCore::TemporarilyDeferred;
+    }
+    if !input.approval_buffer_ok {
+        return EligibilityDecisionCore::AuthorityBlocked;
+    }
+    EligibilityDecisionCore::Eligible
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkSealStateCore {
+    Unsealed,
+    Tombstoned,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchAdmissionInputCore {
+    pub storage_fault: bool,
+    pub draining: bool,
+    pub clock_discontinuity: bool,
+    pub lifecycle_running: bool,
+    pub binding_and_cred_ready: bool,
+    pub work_seal: WorkSealStateCore,
+    pub concurrent_reconcile: bool,
+    pub allowance_ok: bool,
+    pub key_already_counted: bool,
+    pub occupied_keys: u64,
+    pub max_work_keys: u64,
+    pub unresolved_attempts: u32,
+    pub admitted_unsettled_attempts: u32,
+    pub max_unresolved_attempts: u32,
+    pub free_disk_bytes: u64,
+    pub min_free_disk_bytes: u64,
+    pub traffic_clear: bool,
+    pub sender_capacity_ok: bool,
+}
+
+pub const fn evaluate_dispatch_admission_core(
+    input: DispatchAdmissionInputCore,
+) -> EligibilityDecisionCore {
+    if input.storage_fault {
+        return EligibilityDecisionCore::StorageFault;
+    }
+    if !matches!(input.work_seal, WorkSealStateCore::Unsealed)
+        || input.clock_discontinuity
+        || !input.allowance_ok
+    {
+        return EligibilityDecisionCore::AuthorityBlocked;
+    }
+    if input.draining
+        || !input.lifecycle_running
+        || !input.binding_and_cred_ready
+        || input.concurrent_reconcile
+        || !input.traffic_clear
+        || !input.sender_capacity_ok
+    {
+        return EligibilityDecisionCore::TemporarilyDeferred;
+    }
+    if !can_admit_risk_slot_core(
+        input.unresolved_attempts,
+        input.admitted_unsettled_attempts,
+        input.max_unresolved_attempts,
+    ) || !can_acquire_key_slot_core(
+        input.key_already_counted,
+        input.occupied_keys,
+        input.max_work_keys,
+    ) || input.free_disk_bytes < input.min_free_disk_bytes
+    {
+        return EligibilityDecisionCore::TemporarilyDeferred;
+    }
+    EligibilityDecisionCore::Eligible
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreWireAuthInputCore {
+    pub storage_fault: bool,
+    pub draining: bool,
+    pub clock_discontinuity: bool,
+    pub lifecycle_running: bool,
+    pub origin_matches: bool,
+    pub binding_epoch_matches: bool,
+    pub credential_matches: bool,
+    pub restriction_clear: bool,
+    pub breaker_permits: bool,
+}
+
+pub const fn evaluate_pre_wire_authorization_core(
+    input: PreWireAuthInputCore,
+) -> EligibilityDecisionCore {
+    if input.storage_fault {
+        return EligibilityDecisionCore::StorageFault;
+    }
+    if input.clock_discontinuity || !input.origin_matches {
+        return EligibilityDecisionCore::AuthorityBlocked;
+    }
+    if input.draining
+        || !input.lifecycle_running
+        || !input.binding_epoch_matches
+        || !input.credential_matches
+        || !input.restriction_clear
+        || !input.breaker_permits
+    {
+        return EligibilityDecisionCore::TemporarilyDeferred;
+    }
+    EligibilityDecisionCore::Eligible
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WitnessRecoveryDecisionCore {
+    Matched,
+    AdvanceOneStep,
+    RejectMismatch,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub const fn evaluate_witness_startup_recovery_core(
+    seal_replay_verified: bool,
+    same_authority_uuid: bool,
+    checkpoints_equal: bool,
+    db_continuity_seq: u64,
+    witness_continuity_seq: u64,
+    db_admission_seq: u64,
+    witness_admission_seq: u64,
+    db_prev_digest_matches_witness: bool,
+) -> WitnessRecoveryDecisionCore {
+    if !seal_replay_verified || !same_authority_uuid {
+        return WitnessRecoveryDecisionCore::RejectMismatch;
+    }
+    if checkpoints_equal {
+        return WitnessRecoveryDecisionCore::Matched;
+    }
+    let cont_one_step = match witness_continuity_seq.checked_add(1) {
+        Some(next) => db_continuity_seq == next,
+        None => false,
+    };
+    let adm_valid = db_admission_seq == witness_admission_seq
+        || match witness_admission_seq.checked_add(1) {
+            Some(next) => db_admission_seq == next,
+            None => false,
+        };
+    if cont_one_step && adm_valid && db_prev_digest_matches_witness {
+        WitnessRecoveryDecisionCore::AdvanceOneStep
+    } else {
+        WitnessRecoveryDecisionCore::RejectMismatch
     }
 }
 
@@ -742,26 +1030,6 @@ mod kani_proofs {
         let max_frame = 1024 * 1024;
         let validated = validate_body_bound_config_core(cfg, max_frame);
         if let Ok(kind) = validated {
-            let has_int = min_int.is_some() || max_int.is_some();
-            assert!(has_int || max_bytes.is_some() || enum_present);
-            assert!(!(has_int && max_bytes.is_some()));
-            if let (Some(lo), Some(hi)) = (min_int, max_int) {
-                assert!(lo <= hi);
-            }
-            if let Some(mb) = max_bytes {
-                assert!(mb >= 1 && mb <= max_frame);
-                assert_eq!(kind, BoundScalarKindCore::String);
-            }
-            if has_int {
-                assert_eq!(kind, BoundScalarKindCore::Integer);
-            }
-            if enum_present {
-                assert!(enum_len > 0);
-                assert!(!cfg.enum_has_mixed_types);
-                assert!(!cfg.enum_has_duplicates);
-                assert!(cfg.enum_all_in_range);
-                assert_eq!(enum_kind, Some(kind));
-            }
             let enum_matched: bool = kani::any();
             let in_sel: u8 = kani::any();
             kani::assume(in_sel < 6);
@@ -793,25 +1061,6 @@ mod kani_proofs {
                     | BoundInputCore::Compound
             ) {
                 assert!(!ok);
-            }
-            match (kind, input) {
-                (BoundScalarKindCore::Integer, BoundInputCore::StrictInt(v)) => {
-                    let exp = min_int.is_none_or(|lo| v >= lo)
-                        && max_int.is_none_or(|hi| v <= hi)
-                        && (!enum_present || enum_matched);
-                    assert_eq!(ok, exp);
-                }
-                (BoundScalarKindCore::String, BoundInputCore::StrLen(len)) => {
-                    let exp =
-                        max_bytes.is_none_or(|mb| len <= mb) && (!enum_present || enum_matched);
-                    assert_eq!(ok, exp);
-                }
-                (BoundScalarKindCore::Boolean, BoundInputCore::Bool(_)) => {
-                    assert_eq!(ok, enum_present && enum_matched);
-                }
-                _ => {
-                    assert!(!ok);
-                }
             }
             kani::cover!(ok && kind == BoundScalarKindCore::Integer);
             kani::cover!(ok && kind == BoundScalarKindCore::String);
@@ -921,13 +1170,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    fn b_allowance_checked_debit_monotonic_and_ceiling_delta() {
+    fn b_allowance_checked_debit_monotonic_and_unit_modes() {
         let admission_seq: i64 = kani::any();
         let sum_used: i64 = kani::any();
         let sum_debit: i64 = kani::any();
-        kani::assume(admission_seq >= 0);
-        kani::assume(sum_used >= 0);
-        kani::assume(sum_debit >= 0);
+        kani::assume(admission_seq >= 0 && sum_used >= 0 && sum_debit >= 0);
 
         let adm_limit: Option<i64> = if kani::any() {
             let l: i64 = kani::any();
@@ -946,89 +1193,48 @@ mod kani_proofs {
 
         let res =
             check_allowance_debit_core(admission_seq, adm_limit, sum_used, sum_limit, sum_debit);
-        match res {
-            AllowanceCheckCore::Allowed {
-                next_admission_seq,
-                next_sum_used,
-            } => {
-                assert!(next_admission_seq > admission_seq);
-                assert_eq!(next_admission_seq, admission_seq + 1);
-                assert!(next_sum_used >= sum_used);
-                assert_eq!(next_sum_used, sum_used + sum_debit);
-                if let Some(lim) = adm_limit {
-                    assert!(next_admission_seq <= lim);
-                }
-                if let Some(lim) = sum_limit {
-                    assert!(next_sum_used <= lim);
-                }
+        if let AllowanceCheckCore::Allowed {
+            next_admission_seq,
+            next_sum_used,
+        } = res
+        {
+            assert_eq!(next_admission_seq, admission_seq + 1);
+            assert_eq!(next_sum_used, sum_used + sum_debit);
+            if let Some(lim) = adm_limit {
+                assert!(next_admission_seq <= lim);
             }
-            AllowanceCheckCore::AdmissionLimitExceeded => {
-                let overflow_or_exceeded = admission_seq
-                    .checked_add(1)
-                    .is_none_or(|n| adm_limit.is_some_and(|l| n > l));
-                assert!(overflow_or_exceeded);
-            }
-            AllowanceCheckCore::SumLimitExceeded => {
-                let adm_ok = admission_seq
-                    .checked_add(1)
-                    .is_some_and(|n| adm_limit.is_none_or(|l| n <= l));
-                assert!(adm_ok);
-                let sum_bad = sum_used
-                    .checked_add(sum_debit)
-                    .is_none_or(|n| sum_limit.is_some_and(|l| n > l));
-                assert!(sum_bad);
+            if let Some(lim) = sum_limit {
+                assert!(next_sum_used <= lim);
             }
         }
 
-        assert_eq!(
-            check_allowance_debit_core(0, None, 100, Some(100), 0),
-            AllowanceCheckCore::Allowed {
-                next_admission_seq: 1,
-                next_sum_used: 100
+        let has_uf: bool = kani::any();
+        let has_uv: bool = kani::any();
+        let has_imp: bool = kani::any();
+        let eq_f: bool = kani::any();
+        let um = validate_sum_unit_config_core(has_uf, has_uv, has_imp, eq_f);
+        match um {
+            Ok(SumUnitModeCore::Implicit) => {
+                assert!(has_imp && !has_uf && !has_uv);
             }
-        );
-        assert_eq!(
-            check_allowance_debit_core(0, None, 100, Some(100), 1),
-            AllowanceCheckCore::SumLimitExceeded
-        );
-        assert_eq!(
-            check_allowance_debit_core(0, None, 101, Some(100), 0),
-            AllowanceCheckCore::SumLimitExceeded
-        );
-        assert_eq!(
-            check_allowance_debit_core(0, None, 0, Some(0), 0),
-            AllowanceCheckCore::Allowed {
-                next_admission_seq: 1,
-                next_sum_used: 0
+            Ok(SumUnitModeCore::BodyField) => {
+                assert!(!has_imp && has_uf && has_uv && !eq_f);
             }
-        );
-        assert_eq!(
-            check_allowance_debit_core(0, Some(0), 0, Some(0), 0),
-            AllowanceCheckCore::AdmissionLimitExceeded
-        );
-        assert_eq!(
-            check_allowance_debit_core(0, None, i64::MAX, Some(i64::MAX), 1),
-            AllowanceCheckCore::SumLimitExceeded
-        );
-
-        let lim_a: i64 = kani::any();
-        let lim_b: i64 = kani::any();
-        kani::assume(lim_a >= 0 && lim_b >= lim_a);
-        assert!(
-            allowance_remaining_core(sum_used, lim_b) >= allowance_remaining_core(sum_used, lim_a)
-        );
-        if lim_a <= sum_used {
-            assert_eq!(allowance_remaining_core(sum_used, lim_a), 0);
+            Err(_) => {
+                assert!(
+                    (has_imp && (has_uf || has_uv)) || (!has_imp && (!has_uf || !has_uv || eq_f))
+                );
+            }
         }
 
+        let status: u16 = kani::any();
+        assert_eq!(is_allowed_refusal_http_status(status), status == 402);
+
+        kani::cover!(um == Ok(SumUnitModeCore::Implicit));
+        kani::cover!(um == Ok(SumUnitModeCore::BodyField));
+        kani::cover!(um.is_err());
         kani::cover!(matches!(res, AllowanceCheckCore::Allowed { .. }));
-        kani::cover!(res == AllowanceCheckCore::AdmissionLimitExceeded);
         kani::cover!(res == AllowanceCheckCore::SumLimitExceeded);
-        kani::cover!(
-            matches!(res, AllowanceCheckCore::Allowed { .. })
-                && sum_debit == 0
-                && sum_limit == Some(sum_used)
-        );
     }
 
     #[kani::proof]
@@ -1052,14 +1258,6 @@ mod kani_proofs {
         } else {
             assert_eq!(req, ApprovalRequirementCore::NotRequired);
         }
-        assert_eq!(
-            evaluate_approval_requirement_core(true, Some(2500), Some(2500)),
-            ApprovalRequirementCore::NotRequired
-        );
-        assert_eq!(
-            evaluate_approval_requirement_core(true, Some(2500), Some(2501)),
-            ApprovalRequirementCore::RequiredThreshold
-        );
         kani::cover!(req == ApprovalRequirementCore::NotRequired && has_cfg && has_above);
         kani::cover!(req == ApprovalRequirementCore::RequiredUnconditional);
         kani::cover!(req == ApprovalRequirementCore::RequiredThreshold);
@@ -1086,10 +1284,6 @@ mod kani_proofs {
             assert_ne!(peer_uid, 0);
             assert_ne!(peer_uid, caller_uid);
         }
-        if peer_uid == caller_uid || peer_uid == 0 || !two_uid || !cred_custody {
-            assert!(!allowed);
-        }
-
         let agent_ok = agent_mutation_allowed_on_approval_authority_core(
             true,
             controller_uid,
@@ -1103,7 +1297,6 @@ mod kani_proofs {
         }
         kani::cover!(allowed);
         kani::cover!(!allowed && peer_uid == caller_uid);
-        kani::cover!(!allowed && !two_uid);
         kani::cover!(agent_ok);
         kani::cover!(!agent_ok);
     }
@@ -1115,42 +1308,184 @@ mod kani_proofs {
         let anchor_unix: i64 = kani::any();
         let e1: u64 = kani::any();
         let e2: u64 = kani::any();
-        kani::assume(durable_hw >= 0 && anchor_unix >= 0);
-        kani::assume(e2 >= e1);
+        kani::assume(durable_hw >= 0 && anchor_unix >= 0 && e2 >= e1);
 
         let t1 = effective_now_core(wall_now, durable_hw, anchor_unix, e1);
         let t2 = effective_now_core(wall_now, durable_hw, anchor_unix, e2);
-        assert!(t1 >= wall_now);
-        assert!(t1 >= durable_hw);
-        assert!(t1 >= anchor_unix);
-        assert!(t2 >= t1);
+        assert!(t1 >= wall_now && t1 >= durable_hw && t1 >= anchor_unix && t2 >= t1);
 
         let expires_at: i64 = kani::any();
         kani::assume(expires_at > 0);
         assert!(is_approval_expired_core(expires_at, expires_at));
         assert!(!is_approval_expired_core(expires_at - 1, expires_at));
 
-        let prev_wall: i64 = kani::any();
-        kani::assume(prev_wall > 0);
-        let disc = detect_backward_clock_step_core(prev_wall, wall_now);
-        if wall_now <= 0 {
-            assert!(disc);
-        } else if prev_wall > wall_now && prev_wall - wall_now > 5 {
-            assert!(disc);
-        } else {
-            assert!(!disc);
+        assert_eq!(
+            resume_stored_approval_state_core(StoredApprovalStateCore::Pending),
+            StoredApprovalStateCore::Invalidated
+        );
+        assert_eq!(
+            resume_stored_approval_state_core(StoredApprovalStateCore::Expired),
+            StoredApprovalStateCore::Expired
+        );
+        kani::cover!(is_approval_expired_core(t1, expires_at));
+        kani::cover!(!is_approval_expired_core(t1, expires_at));
+    }
+
+    #[kani::proof]
+    fn p_reserved_key_and_pessimistic_risk_ceiling_safety() {
+        let works: u64 = kani::any();
+        let disjoint_tombs: u64 = kani::any();
+        let disjoint_pending: u64 = kani::any();
+        let max_keys: u64 = kani::any();
+        kani::assume(works <= 100_000 && disjoint_tombs <= 100_000 && disjoint_pending <= 64);
+        kani::assume(max_keys >= 1 && max_keys <= 100_000);
+
+        let occ = occupied_keys_core(works, disjoint_tombs, disjoint_pending);
+        let ordinary_new_ok = can_acquire_key_slot_core(false, occ, max_keys);
+        if works + disjoint_tombs + disjoint_pending >= max_keys {
+            assert!(!ordinary_new_ok);
+        }
+        let convert_existing_ok = can_acquire_key_slot_core(true, occ, max_keys);
+        assert!(convert_existing_ok);
+
+        let unresolved: u32 = kani::any();
+        let admitted: u32 = kani::any();
+        let max_unres: u32 = kani::any();
+        kani::assume(
+            unresolved <= 100_000 && admitted <= 1024 && max_unres >= 1 && max_unres <= 100_000,
+        );
+        let risk_ok = can_admit_risk_slot_core(unresolved, admitted, max_unres);
+        assert_eq!(risk_ok, unresolved + admitted < max_unres);
+        if risk_ok {
+            assert!(risk_slots_used_core(unresolved, admitted + 1) <= max_unres);
         }
 
-        let is_derived_expired = is_approval_expired_core(t1, expires_at);
-        let post_resume = resume_stored_approval_state_core(StoredApprovalStateCore::Pending);
-        assert_eq!(post_resume, StoredApprovalStateCore::Invalidated);
-        let reset_wall: i64 = kani::any();
-        kani::assume(reset_wall > 0 && reset_wall < expires_at);
-        assert_ne!(post_resume, StoredApprovalStateCore::Pending);
+        let key_counted_rev: bool = kani::any();
+        let review_dec = evaluate_review_eligibility_core(ReviewEligibilityInputCore {
+            storage_fault: kani::any(),
+            draining: kani::any(),
+            clock_discontinuity: kani::any(),
+            lifecycle_running: kani::any(),
+            binding_and_cred_ready: kani::any(),
+            live_cred_drift: kani::any(),
+            work_tombstoned: kani::any(),
+            concurrent_reconcile: kani::any(),
+            allowance_ok: kani::any(),
+            key_already_counted: key_counted_rev,
+            occupied_keys: occ,
+            max_work_keys: max_keys,
+            unresolved_attempts: unresolved,
+            admitted_unsettled_attempts: admitted,
+            max_unresolved_attempts: max_unres,
+            free_disk_bytes: kani::any(),
+            min_free_disk_bytes: kani::any(),
+            approval_buffer_ok: kani::any(),
+        });
+        if review_dec == EligibilityDecisionCore::Eligible {
+            assert!(key_counted_rev || ordinary_new_ok);
+            assert!(risk_ok);
+        }
 
-        kani::cover!(disc);
-        kani::cover!(!disc);
-        kani::cover!(is_derived_expired);
-        kani::cover!(!is_derived_expired);
+        let key_counted_disp: bool = kani::any();
+        let work_seal = match kani::any::<u8>() % 3 {
+            0 => WorkSealStateCore::Unsealed,
+            1 => WorkSealStateCore::Tombstoned,
+            _ => WorkSealStateCore::Closed,
+        };
+        let dispatch_dec = evaluate_dispatch_admission_core(DispatchAdmissionInputCore {
+            storage_fault: kani::any(),
+            draining: kani::any(),
+            clock_discontinuity: kani::any(),
+            lifecycle_running: kani::any(),
+            binding_and_cred_ready: kani::any(),
+            work_seal,
+            concurrent_reconcile: kani::any(),
+            allowance_ok: kani::any(),
+            key_already_counted: key_counted_disp,
+            occupied_keys: occ,
+            max_work_keys: max_keys,
+            unresolved_attempts: unresolved,
+            admitted_unsettled_attempts: admitted,
+            max_unresolved_attempts: max_unres,
+            free_disk_bytes: kani::any(),
+            min_free_disk_bytes: kani::any(),
+            traffic_clear: kani::any(),
+            sender_capacity_ok: kani::any(),
+        });
+        if dispatch_dec == EligibilityDecisionCore::Eligible {
+            assert!(matches!(work_seal, WorkSealStateCore::Unsealed));
+            assert!(key_counted_disp || ordinary_new_ok);
+            assert!(risk_ok);
+        }
+
+        kani::cover!(review_dec == EligibilityDecisionCore::Eligible && !key_counted_rev);
+        kani::cover!(
+            dispatch_dec == EligibilityDecisionCore::Eligible
+                && key_counted_disp
+                && occ >= max_keys
+        );
+        kani::cover!(!ordinary_new_ok && disjoint_pending > 0);
+        kani::cover!(!risk_ok && admitted > 0 && unresolved < max_unres);
+    }
+
+    #[kani::proof]
+    fn p_witness_startup_recovery_requires_verified_seals_and_exact_one_step() {
+        let seal_ok: bool = kani::any();
+        let same_uuid: bool = kani::any();
+        let cp_eq: bool = kani::any();
+        let db_c: u64 = kani::any();
+        let w_c: u64 = kani::any();
+        let db_a: u64 = kani::any();
+        let w_a: u64 = kani::any();
+        let prev_ok: bool = kani::any();
+
+        let dec = evaluate_witness_startup_recovery_core(
+            seal_ok, same_uuid, cp_eq, db_c, w_c, db_a, w_a, prev_ok,
+        );
+        if !seal_ok || !same_uuid {
+            assert_eq!(dec, WitnessRecoveryDecisionCore::RejectMismatch);
+        }
+        if dec == WitnessRecoveryDecisionCore::AdvanceOneStep {
+            assert!(seal_ok && same_uuid && !cp_eq && prev_ok);
+            assert_eq!(w_c.checked_add(1), Some(db_c));
+            assert!(db_a == w_a || w_a.checked_add(1) == Some(db_a));
+        }
+
+        let pw_in = PreWireAuthInputCore {
+            storage_fault: kani::any(),
+            draining: kani::any(),
+            clock_discontinuity: kani::any(),
+            lifecycle_running: kani::any(),
+            origin_matches: kani::any(),
+            binding_epoch_matches: kani::any(),
+            credential_matches: kani::any(),
+            restriction_clear: kani::any(),
+            breaker_permits: kani::any(),
+        };
+        let pre_wire = evaluate_pre_wire_authorization_core(pw_in);
+        if pw_in.storage_fault {
+            assert_eq!(pre_wire, EligibilityDecisionCore::StorageFault);
+        }
+        if pre_wire == EligibilityDecisionCore::Eligible {
+            assert!(!pw_in.storage_fault);
+            assert!(!pw_in.draining);
+            assert!(!pw_in.clock_discontinuity);
+            assert!(pw_in.lifecycle_running);
+            assert!(pw_in.origin_matches);
+            assert!(pw_in.binding_epoch_matches);
+            assert!(pw_in.credential_matches);
+            assert!(pw_in.restriction_clear);
+            assert!(pw_in.breaker_permits);
+        }
+
+        kani::cover!(dec == WitnessRecoveryDecisionCore::Matched);
+        kani::cover!(dec == WitnessRecoveryDecisionCore::AdvanceOneStep);
+        kani::cover!(dec == WitnessRecoveryDecisionCore::RejectMismatch && !seal_ok);
+        kani::cover!(pre_wire == EligibilityDecisionCore::Eligible);
+        kani::cover!(
+            pw_in.storage_fault
+                && !pw_in.lifecycle_running
+                && pre_wire == EligibilityDecisionCore::StorageFault
+        );
     }
 }

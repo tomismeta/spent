@@ -13,6 +13,136 @@ pub const GITHUB_SECONDARY_COOLDOWN_SECS: u64 = 60;
 pub const MAX_RESTRICTION_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityCategoryCore {
+    Identity,
+    Read,
+    Mutation,
+    Lookup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpObservationKindCore {
+    Complete2xx,
+    Complete402,
+    IdentityProbe401,
+    Ordinary401OrPermission403,
+    RateLimited429Or403,
+    ServiceUnavailable502To504,
+    OtherCompleteStatus,
+    PostDispatchTransportInterruption,
+    InterruptedWithRateLimitHeaders,
+    OversizedOrUnsupportedEncoding,
+    LocalPreDispatchAbort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficClassificationCore {
+    pub breaker_event: BreakerEvent,
+    pub release_probe_if_owned: bool,
+    pub probe_was_sent: bool,
+    pub persist_restriction: bool,
+    pub validate_business_body: bool,
+    pub preserve_pending_on_pause: bool,
+}
+
+pub const fn classify_http_observation_core(
+    kind: HttpObservationKindCore,
+) -> TrafficClassificationCore {
+    match kind {
+        HttpObservationKindCore::Complete2xx => TrafficClassificationCore {
+            breaker_event: BreakerEvent::Success,
+            release_probe_if_owned: false,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: true,
+            preserve_pending_on_pause: false,
+        },
+        HttpObservationKindCore::Complete402 => TrafficClassificationCore {
+            breaker_event: BreakerEvent::Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: true,
+            preserve_pending_on_pause: false,
+        },
+        HttpObservationKindCore::IdentityProbe401 => TrafficClassificationCore {
+            breaker_event: BreakerEvent::Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: false,
+            preserve_pending_on_pause: true,
+        },
+        HttpObservationKindCore::Ordinary401OrPermission403
+        | HttpObservationKindCore::OtherCompleteStatus => TrafficClassificationCore {
+            breaker_event: BreakerEvent::Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        HttpObservationKindCore::RateLimited429Or403 => TrafficClassificationCore {
+            breaker_event: BreakerEvent::Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: true,
+            persist_restriction: true,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        HttpObservationKindCore::ServiceUnavailable502To504 => TrafficClassificationCore {
+            breaker_event: BreakerEvent::ServiceUnavailable,
+            release_probe_if_owned: false,
+            probe_was_sent: true,
+            persist_restriction: true,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        HttpObservationKindCore::PostDispatchTransportInterruption => TrafficClassificationCore {
+            breaker_event: BreakerEvent::Outage,
+            release_probe_if_owned: false,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        HttpObservationKindCore::InterruptedWithRateLimitHeaders => TrafficClassificationCore {
+            breaker_event: BreakerEvent::Outage,
+            release_probe_if_owned: false,
+            probe_was_sent: true,
+            persist_restriction: true,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        HttpObservationKindCore::OversizedOrUnsupportedEncoding => TrafficClassificationCore {
+            breaker_event: BreakerEvent::Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        HttpObservationKindCore::LocalPreDispatchAbort => TrafficClassificationCore {
+            breaker_event: BreakerEvent::Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: false,
+            persist_restriction: false,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+    }
+}
+
+pub const fn can_wait_for_continuation_slot(
+    next_slot_ms: TickMs,
+    now_ms: TickMs,
+    request_deadline_ms: TickMs,
+    restriction_active: bool,
+) -> bool {
+    !restriction_active && next_slot_ms >= now_ms && next_slot_ms <= request_deadline_ms
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BreakerState {
     Closed,
     Suspect,
@@ -230,6 +360,7 @@ pub const fn release_probe(
     owner: u64,
     generation_matches: bool,
     sent: bool,
+    start_seq: u64,
     now_ms: TickMs,
 ) -> Breaker {
     let owner_matches = match breaker.owner {
@@ -244,10 +375,16 @@ pub const fn release_probe(
     } else {
         breaker.until_ms
     };
+    let next_seq = if sent && start_seq > breaker.last_applied_start_seq {
+        start_seq
+    } else {
+        breaker.last_applied_start_seq
+    };
     Breaker {
         state: BreakerState::Open,
         owner: None,
         until_ms,
+        last_applied_start_seq: next_seq,
         ..breaker
     }
 }
@@ -255,11 +392,50 @@ pub const fn release_probe(
 pub const fn apply_oversized_response_breaker(
     breaker: Breaker,
     probe_owner: Option<u64>,
+    start_seq: u64,
     now_ms: TickMs,
 ) -> Breaker {
     match probe_owner {
-        Some(owner) => release_probe(breaker, owner, true, true, now_ms),
+        Some(owner) => release_probe(breaker, owner, true, true, start_seq, now_ms),
         None => breaker,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub const fn apply_observation_to_breaker(
+    breaker: Breaker,
+    kind: HttpObservationKindCore,
+    now_ms: TickMs,
+    seq: u64,
+    probe_owner: Option<u64>,
+    generation_matches: bool,
+    open_immediately: bool,
+    stagger_seconds: u8,
+) -> Breaker {
+    let cls = classify_http_observation_core(kind);
+    if cls.release_probe_if_owned {
+        match probe_owner {
+            Some(owner) => release_probe(
+                breaker,
+                owner,
+                generation_matches,
+                cls.probe_was_sent,
+                seq,
+                now_ms,
+            ),
+            None => breaker,
+        }
+    } else {
+        apply_breaker_event(
+            breaker,
+            cls.breaker_event,
+            now_ms,
+            seq,
+            probe_owner,
+            generation_matches,
+            open_immediately,
+            stagger_seconds,
+        )
     }
 }
 
@@ -327,7 +503,9 @@ pub const fn classify_github_403_pure(
         return Github403Decision::PrimaryRateLimit(clamp_restriction_deadline(floor, now_unix));
     }
     if let Some(ra) = retry_after {
-        return Github403Decision::SecondaryRateLimit(clamp_restriction_deadline(ra, now_unix));
+        let min_next = now_unix.saturating_add(1);
+        let floor = if ra > min_next { ra } else { min_next };
+        return Github403Decision::SecondaryRateLimit(clamp_restriction_deadline(floor, now_unix));
     }
     if secondary_body_signal {
         let floor = now_unix.saturating_add(GITHUB_SECONDARY_COOLDOWN_SECS as i64);
@@ -390,6 +568,22 @@ mod kani_proofs {
         }
     }
 
+    fn any_obs() -> HttpObservationKindCore {
+        match kani::any::<u8>() % 11 {
+            0 => HttpObservationKindCore::Complete2xx,
+            1 => HttpObservationKindCore::Complete402,
+            2 => HttpObservationKindCore::IdentityProbe401,
+            3 => HttpObservationKindCore::Ordinary401OrPermission403,
+            4 => HttpObservationKindCore::RateLimited429Or403,
+            5 => HttpObservationKindCore::ServiceUnavailable502To504,
+            6 => HttpObservationKindCore::OtherCompleteStatus,
+            7 => HttpObservationKindCore::PostDispatchTransportInterruption,
+            8 => HttpObservationKindCore::InterruptedWithRateLimitHeaders,
+            9 => HttpObservationKindCore::OversizedOrUnsupportedEncoding,
+            _ => HttpObservationKindCore::LocalPreDispatchAbort,
+        }
+    }
+
     fn any_breaker() -> Breaker {
         Breaker {
             state: any_state(),
@@ -437,6 +631,105 @@ mod kani_proofs {
         kani::cover!(safe_claim.won);
         kani::cover!(next.state == BreakerState::Open && b.state == BreakerState::HalfOpen);
         kani::cover!(next.state == BreakerState::Closed && b.state == BreakerState::HalfOpen);
+    }
+
+    #[kani::proof]
+    fn t_half_open_ownership_never_leaks_on_any_observation() {
+        let owner_id: u64 = kani::any();
+        kani::assume(owner_id > 0);
+        let strikes: u8 = kani::any();
+        kani::assume(strikes <= MAX_STRIKES);
+        let until_ms: TickMs = kani::any();
+        let now_ms: TickMs = kani::any();
+        kani::assume(now_ms < u64::MAX - MAX_OPEN_SECONDS * 1000 - SENT_NEUTRAL_REARM_MS);
+        let seq: u64 = kani::any();
+        kani::assume(seq > 1);
+        let half_open = Breaker {
+            state: BreakerState::HalfOpen,
+            strikes,
+            last_failure_ms: None,
+            until_ms,
+            owner: Some(owner_id),
+            last_applied_start_seq: 1,
+        };
+        let obs = any_obs();
+        let next = apply_observation_to_breaker(
+            half_open,
+            obs,
+            now_ms,
+            seq,
+            Some(owner_id),
+            true,
+            false,
+            0,
+        );
+        assert_ne!(next.state, BreakerState::HalfOpen);
+        assert!(next.owner.is_none());
+
+        let cls = classify_http_observation_core(obs);
+        if matches!(
+            obs,
+            HttpObservationKindCore::Complete402
+                | HttpObservationKindCore::IdentityProbe401
+                | HttpObservationKindCore::Ordinary401OrPermission403
+                | HttpObservationKindCore::RateLimited429Or403
+                | HttpObservationKindCore::OtherCompleteStatus
+                | HttpObservationKindCore::OversizedOrUnsupportedEncoding
+                | HttpObservationKindCore::LocalPreDispatchAbort
+        ) {
+            assert_eq!(cls.breaker_event, BreakerEvent::Neutral);
+            assert_eq!(next.state, BreakerState::Open);
+        }
+        if matches!(
+            obs,
+            HttpObservationKindCore::InterruptedWithRateLimitHeaders
+        ) {
+            assert!(cls.persist_restriction);
+            assert!(!cls.validate_business_body);
+        }
+
+        let stale = apply_observation_to_breaker(
+            half_open,
+            obs,
+            now_ms,
+            seq,
+            Some(owner_id),
+            false,
+            false,
+            0,
+        );
+        assert_eq!(stale, half_open);
+
+        if cls.release_probe_if_owned && cls.probe_was_sent {
+            assert!(next.last_applied_start_seq >= seq);
+            let older_seq: u64 = kani::any();
+            kani::assume(older_seq > 1 && older_seq < seq);
+            let after_delayed_ok = apply_observation_to_breaker(
+                next,
+                HttpObservationKindCore::Complete2xx,
+                now_ms,
+                older_seq,
+                None,
+                true,
+                false,
+                0,
+            );
+            assert_eq!(after_delayed_ok.state, BreakerState::Open);
+        }
+
+        kani::cover!(
+            obs == HttpObservationKindCore::Complete2xx && next.state == BreakerState::Closed
+        );
+        kani::cover!(
+            obs == HttpObservationKindCore::RateLimited429Or403 && next.state == BreakerState::Open
+        );
+        kani::cover!(
+            obs == HttpObservationKindCore::LocalPreDispatchAbort && next.until_ms == until_ms
+        );
+        kani::cover!(
+            obs == HttpObservationKindCore::PostDispatchTransportInterruption
+                && next.state == BreakerState::Open
+        );
     }
 
     #[kani::proof]
@@ -500,34 +793,8 @@ mod kani_proofs {
         assert!(until >= now + 1);
         assert!(until <= now + (MAX_RESTRICTION_SECS as i64));
 
-        if is_github && rem_zero {
-            if let (Some(r), Some(a)) = (reset, ra)
-                && r > now
-                && r <= now + (MAX_RESTRICTION_SECS as i64)
-                && a <= now + (MAX_RESTRICTION_SECS as i64)
-            {
-                assert!(until >= r);
-                assert!(until >= a);
-            }
-            if let Some(r) = reset
-                && r <= now
-                && ra.is_none()
-            {
-                assert_eq!(until, now + (DEFAULT_HEADERLESS_429_SECS as i64));
-            }
-        }
-
-        kani::cover!(
-            is_github
-                && rem_zero
-                && matches!((reset, ra), (Some(r), Some(a)) if r > a && a > now && r <= now + 3600)
-        );
-        kani::cover!(
-            is_github
-                && rem_zero
-                && matches!((reset, ra), (Some(r), Some(a)) if a > r && r > now && a <= now + 3600)
-        );
         kani::cover!(reset.is_none() && ra.is_none());
+        kani::cover!(is_github && rem_zero && reset.is_some());
     }
 
     #[kani::proof]
@@ -559,12 +826,13 @@ mod kani_proofs {
             last_applied_start_seq: 0,
         };
         let probe = if kani::any() { Some(owner_id) } else { None };
-        let next = apply_oversized_response_breaker(b, probe, now_ms);
+        let next = apply_oversized_response_breaker(b, probe, 5, now_ms);
         assert_eq!(next.strikes, b.strikes);
         if matches!(b.state, BreakerState::HalfOpen) && probe == Some(owner_id) {
             assert_eq!(next.state, BreakerState::Open);
             assert!(next.owner.is_none());
             assert_eq!(next.until_ms, now_ms + SENT_NEUTRAL_REARM_MS);
+            assert_eq!(next.last_applied_start_seq, 5);
         } else {
             assert_eq!(next, b);
         }

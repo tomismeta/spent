@@ -9,7 +9,10 @@ use crate::os::{
     stat_path_identity, try_lock_exclusive, unlink_in_dir, unlock_file,
 };
 use crate::storage::approval::ApprovalHealthStats;
-use crate::storage::{AllowanceRow, AuthorityRow, AuthorityStore, load_authority_conn};
+use crate::storage::{
+    AllowanceRow, AuthorityRow, AuthorityStore, load_authority_conn,
+    recompute_and_update_work_projection_tx,
+};
 use crate::work::{AttemptState, apply_orphan_scan};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -20,7 +23,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-const WITNESS_HEADER: &[u8] = b"SPENT-WITNESS-2\n";
+const WITNESS_HEADER: &[u8] = b"SPENT-WITNESS-3\n";
 const MAX_WITNESS_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +40,295 @@ pub struct WitnessCheckpoint {
 pub fn witness_digest(cp: &WitnessCheckpoint) -> Result<String, String> {
     let val = serde_json::to_value(cp).map_err(|e| format!("witness serialize: {e}"))?;
     let canon = canonical_json(&val);
-    Ok(sha256_hex_parts(&[b"spent.witness.v1\0", canon.as_bytes()]))
+    Ok(sha256_hex_parts(&[b"spent.witness.v2\0", canon.as_bytes()]))
+}
+
+pub(crate) fn seal_genesis_digest(authority_uuid: &str) -> String {
+    sha256_hex_parts(&[b"spent.seal.genesis.v1\0", authority_uuid.as_bytes()])
+}
+
+pub(crate) struct TombstoneSealInput<'a> {
+    pub seal_seq: u64,
+    pub work_key: &'a str,
+    pub route: &'a str,
+    pub caller_uid: u32,
+    pub approval_ref: &'a str,
+    pub params_digest: &'a str,
+    pub policy_digest: &'a str,
+    pub state: &'a str,
+    pub decided_at_unix: i64,
+    pub operator_uid: Option<u32>,
+    pub reason: Option<&'a str>,
+}
+
+pub(crate) fn tombstone_seal_step_digest(
+    prev_commitment: &str,
+    entry: &TombstoneSealInput<'_>,
+) -> String {
+    let canon = canonical_json(&json!({
+        "kind": "tombstone",
+        "seal_seq": entry.seal_seq,
+        "work_key": entry.work_key,
+        "route": entry.route,
+        "caller_uid": entry.caller_uid,
+        "approval_ref": entry.approval_ref,
+        "params_digest": entry.params_digest,
+        "policy_digest": entry.policy_digest,
+        "state": entry.state,
+        "decided_at_unix": entry.decided_at_unix,
+        "operator_uid": entry.operator_uid,
+        "reason": entry.reason,
+    }));
+    sha256_hex_parts(&[
+        b"spent.seal.step.v1\0",
+        prev_commitment.as_bytes(),
+        b"\0",
+        canon.as_bytes(),
+    ])
+}
+
+pub(crate) struct CloseoutSealInput<'a> {
+    pub seal_seq: u64,
+    pub work_id: &'a str,
+    pub work_key: &'a str,
+    pub closed_at_unix: i64,
+    pub closed_by_uid: u32,
+    pub close_reason: &'a str,
+    pub close_attempt_ref: &'a str,
+}
+
+pub(crate) fn closeout_seal_step_digest(
+    prev_commitment: &str,
+    entry: &CloseoutSealInput<'_>,
+) -> String {
+    let canon = canonical_json(&json!({
+        "kind": "work_closeout",
+        "seal_seq": entry.seal_seq,
+        "work_id": entry.work_id,
+        "work_key": entry.work_key,
+        "closed_at_unix": entry.closed_at_unix,
+        "closed_by_uid": entry.closed_by_uid,
+        "close_reason": entry.close_reason,
+        "close_attempt_ref": entry.close_attempt_ref,
+    }));
+    sha256_hex_parts(&[
+        b"spent.seal.step.v1\0",
+        prev_commitment.as_bytes(),
+        b"\0",
+        canon.as_bytes(),
+    ])
+}
+
+pub(super) fn verify_seal_chain_streaming_conn(
+    conn: &Connection,
+    auth: &AuthorityRow,
+) -> Result<(), String> {
+    let mut tomb_stmt = conn
+        .prepare(
+            "SELECT seal_seq, work_key, route, caller_uid, approval_ref, params_digest,
+                    policy_digest, state, decided_at_unix, operator_uid, reason
+             FROM work_tombstones ORDER BY seal_seq ASC",
+        )
+        .map_err(|e| format!("seal replay prepare tombstones: {e}"))?;
+    let mut close_stmt = conn
+        .prepare(
+            "SELECT close_seal_seq, work_id, work_key, closed_at_unix, closed_by_uid,
+                    close_reason, close_attempt_ref
+             FROM works WHERE close_seal_seq IS NOT NULL ORDER BY close_seal_seq ASC",
+        )
+        .map_err(|e| format!("seal replay prepare closeouts: {e}"))?;
+
+    let mut tomb_rows = tomb_stmt
+        .query([])
+        .map_err(|e| format!("seal replay query tombstones: {e}"))?;
+    let mut close_rows = close_stmt
+        .query([])
+        .map_err(|e| format!("seal replay query closeouts: {e}"))?;
+
+    struct TombItem {
+        seal_seq: u64,
+        work_key: String,
+        route: String,
+        caller_uid: u32,
+        approval_ref: String,
+        params_digest: String,
+        policy_digest: String,
+        state: String,
+        decided_at_unix: i64,
+        operator_uid: Option<u32>,
+        reason: Option<String>,
+    }
+
+    struct CloseItem {
+        seal_seq: u64,
+        work_id: String,
+        work_key: String,
+        closed_at_unix: i64,
+        closed_by_uid: u32,
+        close_reason: String,
+        close_attempt_ref: String,
+    }
+
+    let next_tomb = |rows: &mut rusqlite::Rows<'_>| -> Result<Option<TombItem>, String> {
+        let Some(r) = rows
+            .next()
+            .map_err(|e| format!("seal replay tomb next: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let raw_seq: i64 = r.get(0).map_err(|e| format!("seal replay tomb seq: {e}"))?;
+        let seal_seq = u64::try_from(raw_seq)
+            .ok()
+            .filter(|&s| s > 0)
+            .ok_or_else(|| format!("invalid tombstone seal_seq: {raw_seq}"))?;
+        Ok(Some(TombItem {
+            seal_seq,
+            work_key: r.get(1).map_err(|e| format!("tomb col 1: {e}"))?,
+            route: r.get(2).map_err(|e| format!("tomb col 2: {e}"))?,
+            caller_uid: r.get(3).map_err(|e| format!("tomb col 3: {e}"))?,
+            approval_ref: r.get(4).map_err(|e| format!("tomb col 4: {e}"))?,
+            params_digest: r.get(5).map_err(|e| format!("tomb col 5: {e}"))?,
+            policy_digest: r.get(6).map_err(|e| format!("tomb col 6: {e}"))?,
+            state: r.get(7).map_err(|e| format!("tomb col 7: {e}"))?,
+            decided_at_unix: r.get(8).map_err(|e| format!("tomb col 8: {e}"))?,
+            operator_uid: r.get(9).map_err(|e| format!("tomb col 9: {e}"))?,
+            reason: r.get(10).map_err(|e| format!("tomb col 10: {e}"))?,
+        }))
+    };
+
+    let next_close = |rows: &mut rusqlite::Rows<'_>| -> Result<Option<CloseItem>, String> {
+        let Some(r) = rows
+            .next()
+            .map_err(|e| format!("seal replay close next: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let raw_seq: i64 = r
+            .get(0)
+            .map_err(|e| format!("seal replay close seq: {e}"))?;
+        let seal_seq = u64::try_from(raw_seq)
+            .ok()
+            .filter(|&s| s > 0)
+            .ok_or_else(|| format!("invalid closeout seal_seq: {raw_seq}"))?;
+        Ok(Some(CloseItem {
+            seal_seq,
+            work_id: r.get(1).map_err(|e| format!("close col 1: {e}"))?,
+            work_key: r.get(2).map_err(|e| format!("close col 2: {e}"))?,
+            closed_at_unix: r.get(3).map_err(|e| format!("close col 3: {e}"))?,
+            closed_by_uid: r.get(4).map_err(|e| format!("close col 4: {e}"))?,
+            close_reason: r.get(5).map_err(|e| format!("close col 5: {e}"))?,
+            close_attempt_ref: r.get(6).map_err(|e| format!("close col 6: {e}"))?,
+        }))
+    };
+
+    let mut cur_tomb = next_tomb(&mut tomb_rows)?;
+    let mut cur_close = next_close(&mut close_rows)?;
+    let mut commitment = seal_genesis_digest(&auth.authority_uuid);
+    let mut expected_seq = 1u64;
+
+    loop {
+        match (&cur_tomb, &cur_close) {
+            (None, None) => break,
+            (Some(t), Some(c)) if t.seal_seq == c.seal_seq => {
+                return Err(format!(
+                    "seal chain duplicate seal_seq {} across tombstones and work closeouts",
+                    t.seal_seq
+                ));
+            }
+            (Some(t), Some(c)) if t.seal_seq < c.seal_seq => {
+                if t.seal_seq != expected_seq {
+                    return Err(format!(
+                        "seal chain gap or reorder: expected {expected_seq}, found tombstone seal_seq {}",
+                        t.seal_seq
+                    ));
+                }
+                commitment = tombstone_seal_step_digest(
+                    &commitment,
+                    &TombstoneSealInput {
+                        seal_seq: t.seal_seq,
+                        work_key: &t.work_key,
+                        route: &t.route,
+                        caller_uid: t.caller_uid,
+                        approval_ref: &t.approval_ref,
+                        params_digest: &t.params_digest,
+                        policy_digest: &t.policy_digest,
+                        state: &t.state,
+                        decided_at_unix: t.decided_at_unix,
+                        operator_uid: t.operator_uid,
+                        reason: t.reason.as_deref(),
+                    },
+                );
+                expected_seq = expected_seq
+                    .checked_add(1)
+                    .ok_or_else(|| "seal_seq replay overflow".to_owned())?;
+                cur_tomb = next_tomb(&mut tomb_rows)?;
+            }
+            (Some(_), Some(c)) | (None, Some(c)) => {
+                if c.seal_seq != expected_seq {
+                    return Err(format!(
+                        "seal chain gap or reorder: expected {expected_seq}, found closeout seal_seq {}",
+                        c.seal_seq
+                    ));
+                }
+                commitment = closeout_seal_step_digest(
+                    &commitment,
+                    &CloseoutSealInput {
+                        seal_seq: c.seal_seq,
+                        work_id: &c.work_id,
+                        work_key: &c.work_key,
+                        closed_at_unix: c.closed_at_unix,
+                        closed_by_uid: c.closed_by_uid,
+                        close_reason: &c.close_reason,
+                        close_attempt_ref: &c.close_attempt_ref,
+                    },
+                );
+                expected_seq = expected_seq
+                    .checked_add(1)
+                    .ok_or_else(|| "seal_seq replay overflow".to_owned())?;
+                cur_close = next_close(&mut close_rows)?;
+            }
+            (Some(t), None) => {
+                if t.seal_seq != expected_seq {
+                    return Err(format!(
+                        "seal chain gap or reorder: expected {expected_seq}, found tombstone seal_seq {}",
+                        t.seal_seq
+                    ));
+                }
+                commitment = tombstone_seal_step_digest(
+                    &commitment,
+                    &TombstoneSealInput {
+                        seal_seq: t.seal_seq,
+                        work_key: &t.work_key,
+                        route: &t.route,
+                        caller_uid: t.caller_uid,
+                        approval_ref: &t.approval_ref,
+                        params_digest: &t.params_digest,
+                        policy_digest: &t.policy_digest,
+                        state: &t.state,
+                        decided_at_unix: t.decided_at_unix,
+                        operator_uid: t.operator_uid,
+                        reason: t.reason.as_deref(),
+                    },
+                );
+                expected_seq = expected_seq
+                    .checked_add(1)
+                    .ok_or_else(|| "seal_seq replay overflow".to_owned())?;
+                cur_tomb = next_tomb(&mut tomb_rows)?;
+            }
+        }
+    }
+
+    let replayed_count = expected_seq - 1;
+    if replayed_count != auth.seal_seq {
+        return Err(format!(
+            "seal chain count mismatch: replayed {replayed_count}, authority.seal_seq={}",
+            auth.seal_seq
+        ));
+    }
+    if commitment != auth.seal_commitment {
+        return Err("seal chain commitment mismatch against authority.seal_commitment".into());
+    }
+    Ok(())
 }
 
 pub fn default_anchor_dir_path() -> Result<PathBuf, String> {
@@ -182,6 +473,7 @@ pub(crate) struct HealthContinuitySnapshot {
     pub allowance: AllowanceRow,
     pub approval_stats: ApprovalHealthStats,
     pub committed_works: u64,
+    pub committed_disjoint_tombstones: u64,
     pub committed_unresolved: u32,
     pub continuity_verified: bool,
     pub continuity_error: Option<String>,
@@ -224,34 +516,39 @@ fn compute_checkpoint_with_health_conn(
         "admission_seq": auth.admission_seq,
         "continuity_seq": auth.continuity_seq,
         "prev_witness_digest": auth.prev_witness_digest,
+        "seal_seq": auth.seal_seq,
+        "seal_commitment": auth.seal_commitment,
         "policy_digest": auth.policy_digest,
         "clock_high_water_unix": auth.clock_high_water_unix,
         "clock_discontinuity": auth.clock_discontinuity,
     }));
-    let authority_digest = sha256_hex_parts(&[b"spent.authority.v1\0", authority_canon.as_bytes()]);
+    let authority_digest = sha256_hex_parts(&[b"spent.authority.v2\0", authority_canon.as_bytes()]);
 
-    let (sum_field, sum_unit_field, sum_unit_value, sum_used): (
+    let (sum_field, sum_unit_mode, sum_unit_field, sum_unit_value, sum_used): (
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
         i64,
     ) = conn
         .query_row(
-            "SELECT sum_field, sum_unit_field, sum_unit_value, sum_used
+            "SELECT sum_field, sum_unit_mode, sum_unit_field, sum_unit_value, sum_used
              FROM allowance WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .map_err(|e| format!("failed to load allowance row: {e}"))?;
     let allowance_canon = canonical_json(&json!({
         "sum_field": sum_field,
+        "sum_unit_mode": sum_unit_mode,
         "sum_unit_field": sum_unit_field,
         "sum_unit_value": sum_unit_value,
         "sum_used": sum_used,
     }));
-    let allowance_digest = sha256_hex_parts(&[b"spent.allowance.v1\0", allowance_canon.as_bytes()]);
+    let allowance_digest = sha256_hex_parts(&[b"spent.allowance.v2\0", allowance_canon.as_bytes()]);
     let allowance = AllowanceRow {
         sum_field,
+        sum_unit_mode,
         sum_unit_field,
         sum_unit_value,
         sum_used,
@@ -259,18 +556,20 @@ fn compute_checkpoint_with_health_conn(
 
     let mut stmt = conn
         .prepare(
-            "SELECT approval_ref, work_key, route, caller_uid, params_digest, policy_digest,
-                    frozen_request_digest, state, created_at_unix, expires_at_unix,
-                    decided_at_unix, operator_uid, reason, octet_length(frozen_request_json)
-             FROM approvals ORDER BY approval_ref ASC",
+            "SELECT a.approval_ref, a.work_key, a.route, a.caller_uid, a.params_digest, a.policy_digest,
+                    a.frozen_request_digest, a.state, a.created_at_unix, a.expires_at_unix,
+                    a.decided_at_unix, a.invalidation_reason, COALESCE(octet_length(a.frozen_request_json), 0),
+                    EXISTS(SELECT 1 FROM works w WHERE w.work_key = a.work_key)
+             FROM approvals a ORDER BY a.approval_ref ASC",
         )
         .map_err(|e| format!("failed to prepare approvals digest query: {e}"))?;
     let mut rows = stmt
         .query([])
         .map_err(|e| format!("failed to query approvals for digest: {e}"))?;
     let mut hasher = Sha256Hasher::new();
-    hasher.update(b"spent.approvals.v1\0");
+    hasher.update(b"spent.approvals.v2\0");
     let mut pending_count = 0usize;
+    let mut disjoint_pending_count = 0usize;
     let mut oldest_pending_created: Option<i64> = None;
     let mut retained_count = 0usize;
     let mut frozen_bytes_used = 0usize;
@@ -299,7 +598,7 @@ fn compute_checkpoint_with_health_conn(
             .get::<_, String>(5)
             .map_err(|e| format!("approval digest col 5: {e}"))?;
         let frozen_request_digest = r
-            .get::<_, String>(6)
+            .get::<_, Option<String>>(6)
             .map_err(|e| format!("approval digest col 6: {e}"))?;
         let state = r
             .get::<_, String>(7)
@@ -313,32 +612,30 @@ fn compute_checkpoint_with_health_conn(
         let decided_at_unix = r
             .get::<_, Option<i64>>(10)
             .map_err(|e| format!("approval digest col 10: {e}"))?;
-        let operator_uid = r
-            .get::<_, Option<u32>>(11)
+        let invalidation_reason = r
+            .get::<_, Option<String>>(11)
             .map_err(|e| format!("approval digest col 11: {e}"))?;
-        let reason = r
-            .get::<_, Option<String>>(12)
-            .map_err(|e| format!("approval digest col 12: {e}"))?;
         let frozen_bytes = usize::try_from(
-            r.get::<_, i64>(13)
-                .map_err(|e| format!("approval digest col 13: {e}"))?,
+            r.get::<_, i64>(12)
+                .map_err(|e| format!("approval digest col 12: {e}"))?,
         )
         .unwrap_or(0);
+        let has_work = r
+            .get::<_, i64>(13)
+            .map_err(|e| format!("approval digest col 13: {e}"))?
+            != 0;
 
         retained_count = retained_count.saturating_add(1);
         frozen_bytes_used = frozen_bytes_used.saturating_add(frozen_bytes);
-        if expires_at_unix > effective_now {
-            if state == "pending" {
-                pending_count = pending_count.saturating_add(1);
-                oldest_pending_created = Some(
-                    oldest_pending_created.map_or(created_at_unix, |o| o.min(created_at_unix)),
-                );
-                non_evictable_count = non_evictable_count.saturating_add(1);
-                non_evictable_bytes = non_evictable_bytes.saturating_add(frozen_bytes);
-            } else if state == "denied" {
-                non_evictable_count = non_evictable_count.saturating_add(1);
-                non_evictable_bytes = non_evictable_bytes.saturating_add(frozen_bytes);
+        if state == "pending" && expires_at_unix > effective_now {
+            pending_count = pending_count.saturating_add(1);
+            if !has_work {
+                disjoint_pending_count = disjoint_pending_count.saturating_add(1);
             }
+            oldest_pending_created =
+                Some(oldest_pending_created.map_or(created_at_unix, |o| o.min(created_at_unix)));
+            non_evictable_count = non_evictable_count.saturating_add(1);
+            non_evictable_bytes = non_evictable_bytes.saturating_add(frozen_bytes);
         }
 
         let row_canon = canonical_json(&json!({
@@ -353,8 +650,7 @@ fn compute_checkpoint_with_health_conn(
             "created_at_unix": created_at_unix,
             "expires_at_unix": expires_at_unix,
             "decided_at_unix": decided_at_unix,
-            "operator_uid": operator_uid,
-            "reason": reason,
+            "invalidation_reason": invalidation_reason,
         }));
         hasher.update(row_canon.as_bytes());
         hasher.update(b"\n");
@@ -373,6 +669,7 @@ fn compute_checkpoint_with_health_conn(
         .map(|c| u64::try_from(effective_now.saturating_sub(c).max(0)).unwrap_or(0));
     let stats = ApprovalHealthStats {
         pending_count,
+        disjoint_pending_count,
         oldest_pending_age_secs,
         retained_count,
         frozen_bytes_used,
@@ -407,26 +704,6 @@ impl AuthorityStore {
             );
         }
         Ok(())
-    }
-
-    pub fn verify_continuity(&self) -> Result<AuthorityRow, String> {
-        self.verify_file_identity()?;
-        let witness = read_witness(&self.anchor_dir, &self.witness_filename)?.ok_or_else(|| {
-            "external witness disappeared during operation; failing closed".to_owned()
-        })?;
-        let (db_cp, auth) = compute_checkpoint_with_authority_conn(&self.conn)?;
-        if witness != db_cp {
-            return Err(format!(
-                "witness mismatch during operation (db={}/c{}/a{}, witness={}/c{}/a{})",
-                db_cp.authority_uuid,
-                db_cp.continuity_seq,
-                db_cp.admission_seq,
-                witness.authority_uuid,
-                witness.continuity_seq,
-                witness.admission_seq
-            ));
-        }
-        Ok(auth)
     }
 
     pub(crate) fn verify_continuity_for_health(
@@ -470,11 +747,16 @@ impl AuthorityStore {
             Some(n) => n,
             None => self.count_works()?,
         };
+        let committed_disjoint_tombstones = match self.committed_disjoint_tombstones {
+            Some(n) => n,
+            None => self.count_disjoint_tombstones()?,
+        };
         Ok(HealthContinuitySnapshot {
             auth,
             allowance,
             approval_stats,
             committed_works,
+            committed_disjoint_tombstones,
             committed_unresolved: self.committed_unresolved,
             continuity_verified,
             continuity_error,
@@ -500,23 +782,19 @@ impl AuthorityStore {
         let mut count = 0u64;
         for (attempt_ref, work_id) in refs {
             let next = apply_orphan_scan(AttemptState::Admitted);
-            debug_assert_eq!(next, AttemptState::Unknown);
+            debug_assert_eq!(next, AttemptState::OutcomeUnknown);
             tx.execute(
                 "UPDATE attempts SET state = ?1, updated_at_unix = ?2 WHERE attempt_ref = ?3 AND state = 'admitted'",
                 params![next.as_str(), now, attempt_ref],
             )
             .map_err(|e| format!("orphan update: {e}"))?;
             tx.execute(
-                "INSERT INTO evidence (attempt_ref, kind, value_id, source, provenance, operator_uid, reason, observed_at_unix, metadata_json)
-                 VALUES (?1, 'uncertain', NULL, 'startup_orphan_recovery', 'system', NULL, 'abandoned_admitted_attempt_on_restart', ?2, '{}')",
-                params![attempt_ref, now],
+                "INSERT INTO evidence (work_id, attempt_ref, kind, value_id, source, provenance, operator_uid, reason, observed_at_unix, metadata_json)
+                 VALUES (?1, ?2, 'uncertain', NULL, 'startup_orphan_recovery', 'system', NULL, 'abandoned_admitted_attempt_on_restart', ?3, '{}')",
+                params![work_id, attempt_ref, now],
             )
             .map_err(|e| format!("orphan evidence insert: {e}"))?;
-            tx.execute(
-                "UPDATE works SET updated_at_unix = ?1 WHERE work_id = ?2",
-                params![now, work_id],
-            )
-            .map_err(|e| format!("orphan touch work: {e}"))?;
+            recompute_and_update_work_projection_tx(&tx, &work_id, now)?;
             count += 1;
         }
         tx.commit().map_err(|e| format!("orphan commit: {e}"))?;

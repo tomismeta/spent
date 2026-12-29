@@ -11,13 +11,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const PROTOCOL_MAGIC: &[u8; 4] = b"SPNT";
-const PROTOCOL_VERSION: u8 = 3;
+const PROTOCOL_VERSION: u8 = 4;
+pub const CONTRACT_VERSION: u8 = 1;
 
 pub const DEFAULT_IPC_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_WAIT_SECS: u64 = 30;
@@ -153,6 +154,7 @@ pub enum AdminListScope {
     Works,
     UnresolvedWorks,
     PendingApprovals,
+    NeedsAction,
 }
 
 #[non_exhaustive]
@@ -166,6 +168,10 @@ pub enum AgentRequest {
         params_json: String,
         wait_secs: u64,
     },
+    Withdraw {
+        work_key: String,
+        approval_ref: String,
+    },
     InspectWork {
         work_key: String,
     },
@@ -173,6 +179,7 @@ pub enum AgentRequest {
         route: Option<String>,
         since_unix: Option<i64>,
         limit: Option<usize>,
+        cursor: Option<String>,
         scope: AgentListScope,
     },
 }
@@ -184,6 +191,7 @@ pub enum AdminRequest {
     Health,
     InspectWork {
         work_key: String,
+        cursor: Option<String>,
     },
     InspectApproval {
         approval_ref: String,
@@ -192,11 +200,13 @@ pub enum AdminRequest {
         route: Option<String>,
         since_unix: Option<i64>,
         limit: Option<usize>,
+        cursor: Option<String>,
         scope: AdminListScope,
     },
     Approve {
         approval_ref: String,
         confirm: bool,
+        wait_secs: u64,
     },
     Deny {
         approval_ref: String,
@@ -209,13 +219,19 @@ pub enum AdminRequest {
     ResolveLookup {
         attempt_ref: String,
     },
-    ResolveAccepted {
+    ResolveExecuted {
         attempt_ref: String,
         reason: String,
-        acceptance_id: Option<String>,
+        execution_id: Option<String>,
         confirm: bool,
     },
     ResolveNotExecuted {
+        attempt_ref: String,
+        reason: String,
+        close: bool,
+        confirm: bool,
+    },
+    ResolveClose {
         attempt_ref: String,
         reason: String,
         confirm: bool,
@@ -230,158 +246,199 @@ pub enum AdminRequest {
 
 pub const fn exit_code_for_disposition(disposition: WorkDisposition) -> u8 {
     match disposition {
-        WorkDisposition::Accepted | WorkDisposition::DispatchedUnverified => 0,
+        WorkDisposition::ExecutionConfirmed | WorkDisposition::HttpSuccessValidated => 0,
         WorkDisposition::InFlight => 2,
-        WorkDisposition::BlockedCapacity
+        WorkDisposition::HttpRefusalValidated
+        | WorkDisposition::NotExecutedClosed
+        | WorkDisposition::BlockedCapacity
         | WorkDisposition::ReplacementRequired
         | WorkDisposition::LocalAbortLimit => 3,
-        WorkDisposition::Unknown | WorkDisposition::Disputed => 4,
+        WorkDisposition::OutcomeUnknown | WorkDisposition::Disputed => 4,
         WorkDisposition::Unseen | WorkDisposition::Eligible => 0,
     }
 }
 
 pub const fn next_action_for_disposition(disposition: WorkDisposition) -> NextAction {
     match disposition {
-        WorkDisposition::Accepted | WorkDisposition::DispatchedUnverified => NextAction::Done,
+        WorkDisposition::ExecutionConfirmed
+        | WorkDisposition::HttpSuccessValidated
+        | WorkDisposition::HttpRefusalValidated
+        | WorkDisposition::NotExecutedClosed => NextAction::Done,
         WorkDisposition::InFlight => NextAction::Inspect,
         WorkDisposition::BlockedCapacity
         | WorkDisposition::ReplacementRequired
         | WorkDisposition::LocalAbortLimit
-        | WorkDisposition::Unknown
+        | WorkDisposition::OutcomeUnknown
         | WorkDisposition::Disputed => NextAction::OperatorRequired,
         WorkDisposition::Unseen | WorkDisposition::Eligible => NextAction::RetrySameRequest,
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpcError {
+    pub code: String,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IpcResponse {
+    pub contract_version: u8,
     pub exit_code: u8,
-    pub ok: bool,
-    pub status: String,
     pub next: NextAction,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub replayed: Option<bool>,
+    pub error: Option<IpcError>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub directive: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
 
+pub fn normalize_traffic_error_code(code: &str) -> &str {
+    match code {
+        "http_429"
+        | "github_primary_rate_limit"
+        | "github_secondary_rate_limit"
+        | "http_502_retry_after"
+        | "http_503_retry_after"
+        | "http_504_retry_after"
+        | "server_restriction"
+        | "traffic_restricted" => "traffic_restricted",
+        "circuit_breaker_open"
+        | "circuit_breaker_half_open_probe_in_flight"
+        | "circuit_breaker_probe_busy" => "circuit_breaker_open",
+        "clock_discontinuity_invalid_wall_clock" => "clock_discontinuity",
+        other => other,
+    }
+}
+
 impl IpcResponse {
-    pub fn ok(status: impl Into<String>, data: Value) -> Self {
+    pub fn error_code(&self) -> Option<&str> {
+        self.error.as_ref().map(|e| e.code.as_str())
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.error.as_ref().map(|e| e.message.as_str())
+    }
+
+    pub fn ok(data: Value) -> Self {
         Self {
+            contract_version: CONTRACT_VERSION,
             exit_code: 0,
-            ok: true,
-            status: status.into(),
             next: NextAction::Done,
-            replayed: None,
-            retry_after: None,
-            directive: None,
             error: None,
+            retry_after: None,
             data: Some(data),
         }
     }
 
-    pub fn ok_with_next(status: impl Into<String>, next: NextAction, data: Value) -> Self {
+    pub fn ok_with_next(next: NextAction, data: Value) -> Self {
         Self {
+            contract_version: CONTRACT_VERSION,
             exit_code: 0,
-            ok: true,
-            status: status.into(),
             next,
-            replayed: None,
-            retry_after: None,
-            directive: None,
             error: None,
+            retry_after: None,
             data: Some(data),
         }
     }
 
-    pub fn replayed_ok(status: impl Into<String>, data: Value) -> Self {
-        Self {
-            exit_code: 0,
-            ok: true,
-            status: status.into(),
-            next: NextAction::Done,
-            replayed: Some(true),
-            retry_after: None,
-            directive: None,
-            error: None,
-            data: Some(data),
-        }
-    }
-
-    pub fn local_error(status: impl Into<String>, error: impl Into<String>) -> Self {
-        Self::local_error_with_data(status, error, None)
+    pub fn local_error(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::local_error_with_data(code, message, None)
     }
 
     pub fn local_error_with_data(
-        status: impl Into<String>,
-        error: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
         data: Option<Value>,
     ) -> Self {
         Self {
+            contract_version: CONTRACT_VERSION,
             exit_code: 1,
-            ok: false,
-            status: status.into(),
             next: NextAction::FixInput,
-            replayed: None,
+            error: Some(IpcError {
+                code: code.into(),
+                message: message.into(),
+            }),
             retry_after: None,
-            directive: None,
-            error: Some(error.into()),
             data,
         }
     }
 
     pub fn deferred(
-        status: impl Into<String>,
+        code: impl Into<String>,
         next: NextAction,
         retry_after: Option<u64>,
-        directive: impl Into<String>,
+        message: impl Into<String>,
         data: Option<Value>,
     ) -> Self {
+        let raw_code = code.into();
+        let norm_code = normalize_traffic_error_code(&raw_code).to_owned();
+        if norm_code == "clock_discontinuity" {
+            return Self::refused(norm_code, message, data);
+        }
+        let effective_next = match norm_code.as_str() {
+            "paused"
+            | "unbound"
+            | "max_work_keys_reached"
+            | "max_unresolved_attempts_reached"
+            | "insufficient_free_disk_reserve" => NextAction::OperatorRequired,
+            _ => next,
+        };
+        let effective_ra = if effective_next == NextAction::RetrySameRequest {
+            Some(retry_after.unwrap_or(1).max(1))
+        } else {
+            None
+        };
         Self {
+            contract_version: CONTRACT_VERSION,
             exit_code: 2,
-            ok: false,
-            status: status.into(),
-            next,
-            replayed: None,
-            retry_after,
-            directive: Some(directive.into()),
-            error: None,
+            next: effective_next,
+            error: Some(IpcError {
+                code: norm_code,
+                message: message.into(),
+            }),
+            retry_after: effective_ra,
             data,
         }
     }
 
     pub fn pending(
-        status: impl Into<String>,
+        code: impl Into<String>,
         retry_after: u64,
-        directive: impl Into<String>,
+        message: impl Into<String>,
         data: Option<Value>,
     ) -> Self {
-        let status_s = status.into();
-        let next = if matches!(
-            status_s.as_str(),
-            "in_flight" | "reconciliation_in_progress" | "approval_pending"
-        ) {
-            NextAction::Inspect
-        } else {
-            NextAction::RetrySameRequest
+        let raw_code = code.into();
+        let norm_code = normalize_traffic_error_code(&raw_code).to_owned();
+        if norm_code == "clock_discontinuity" {
+            return Self::refused(norm_code, message, data);
+        }
+        let (next, ra) = match norm_code.as_str() {
+            "in_flight" | "reconciliation_in_progress" | "approval_pending" | "aborted_local" => {
+                (NextAction::Inspect, None)
+            }
+            "paused"
+            | "unbound"
+            | "max_work_keys_reached"
+            | "max_unresolved_attempts_reached"
+            | "insufficient_free_disk_reserve" => (NextAction::OperatorRequired, None),
+            _ => (NextAction::RetrySameRequest, Some(retry_after.max(1))),
         };
-        Self::deferred(status_s, next, Some(retry_after), directive, data)
+        Self::deferred(norm_code, next, ra, message, data)
     }
 
     pub fn refused(
-        status: impl Into<String>,
-        error: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
         data: Option<Value>,
     ) -> Self {
-        let status_s = status.into();
-        let next = match status_s.as_str() {
+        let code_s = code.into();
+        let next = match code_s.as_str() {
+            "approval_denied" | "approval_withdrawn" | "upstream_refused" | "work_closed" => {
+                NextAction::Done
+            }
             "invalid_request"
             | "unknown_route"
             | "frame_too_large"
@@ -393,36 +450,63 @@ impl IpcResponse {
             | "reconciliation_in_progress"
             | "approval_expired"
             | "approval_invalidated"
-            | "approval_consumed" => NextAction::Inspect,
+            | "approval_consumed"
+            | "withdraw_refused" => NextAction::Inspect,
             _ => NextAction::OperatorRequired,
         };
+        Self::refused_with_next(code_s, next, message, data)
+    }
+
+    pub fn refused_with_next(
+        code: impl Into<String>,
+        next: NextAction,
+        message: impl Into<String>,
+        data: Option<Value>,
+    ) -> Self {
         Self {
+            contract_version: CONTRACT_VERSION,
             exit_code: 3,
-            ok: false,
-            status: status_s,
             next,
-            replayed: None,
+            error: Some(IpcError {
+                code: code.into(),
+                message: message.into(),
+            }),
             retry_after: None,
-            directive: None,
-            error: Some(error.into()),
             data,
         }
     }
 
     pub fn uncertain(
-        status: impl Into<String>,
-        error: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
         data: Option<Value>,
     ) -> Self {
+        let code_s = code.into();
+        let raw_msg = message.into();
+        let full_msg = if raw_msg.contains(UNCERTAIN_DIRECTIVE) {
+            raw_msg
+        } else if raw_msg.trim().is_empty() {
+            UNCERTAIN_DIRECTIVE.to_owned()
+        } else {
+            format!("{raw_msg} {UNCERTAIN_DIRECTIVE}")
+        };
+        let next = if matches!(
+            code_s.as_str(),
+            "uncertain_after_submission" | "admin_reply_lost"
+        ) {
+            NextAction::Inspect
+        } else {
+            NextAction::OperatorRequired
+        };
         Self {
+            contract_version: CONTRACT_VERSION,
             exit_code: 4,
-            ok: false,
-            status: status.into(),
-            next: NextAction::OperatorRequired,
-            replayed: None,
+            next,
+            error: Some(IpcError {
+                code: code_s,
+                message: full_msg,
+            }),
             retry_after: None,
-            directive: Some(UNCERTAIN_DIRECTIVE.into()),
-            error: Some(error.into()),
             data,
         }
     }
@@ -537,6 +621,7 @@ pub fn read_exact_until(
     read_exact_nb(nb.0, dst, deadline)
 }
 
+#[cfg(test)]
 pub fn write_all_until(
     stream: &mut UnixStream,
     src: &[u8],
@@ -684,6 +769,7 @@ pub(crate) fn read_reply_frame_nb(
     read_tagged_frame_nb(stream, REPLY_MAGIC, max_bytes, deadline)
 }
 
+#[cfg(test)]
 pub fn read_request_frame(
     stream: &mut UnixStream,
     max_bytes: usize,
@@ -721,36 +807,9 @@ pub fn read_frame_until(
     read_reply_frame_nb(nb.0, max_bytes, deadline)
 }
 
-pub fn write_frame_until(
-    stream: &mut UnixStream,
-    payload: &[u8],
-    max_bytes: usize,
-    deadline: Instant,
-) -> Result<(), FrameError> {
-    if Instant::now() >= deadline {
-        return Err(FrameError::Timeout);
-    }
-    let nb = NonBlockingGuard::enter(stream)?;
-    write_tagged_frame_nb(nb.0, REPLY_MAGIC, payload, max_bytes, deadline)
-}
-
 pub fn read_frame(stream: &mut UnixStream, max_bytes: usize) -> Result<Vec<u8>, String> {
     read_frame_until(
         stream,
-        max_bytes,
-        Instant::now() + Duration::from_secs(DEFAULT_IPC_TIMEOUT_SECS),
-    )
-    .map_err(|e| e.to_string())
-}
-
-pub fn write_frame(
-    stream: &mut UnixStream,
-    payload: &[u8],
-    max_bytes: usize,
-) -> Result<(), String> {
-    write_frame_until(
-        stream,
-        payload,
         max_bytes,
         Instant::now() + Duration::from_secs(DEFAULT_IPC_TIMEOUT_SECS),
     )
@@ -830,38 +889,75 @@ pub fn encode_reply_bounded(resp: &IpcResponse, max_reply_bytes: usize) -> Vec<u
         return bytes;
     }
 
-    let minimal = IpcResponse {
-        exit_code: if resp.exit_code == 0 {
-            if resp.data.as_ref().and_then(|d| d.get("body")).is_some() {
-                3
-            } else {
-                0
+    let is_oversize_read =
+        resp.exit_code == 0 && resp.data.as_ref().and_then(|d| d.get("body")).is_some();
+    let minimal = if is_oversize_read {
+        IpcResponse::refused(
+            "response_too_large",
+            "serialized read response exceeded IPC reply limit",
+            None,
+        )
+    } else {
+        let mut recovery = serde_json::Map::new();
+        if let Some(Value::Object(map)) = &resp.data {
+            for k in [
+                "work_key",
+                "approval_ref",
+                "attempt_ref",
+                "revision",
+                "disposition",
+                "replayed",
+            ] {
+                if let Some(v) = map.get(k) {
+                    recovery.insert(k.into(), v.clone());
+                }
             }
-        } else {
-            resp.exit_code
-        },
-        ok: resp.exit_code == 0 && resp.data.as_ref().and_then(|d| d.get("body")).is_none(),
-        status: if resp.exit_code == 0 && resp.data.as_ref().and_then(|d| d.get("body")).is_some() {
-            "response_too_large".into()
-        } else {
-            resp.status.clone()
-        },
-        next: if resp.exit_code == 0 && resp.data.as_ref().and_then(|d| d.get("body")).is_some() {
-            NextAction::FixInput
-        } else {
-            resp.next
-        },
-        replayed: resp.replayed,
-        retry_after: resp.retry_after,
-        directive: resp.directive.clone(),
-        error: resp.error.clone(),
-        data: Some(json!({
-            "data_omitted": true,
-            "omission_reason": "ipc_reply_limit",
-        })),
+        }
+        recovery.insert("data_omitted".into(), Value::Bool(true));
+        recovery.insert("omission_reason".into(), json!("ipc_reply_limit"));
+        IpcResponse {
+            contract_version: CONTRACT_VERSION,
+            exit_code: resp.exit_code,
+            next: resp.next,
+            error: resp.error.as_ref().map(|e| IpcError {
+                code: e.code.clone(),
+                message: e.message.chars().take(128).collect(),
+            }),
+            retry_after: resp.retry_after,
+            data: Some(Value::Object(recovery)),
+        }
     };
     serialize_bounded(&minimal, max_reply_bytes).unwrap_or_else(|| {
-        br#"{"exit_code":3,"ok":false,"status":"response_too_large","next":"fix_input"}"#.to_vec()
+        let next_s = match resp.next {
+            NextAction::Done => "done",
+            NextAction::Inspect => "inspect",
+            NextAction::RetrySameRequest => "retry_same_request",
+            NextAction::FixInput => "fix_input",
+            NextAction::OperatorRequired => "operator_required",
+        };
+        let retry_field = if resp.next == NextAction::RetrySameRequest {
+            format!(",\"retry_after\":{}", resp.retry_after.unwrap_or(1).max(1))
+        } else {
+            String::new()
+        };
+        if is_oversize_read {
+            br#"{"contract_version":1,"exit_code":3,"next":"fix_input","error":{"code":"response_too_large","message":"reply exceeded IPC limit"}}"#.to_vec()
+        } else if resp.exit_code == 0 {
+            format!(
+                "{{\"contract_version\":1,\"exit_code\":0,\"next\":\"{next_s}\"{retry_field},\"data\":{{\"data_omitted\":true,\"omission_reason\":\"ipc_reply_limit\"}}}}"
+            )
+            .into_bytes()
+        } else {
+            let code = resp
+                .error_code()
+                .filter(|c| c.len() <= 48 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                .unwrap_or("response_too_large");
+            format!(
+                "{{\"contract_version\":1,\"exit_code\":{},\"next\":\"{next_s}\"{retry_field},\"error\":{{\"code\":\"{code}\",\"message\":\"reply exceeded IPC limit\"}},\"data\":{{\"data_omitted\":true,\"omission_reason\":\"ipc_reply_limit\"}}}}",
+                resp.exit_code.min(4)
+            )
+            .into_bytes()
+        }
     })
 }
 
@@ -895,7 +991,13 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
             }
             if let Some(att) = data.get("attempt").and_then(Value::as_object) {
                 let mut narrow = serde_json::Map::new();
-                for k in ["attempt_ref", "state", "disposition", "acceptance_id"] {
+                for k in [
+                    "attempt_ref",
+                    "state",
+                    "disposition",
+                    "execution_id",
+                    "execution_source",
+                ] {
                     if let Some(v) = att.get(k) {
                         narrow.insert(k.into(), v.clone());
                     }
@@ -908,40 +1010,39 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
             out.insert("fields_omitted".into(), Value::Bool(true));
             out.insert("omission_reason".into(), json!("ipc_reply_limit"));
             return IpcResponse {
+                contract_version: CONTRACT_VERSION,
                 exit_code: 0,
-                ok: true,
-                status: resp.status.clone(),
                 next: resp.next,
-                replayed: resp.replayed,
-                retry_after: None,
-                directive: None,
                 error: None,
+                retry_after: None,
                 data: Some(Value::Object(out)),
             };
         }
         if data.get("work_key").is_some() && data.get("attempt_ref").is_some() {
-            let mut out = json!({
-                "work_key": data.get("work_key"),
-                "attempt_ref": data.get("attempt_ref"),
-                "revision": data.get("revision"),
-                "disposition": data.get("disposition"),
-                "acceptance_id": data.get("acceptance_id"),
-                "receipt_omitted": true,
-                "omission_reason": "ipc_reply_limit",
-            });
-            if let Some(aref) = data.get("approval_ref") {
-                out["approval_ref"] = aref.clone();
+            let mut out = serde_json::Map::new();
+            for key in [
+                "work_key",
+                "attempt_ref",
+                "revision",
+                "disposition",
+                "execution_id",
+                "execution_source",
+                "replayed",
+                "approval_ref",
+            ] {
+                if let Some(v) = data.get(key) {
+                    out.insert(key.into(), v.clone());
+                }
             }
+            out.insert("receipt_omitted".into(), Value::Bool(true));
+            out.insert("omission_reason".into(), json!("ipc_reply_limit"));
             return IpcResponse {
+                contract_version: CONTRACT_VERSION,
                 exit_code: 0,
-                ok: true,
-                status: resp.status.clone(),
                 next: resp.next,
-                replayed: resp.replayed,
-                retry_after: None,
-                directive: None,
                 error: None,
-                data: Some(out),
+                retry_after: None,
+                data: Some(Value::Object(out)),
             };
         }
         if let Some(att) = data.get("attempt").and_then(Value::as_object) {
@@ -949,14 +1050,11 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
             narrow.remove("receipt");
             narrow.remove("evidence");
             return IpcResponse {
+                contract_version: CONTRACT_VERSION,
                 exit_code: 0,
-                ok: true,
-                status: resp.status.clone(),
                 next: resp.next,
-                replayed: resp.replayed,
-                retry_after: None,
-                directive: None,
                 error: None,
+                retry_after: None,
                 data: Some(json!({
                     "attempt": narrow,
                     "receipt_omitted": true,
@@ -975,7 +1073,13 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
                 .unwrap_or_default();
             let latest_attempt = attempts_arr.and_then(|arr| arr.last()).map(|last| {
                 let mut m = serde_json::Map::new();
-                for k in ["attempt_ref", "revision", "state", "acceptance_id"] {
+                for k in [
+                    "attempt_ref",
+                    "revision",
+                    "state",
+                    "execution_id",
+                    "execution_source",
+                ] {
                     if let Some(v) = last.get(k) {
                         m.insert(k.into(), v.clone());
                     }
@@ -986,28 +1090,18 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
                 Value::Object(m)
             });
             let mut summary = serde_json::Map::new();
-            summary.insert(
-                "work_key".into(),
-                work.get("work_key").cloned().unwrap_or(Value::Null),
-            );
-            summary.insert(
-                "route".into(),
-                work.get("route").cloned().unwrap_or(Value::Null),
-            );
-            summary.insert(
-                "revision".into(),
-                work.get("revision").cloned().unwrap_or(Value::Null),
-            );
-            summary.insert(
-                "disposition".into(),
-                work.get("disposition").cloned().unwrap_or(Value::Null),
-            );
-            summary.insert(
-                "next".into(),
-                work.get("next").cloned().unwrap_or(Value::Null),
-            );
-            if let Some(uid) = work.get("caller_uid") {
-                summary.insert("caller_uid".into(), uid.clone());
+            for k in [
+                "work_key",
+                "route",
+                "revision",
+                "disposition",
+                "next",
+                "caller_uid",
+                "has_more_evidence",
+            ] {
+                if let Some(v) = work.get(k) {
+                    summary.insert(k.into(), v.clone());
+                }
             }
             summary.insert("attempt_refs".into(), Value::Array(attempt_refs));
             if let Some(latest) = latest_attempt {
@@ -1024,32 +1118,53 @@ fn build_overflow_fallback(resp: &IpcResponse) -> IpcResponse {
             outer.insert("fields_omitted".into(), Value::Bool(true));
             outer.insert("omission_reason".into(), json!("ipc_reply_limit"));
             return IpcResponse {
+                contract_version: CONTRACT_VERSION,
                 exit_code: 0,
-                ok: true,
-                status: resp.status.clone(),
                 next: resp.next,
-                replayed: resp.replayed,
-                retry_after: None,
-                directive: None,
                 error: None,
+                retry_after: None,
                 data: Some(Value::Object(outer)),
             };
         }
+        if data.get("items").is_some() {
+            let mut outer = serde_json::Map::new();
+            outer.insert("items_omitted".into(), Value::Bool(true));
+            outer.insert("omission_reason".into(), json!("ipc_reply_limit"));
+            if let Some(auth) = data.get("authority") {
+                outer.insert("authority".into(), auth.clone());
+            }
+            return IpcResponse::refused(
+                "response_too_large",
+                "list response exceeded IPC reply limit; retry with a smaller --limit",
+                Some(Value::Object(outer)),
+            );
+        }
     }
 
+    let mut recovery = serde_json::Map::new();
+    if let Some(Value::Object(map)) = &resp.data {
+        for k in [
+            "work_key",
+            "approval_ref",
+            "attempt_ref",
+            "revision",
+            "disposition",
+            "replayed",
+        ] {
+            if let Some(v) = map.get(k) {
+                recovery.insert(k.into(), v.clone());
+            }
+        }
+    }
+    recovery.insert("data_omitted".into(), Value::Bool(true));
+    recovery.insert("omission_reason".into(), json!("ipc_reply_limit"));
     IpcResponse {
+        contract_version: CONTRACT_VERSION,
         exit_code: resp.exit_code,
-        ok: resp.ok,
-        status: resp.status.clone(),
         next: resp.next,
-        replayed: resp.replayed,
-        retry_after: resp.retry_after,
-        directive: resp.directive.clone(),
         error: resp.error.clone(),
-        data: Some(json!({
-            "data_omitted": true,
-            "omission_reason": "ipc_reply_limit",
-        })),
+        retry_after: resp.retry_after,
+        data: Some(Value::Object(recovery)),
     }
 }
 
@@ -1087,15 +1202,29 @@ pub fn decode_agent_request(raw: &[u8]) -> Result<AgentRequest, String> {
             &["route", "work_key", "params_json", "wait_secs"],
             &["route", "work_key", "params_json", "wait_secs"],
         )?,
+        "withdraw" => check_exact_keys(
+            obj,
+            &["work_key", "approval_ref"],
+            &["work_key", "approval_ref"],
+        )?,
         "inspect_work" => check_exact_keys(obj, &["work_key"], &["work_key"])?,
         "list" => check_exact_keys(
             obj,
-            &["route", "since_unix", "limit", "scope"],
-            &["route", "since_unix", "limit", "scope"],
+            &["route", "since_unix", "limit", "cursor", "scope"],
+            &["route", "since_unix", "limit", "cursor", "scope"],
         )?,
         other => return Err(format!("unknown agent op '{other}'")),
     }
-    serde_json::from_value(val).map_err(|e| format!("bad agent JSON: {e}"))
+    let req: AgentRequest =
+        serde_json::from_value(val).map_err(|e| format!("bad agent JSON: {e}"))?;
+    if let AgentRequest::Call { wait_secs, .. } = &req
+        && *wait_secs > MAX_WAIT_SECS
+    {
+        return Err(format!(
+            "wait_secs {wait_secs} exceeds maximum {MAX_WAIT_SECS}"
+        ));
+    }
+    Ok(req)
 }
 
 pub fn decode_admin_request(raw: &[u8]) -> Result<AdminRequest, String> {
@@ -1109,17 +1238,17 @@ pub fn decode_admin_request(raw: &[u8]) -> Result<AdminRequest, String> {
         .ok_or_else(|| "bad admin JSON: missing string 'op'".to_owned())?;
     match op {
         "health" | "resume" => check_exact_keys(obj, &[], &[])?,
-        "inspect_work" => check_exact_keys(obj, &["work_key"], &["work_key"])?,
+        "inspect_work" => check_exact_keys(obj, &["work_key", "cursor"], &["work_key", "cursor"])?,
         "inspect_approval" => check_exact_keys(obj, &["approval_ref"], &["approval_ref"])?,
         "list" => check_exact_keys(
             obj,
-            &["route", "since_unix", "limit", "scope"],
-            &["route", "since_unix", "limit", "scope"],
+            &["route", "since_unix", "limit", "cursor", "scope"],
+            &["route", "since_unix", "limit", "cursor", "scope"],
         )?,
         "approve" => check_exact_keys(
             obj,
-            &["approval_ref", "confirm"],
-            &["approval_ref", "confirm"],
+            &["approval_ref", "confirm", "wait_secs"],
+            &["approval_ref", "confirm", "wait_secs"],
         )?,
         "deny" => check_exact_keys(
             obj,
@@ -1128,12 +1257,17 @@ pub fn decode_admin_request(raw: &[u8]) -> Result<AdminRequest, String> {
         )?,
         "pause" => check_exact_keys(obj, &["reason"], &["reason"])?,
         "resolve_lookup" => check_exact_keys(obj, &["attempt_ref"], &["attempt_ref"])?,
-        "resolve_accepted" => check_exact_keys(
+        "resolve_executed" => check_exact_keys(
             obj,
-            &["attempt_ref", "reason", "acceptance_id", "confirm"],
-            &["attempt_ref", "reason", "acceptance_id", "confirm"],
+            &["attempt_ref", "reason", "execution_id", "confirm"],
+            &["attempt_ref", "reason", "execution_id", "confirm"],
         )?,
         "resolve_not_executed" => check_exact_keys(
+            obj,
+            &["attempt_ref", "reason", "close", "confirm"],
+            &["attempt_ref", "reason", "close", "confirm"],
+        )?,
+        "resolve_close" => check_exact_keys(
             obj,
             &["attempt_ref", "reason", "confirm"],
             &["attempt_ref", "reason", "confirm"],
@@ -1145,7 +1279,20 @@ pub fn decode_admin_request(raw: &[u8]) -> Result<AdminRequest, String> {
         )?,
         other => return Err(format!("unknown admin op '{other}'")),
     }
-    serde_json::from_value(val).map_err(|e| format!("bad admin JSON: {e}"))
+    let req: AdminRequest =
+        serde_json::from_value(val).map_err(|e| format!("bad admin JSON: {e}"))?;
+    match &req {
+        AdminRequest::Approve { wait_secs, .. }
+        | AdminRequest::ResolveReplace { wait_secs, .. }
+            if *wait_secs > MAX_WAIT_SECS =>
+        {
+            return Err(format!(
+                "wait_secs {wait_secs} exceeds maximum {MAX_WAIT_SECS}"
+            ));
+        }
+        _ => {}
+    }
+    Ok(req)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1158,10 +1305,44 @@ pub enum IpcCallKind {
 #[derive(Debug)]
 pub enum ClientCallError {
     DaemonUnavailable(String),
+    PermissionDenied(String),
+    InvalidAuthorityPath(String),
     PreSubmission(String),
     ProtocolError(String),
     AdminReplyLost(String),
     PostSubmissionUncertain(String),
+}
+
+fn classify_connect_error(e: io::Error, socket_path: &Path) -> ClientCallError {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => ClientCallError::PermissionDenied(format!(
+            "permission denied connecting to {}: {e}",
+            socket_path.display()
+        )),
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::NotFound
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::TimedOut
+        | io::ErrorKind::WouldBlock
+        | io::ErrorKind::Interrupted
+        | io::ErrorKind::OutOfMemory => ClientCallError::DaemonUnavailable(format!(
+            "daemon unavailable at {}: {e}",
+            socket_path.display()
+        )),
+        _ => match e.raw_os_error() {
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::EAGAIN) => {
+                ClientCallError::DaemonUnavailable(format!(
+                    "transient OS resource error connecting to {}: {e}",
+                    socket_path.display()
+                ))
+            }
+            _ => ClientCallError::InvalidAuthorityPath(format!(
+                "invalid authority socket {}: {e}",
+                socket_path.display()
+            )),
+        },
+    }
 }
 
 pub fn send_ipc_request<Req: Serialize>(
@@ -1180,26 +1361,35 @@ pub fn send_ipc_request<Req: Serialize>(
         )));
     }
 
-    let sock_owner_uid = std::fs::symlink_metadata(socket_path)
-        .map_err(|e| {
-            ClientCallError::DaemonUnavailable(format!(
-                "daemon unavailable at {}: {e}",
-                socket_path.display()
-            ))
-        })?
-        .uid();
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
-        ClientCallError::DaemonUnavailable(format!(
+    let sock_meta = std::fs::symlink_metadata(socket_path).map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => ClientCallError::PermissionDenied(format!(
+            "permission denied accessing {}: {e}",
+            socket_path.display()
+        )),
+        io::ErrorKind::NotFound => ClientCallError::DaemonUnavailable(format!(
             "daemon unavailable at {}: {e}",
             socket_path.display()
-        ))
+        )),
+        _ => ClientCallError::InvalidAuthorityPath(format!(
+            "invalid socket path {}: {e}",
+            socket_path.display()
+        )),
     })?;
+    if !sock_meta.file_type().is_socket() {
+        return Err(ClientCallError::InvalidAuthorityPath(format!(
+            "path {} is not a Unix domain socket",
+            socket_path.display()
+        )));
+    }
+    let sock_owner_uid = sock_meta.uid();
+
+    let mut stream =
+        UnixStream::connect(socket_path).map_err(|e| classify_connect_error(e, socket_path))?;
     let (peer_uid, _) = peer_credentials(&stream).map_err(|e| {
-        ClientCallError::PreSubmission(format!("cannot verify daemon peer credentials: {e}"))
+        ClientCallError::InvalidAuthorityPath(format!("cannot verify daemon peer credentials: {e}"))
     })?;
     if peer_uid != sock_owner_uid {
-        return Err(ClientCallError::PreSubmission(
+        return Err(ClientCallError::InvalidAuthorityPath(
             "daemon peer UID does not match socket owner UID".into(),
         ));
     }
@@ -1333,8 +1523,86 @@ pub fn send_ipc_request<Req: Serialize>(
 
     let val = decode_strict_object(&raw_resp, None)
         .map_err(|e| classify_post_send(format!("corrupt daemon reply after submission: {e}")))?;
-    serde_json::from_value(val)
-        .map_err(|e| classify_post_send(format!("corrupt daemon reply after submission: {e}")))
+    let resp: IpcResponse = serde_json::from_value(val)
+        .map_err(|e| classify_post_send(format!("corrupt daemon reply after submission: {e}")))?;
+    if let Err(reason) = validate_ipc_response_envelope(&resp) {
+        return Err(classify_post_send(reason));
+    }
+    Ok(resp)
+}
+
+pub fn validate_ipc_response_envelope(resp: &IpcResponse) -> Result<(), String> {
+    if resp.contract_version != CONTRACT_VERSION {
+        return Err(format!(
+            "unsupported daemon contract_version {}",
+            resp.contract_version
+        ));
+    }
+    if resp.exit_code > 4 {
+        return Err(format!("invalid daemon exit_code {}", resp.exit_code));
+    }
+    if resp.exit_code == 0 {
+        if resp.error.is_some() {
+            return Err("invalid daemon reply: exit_code 0 must omit error".into());
+        }
+    } else {
+        let Some(ref err) = resp.error else {
+            return Err(format!(
+                "invalid daemon reply: exit_code {} requires error",
+                resp.exit_code
+            ));
+        };
+        if err.code.is_empty() {
+            return Err("invalid daemon reply: empty error.code".into());
+        }
+    }
+    if resp.retry_after == Some(0) {
+        return Err("invalid daemon reply: retry_after must be >= 1 when present".into());
+    }
+    if resp.next != NextAction::RetrySameRequest && resp.retry_after.is_some() {
+        return Err(
+            "invalid daemon reply: retry_after only allowed with retry_same_request".into(),
+        );
+    }
+    match resp.exit_code {
+        0 => {
+            if resp.next == NextAction::FixInput {
+                return Err("invalid daemon reply: exit_code 0 cannot return fix_input".into());
+            }
+        }
+        1 => {
+            if resp.next != NextAction::FixInput || resp.retry_after.is_some() {
+                return Err("invalid daemon reply: exit_code 1 contract mismatch".into());
+            }
+        }
+        2 => {
+            if resp.next == NextAction::RetrySameRequest {
+                if resp.retry_after.is_none_or(|s| s < 1) {
+                    return Err(
+                        "invalid daemon reply: retry_same_request requires retry_after >= 1".into(),
+                    );
+                }
+            } else if resp.retry_after.is_some() {
+                return Err(
+                    "invalid daemon reply: non-retry exit_code 2 must omit retry_after".into(),
+                );
+            }
+        }
+        3 => {
+            if resp.next == NextAction::RetrySameRequest || resp.retry_after.is_some() {
+                return Err("invalid daemon reply: exit_code 3 contract mismatch".into());
+            }
+        }
+        4 if !matches!(
+            resp.next,
+            NextAction::Inspect | NextAction::OperatorRequired
+        ) || resp.retry_after.is_some() =>
+        {
+            return Err("invalid daemon reply: exit_code 4 contract mismatch".into());
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1346,13 +1614,15 @@ mod tests {
         let cases = [
             (WorkDisposition::Unseen, 0),
             (WorkDisposition::Eligible, 0),
-            (WorkDisposition::Accepted, 0),
-            (WorkDisposition::DispatchedUnverified, 0),
+            (WorkDisposition::ExecutionConfirmed, 0),
+            (WorkDisposition::HttpSuccessValidated, 0),
             (WorkDisposition::InFlight, 2),
+            (WorkDisposition::HttpRefusalValidated, 3),
+            (WorkDisposition::NotExecutedClosed, 3),
             (WorkDisposition::BlockedCapacity, 3),
             (WorkDisposition::ReplacementRequired, 3),
             (WorkDisposition::LocalAbortLimit, 3),
-            (WorkDisposition::Unknown, 4),
+            (WorkDisposition::OutcomeUnknown, 4),
             (WorkDisposition::Disputed, 4),
         ];
         for (disp, expected) in cases {
@@ -1394,65 +1664,66 @@ mod tests {
             );
         }
         assert!(matches!(
-            decode_server_preface(*b"BAD!\x03\x00\x00\x00\x10\x00"),
+            decode_server_preface(*b"BAD!\x04\x00\x00\x00\x10\x00"),
             Err(FrameError::ProtocolMismatch)
         ));
-        let ver_err = decode_server_preface(*b"SPNT\x02\x00\x00\x00\x10\x00").unwrap_err();
+        let ver_err = decode_server_preface(*b"SPNT\x03\x00\x00\x00\x10\x00").unwrap_err();
         assert!(matches!(
             ver_err,
             FrameError::UnsupportedProtocolVersion {
-                found: 2,
-                expected: 3
+                found: 3,
+                expected: 4
             }
         ));
         assert_eq!(
             ver_err.to_string(),
-            "unsupported protocol version: expected 3, found 2"
+            "unsupported protocol version: expected 4, found 3"
         );
         assert!(matches!(
-            decode_server_preface(*b"SPNT\x03\x00\x00\x00\x00\x00"),
+            decode_server_preface(*b"SPNT\x04\x00\x00\x00\x00\x00"),
             Err(FrameError::ProtocolMismatch)
         ));
         assert!(matches!(
-            decode_server_preface(*b"SPNT\x03\x01\x00\x00\x00\x01"),
+            decode_server_preface(*b"SPNT\x04\x01\x00\x00\x00\x01"),
             Err(FrameError::ProtocolMismatch)
         ));
 
-        let big_settled = IpcResponse::replayed_ok(
-            "dispatched_unverified",
-            json!({
-                "work_key": "wk-big",
-                "attempt_ref": "att-big",
-                "revision": 1,
-                "disposition": "dispatched_unverified",
-                "acceptance_id": "receipt_fp:1234",
-                "receipt": { "blob": "X".repeat(20_000) }
-            }),
-        );
+        let big_settled = IpcResponse::ok(json!({
+            "work_key": "wk-big",
+            "attempt_ref": "att-big",
+            "revision": 1,
+            "disposition": "http_success_validated",
+            "execution_id": "ext-1234",
+            "execution_source": "route_lookup",
+            "replayed": true,
+            "receipt": { "blob": "X".repeat(20_000) }
+        }));
         let enc_mut = encode_reply_bounded(&big_settled, 4096);
         assert!(enc_mut.len() <= 4096);
+        let raw_mut: Value = serde_json::from_slice(&enc_mut).unwrap();
+        assert_eq!(raw_mut["contract_version"], json!(1));
+        assert!(raw_mut.get("ok").is_none());
+        assert!(raw_mut.get("status").is_none());
+        assert!(raw_mut.get("replayed").is_none());
         let dec_mut: IpcResponse = serde_json::from_slice(&enc_mut).unwrap();
         assert_eq!(dec_mut.exit_code, 0);
-        assert!(dec_mut.ok);
-        assert_eq!(dec_mut.replayed, Some(true));
         let md = dec_mut.data.unwrap();
         assert_eq!(md["work_key"], "wk-big");
+        assert_eq!(md["replayed"], true);
+        assert_eq!(md["execution_id"], "ext-1234");
         assert_eq!(md["receipt_omitted"], true);
         assert_eq!(md["omission_reason"], "ipc_reply_limit");
         assert!(md.get("receipt").is_none());
 
-        let big_read = IpcResponse::ok(
-            "ok",
-            json!({
-                "http_status": 200,
-                "body": { "blob": "Y".repeat(20_000) }
-            }),
-        );
+        let big_read = IpcResponse::ok(json!({
+            "http_status": 200,
+            "body": { "blob": "Y".repeat(20_000) }
+        }));
         let enc_read = encode_reply_bounded(&big_read, 4096);
         assert!(enc_read.len() <= 4096);
         let dec_read: IpcResponse = serde_json::from_slice(&enc_read).unwrap();
         assert_eq!(dec_read.exit_code, 3);
-        assert_eq!(dec_read.status, "response_too_large");
+        assert_eq!(dec_read.error_code(), Some("response_too_large"));
         assert_eq!(dec_read.next, NextAction::FixInput);
         assert_eq!(dec_read.data.unwrap()["http_status"], 200);
     }
@@ -1492,7 +1763,6 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(600));
 
         let big_inspect = IpcResponse::ok_with_next(
-            "ok",
             NextAction::Done,
             json!({
                 "work_key": "wk-insp-1",
@@ -1502,11 +1772,13 @@ mod tests {
                     "route": "create_issue",
                     "revision": 2,
                     "caller_uid": 501,
-                    "disposition": "accepted",
+                    "disposition": "execution_confirmed",
                     "next": "done",
+                    "next_cursor": "cur-ev-1",
+                    "has_more_evidence": true,
                     "attempts": [
                         { "attempt_ref": "att-a", "revision": 0, "state": "not_executed", "receipt": { "blob": "Z".repeat(20_000) } },
-                        { "attempt_ref": "att-b", "revision": 2, "state": "accepted", "acceptance_id": "acc-9", "receipt": { "id": 9 } }
+                        { "attempt_ref": "att-b", "revision": 2, "state": "execution_confirmed", "execution_id": "exec-9", "execution_source": "operator_attestation", "receipt": { "id": 9 } }
                     ]
                 }
             }),
@@ -1518,11 +1790,13 @@ mod tests {
         let d = dec.data.unwrap();
         assert_eq!(d["fields_omitted"], true);
         assert_eq!(d["work_key"], "wk-insp-1");
+        assert!(d.get("next_cursor").is_none());
+        assert!(d["work"].get("next_cursor").is_none());
         assert_eq!(d["work"]["work_key"], "wk-insp-1");
         assert_eq!(d["work"]["attempt_refs"], json!(["att-a", "att-b"]));
         assert_eq!(d["work"]["latest_attempt"]["attempt_ref"], "att-b");
-        assert_eq!(d["work"]["latest_attempt"]["state"], "accepted");
-        assert_eq!(d["work"]["latest_attempt"]["acceptance_id"], "acc-9");
+        assert_eq!(d["work"]["latest_attempt"]["state"], "execution_confirmed");
+        assert_eq!(d["work"]["latest_attempt"]["execution_id"], "exec-9");
         assert_eq!(d["work"]["latest_attempt"]["receipt_omitted"], true);
     }
 
@@ -1532,6 +1806,7 @@ mod tests {
             route: Some("create_issue".into()),
             since_unix: None,
             limit: Some(25),
+            cursor: None,
             scope: AgentListScope::Works,
         };
         let bytes = serde_json::to_vec(&ordinary).unwrap();
@@ -1548,37 +1823,65 @@ mod tests {
 
         assert!(
             decode_agent_request(
-                br#"{"op":"list","route":"create_issue","since_unix":null,"limit":25}"#
+                br#"{"op":"list","route":"create_issue","since_unix":null,"limit":25,"cursor":null}"#
             )
             .is_err()
         );
         assert!(
             decode_agent_request(
-                br#"{"op":"list","route":null,"since_unix":null,"limit":25,"unresolved":true}"#
+                br#"{"op":"list","route":null,"since_unix":null,"limit":25,"cursor":null,"unresolved":true}"#
             )
             .is_err()
         );
+        assert!(matches!(
+            decode_agent_request(br#"{"op":"withdraw","work_key":"wk-1","approval_ref":"apr-1"}"#)
+                .unwrap(),
+            AgentRequest::Withdraw { .. }
+        ));
 
         let admin_list = AdminRequest::List {
             route: Some("create_issue".into()),
             since_unix: Some(200),
             limit: Some(50),
-            scope: AdminListScope::UnresolvedWorks,
+            cursor: Some("cur1".into()),
+            scope: AdminListScope::NeedsAction,
         };
         let admin_bytes = serde_json::to_vec(&admin_list).unwrap();
         assert!(matches!(
             decode_admin_request(&admin_bytes).unwrap(),
             AdminRequest::List {
-                scope: AdminListScope::UnresolvedWorks,
+                scope: AdminListScope::NeedsAction,
                 since_unix: Some(200),
                 limit: Some(50),
                 ..
             }
         ));
         assert!(
-            decode_admin_request(br#"{"op":"list","route":null,"since_unix":null,"limit":20}"#)
-                .is_err()
+            decode_admin_request(
+                br#"{"op":"list","route":null,"since_unix":null,"limit":20,"cursor":null}"#
+            )
+            .is_err()
         );
+        assert!(
+            decode_admin_request(
+                br#"{"op":"resolve_accepted","attempt_ref":"a","reason":"r","acceptance_id":null,"confirm":true}"#
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            decode_admin_request(
+                br#"{"op":"resolve_executed","attempt_ref":"a","reason":"r","execution_id":"e1","confirm":true}"#
+            )
+            .unwrap(),
+            AdminRequest::ResolveExecuted { .. }
+        ));
+        assert!(matches!(
+            decode_admin_request(
+                br#"{"op":"resolve_close","attempt_ref":"a","reason":"r","confirm":true}"#
+            )
+            .unwrap(),
+            AdminRequest::ResolveClose { .. }
+        ));
     }
 
     #[test]
@@ -1641,7 +1944,7 @@ mod tests {
         ));
 
         let (mut server_s, mut client_s) = UnixStream::pair().unwrap();
-        let big_reply = IpcResponse::ok("ok", json!({ "blob": "B".repeat(6000) }));
+        let big_reply = IpcResponse::ok(json!({ "blob": "B".repeat(6000) }));
         let framed = encode_reply_framed_bounded(&big_reply, MAX_IPC_REPLY_BYTES);
         assert_eq!(&framed[0..4], &REPLY_MAGIC);
         let reply_sender = thread::spawn(move || {
@@ -1675,22 +1978,182 @@ mod tests {
             AdminRequest::InspectApproval { .. }
         ));
         assert!(matches!(
-            decode_admin_request(br#"{"op":"approve","approval_ref":"apr-1","confirm":true}"#)
-                .unwrap(),
-            AdminRequest::Approve { confirm: true, .. }
+            decode_admin_request(
+                br#"{"op":"approve","approval_ref":"apr-1","confirm":true,"wait_secs":0}"#
+            )
+            .unwrap(),
+            AdminRequest::Approve {
+                confirm: true,
+                wait_secs: 0,
+                ..
+            }
         ));
         assert!(matches!(
             decode_admin_request(br#"{"op":"deny","approval_ref":"apr-1","reason":"no"}"#).unwrap(),
             AdminRequest::Deny { .. }
         ));
 
-        let rich_reply = IpcResponse::ok(
-            "dispatched_unverified",
-            json!({ "receipt": { "float": 1.5, "sci": 1e300, "big": u64::MAX, "nested": { "a": [1, 2, 3] } } }),
-        );
+        let rich_reply = IpcResponse::ok(json!({
+            "receipt": { "float": 1.5, "sci": 1e300, "big": u64::MAX, "nested": { "a": [1, 2, 3] } }
+        }));
         let raw_rich = serde_json::to_vec(&rich_reply).unwrap();
         let val = decode_strict_object(&raw_rich, None).unwrap();
         let parsed_rich: IpcResponse = serde_json::from_value(val).unwrap();
         assert_eq!(parsed_rich.exit_code, 0);
+    }
+
+    #[test]
+    fn ipc_envelope_validation_wait_bounds_and_overflow_fallback() {
+        assert!(validate_ipc_response_envelope(&IpcResponse::ok(json!({"ok": true}))).is_ok());
+        assert!(
+            validate_ipc_response_envelope(&IpcResponse::deferred(
+                "paused",
+                NextAction::OperatorRequired,
+                None,
+                "paused",
+                None,
+            ))
+            .is_ok()
+        );
+        let clock_pend = IpcResponse::pending(
+            "clock_discontinuity_invalid_wall_clock",
+            10,
+            "wall clock stepped backward",
+            None,
+        );
+        assert_eq!(clock_pend.exit_code, 3);
+        assert_eq!(clock_pend.next, NextAction::OperatorRequired);
+        assert_eq!(clock_pend.retry_after, None);
+        assert!(validate_ipc_response_envelope(&clock_pend).is_ok());
+
+        let paused_def = IpcResponse::pending("paused", 5, "paused", None);
+        assert_eq!(paused_def.exit_code, 2);
+        assert_eq!(paused_def.next, NextAction::OperatorRequired);
+        assert_eq!(paused_def.retry_after, None);
+
+        let zero_retry = IpcResponse::pending("upstream_restricted", 0, "wait", None);
+        assert_eq!(zero_retry.exit_code, 2);
+        assert_eq!(zero_retry.next, NextAction::RetrySameRequest);
+        assert_eq!(zero_retry.retry_after, Some(1));
+        assert!(validate_ipc_response_envelope(&zero_retry).is_ok());
+
+        let paused_direct = IpcResponse::deferred(
+            "paused",
+            NextAction::RetrySameRequest,
+            Some(5),
+            "paused",
+            None,
+        );
+        assert_eq!(paused_direct.exit_code, 2);
+        assert_eq!(paused_direct.next, NextAction::OperatorRequired);
+        assert_eq!(paused_direct.retry_after, None);
+
+        let bad_exit0_ra = IpcResponse {
+            contract_version: CONTRACT_VERSION,
+            exit_code: 0,
+            next: NextAction::RetrySameRequest,
+            error: None,
+            retry_after: Some(0),
+            data: None,
+        };
+        assert!(validate_ipc_response_envelope(&bad_exit0_ra).is_err());
+
+        let tiny_retry = IpcResponse::pending(
+            "upstream_restricted",
+            7,
+            "temporarily restricted",
+            Some(json!({ "work_key": "wk-r", "blob": "R".repeat(4096) })),
+        );
+        let tiny_enc = encode_reply_bounded(&tiny_retry, 190);
+        let tiny_dec: IpcResponse = serde_json::from_slice(&tiny_enc).unwrap();
+        assert_eq!(tiny_dec.exit_code, 2);
+        assert_eq!(tiny_dec.next, NextAction::RetrySameRequest);
+        assert_eq!(tiny_dec.retry_after, Some(7));
+        assert!(validate_ipc_response_envelope(&tiny_dec).is_ok());
+
+        let bad_exit4 = IpcResponse {
+            contract_version: CONTRACT_VERSION,
+            exit_code: 4,
+            next: NextAction::RetrySameRequest,
+            error: Some(IpcError {
+                code: "outcome_unknown".into(),
+                message: "unknown".into(),
+            }),
+            retry_after: Some(5),
+            data: None,
+        };
+        assert!(validate_ipc_response_envelope(&bad_exit4).is_err());
+
+        let bad_exit2 = IpcResponse {
+            contract_version: CONTRACT_VERSION,
+            exit_code: 2,
+            next: NextAction::RetrySameRequest,
+            error: Some(IpcError {
+                code: "upstream_restricted".into(),
+                message: "wait".into(),
+            }),
+            retry_after: Some(0),
+            data: None,
+        };
+        assert!(validate_ipc_response_envelope(&bad_exit2).is_err());
+
+        assert!(
+            decode_agent_request(
+                br#"{"op":"call","route":"pay","work_key":"wk-1","params_json":"{}","wait_secs":121}"#
+            )
+            .is_err()
+        );
+        assert!(
+            decode_admin_request(
+                br#"{"op":"approve","approval_ref":"apr-1","confirm":true,"wait_secs":121}"#
+            )
+            .is_err()
+        );
+        assert!(
+            decode_admin_request(
+                br#"{"op":"resolve_replace","attempt_ref":"att-1","params_json":"{}","confirm":true,"wait_secs":121}"#
+            )
+            .is_err()
+        );
+
+        let big_list = IpcResponse::ok(json!({
+            "items": [{ "work_key": "wk-1", "blob": "X".repeat(20_000) }],
+            "has_more": true,
+            "next_cursor": "cur-skip-bad",
+            "authority": { "lifecycle_state": "running" }
+        }));
+        let list_enc = encode_reply_bounded(&big_list, 512);
+        let list_dec: IpcResponse = serde_json::from_slice(&list_enc).unwrap();
+        assert_eq!(list_dec.exit_code, 3);
+        assert_eq!(list_dec.error_code(), Some("response_too_large"));
+        assert!(list_dec.data.as_ref().unwrap().get("next_cursor").is_none());
+
+        let big_uncertain = IpcResponse::uncertain(
+            "outcome_unknown",
+            "uncertain",
+            Some(json!({
+                "work_key": "wk-u",
+                "attempt_ref": "att-u",
+                "next_cursor": "cur-never",
+                "blob": "Y".repeat(20_000)
+            })),
+        );
+        let unc_enc = encode_reply_bounded(&big_uncertain, 512);
+        let unc_dec: IpcResponse = serde_json::from_slice(&unc_enc).unwrap();
+        assert_eq!(unc_dec.exit_code, 4);
+        assert_eq!(unc_dec.next, NextAction::OperatorRequired);
+        assert_eq!(unc_dec.data.as_ref().unwrap()["work_key"], "wk-u");
+        assert!(unc_dec.data.as_ref().unwrap().get("next_cursor").is_none());
+
+        let intr = classify_connect_error(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "eintr"),
+            Path::new("/tmp/agent.sock"),
+        );
+        assert!(matches!(intr, ClientCallError::DaemonUnavailable(_)));
+        let eagain = classify_connect_error(
+            std::io::Error::new(std::io::ErrorKind::WouldBlock, "eagain"),
+            Path::new("/tmp/agent.sock"),
+        );
+        assert!(matches!(eagain, ClientCallError::DaemonUnavailable(_)));
     }
 }

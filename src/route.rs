@@ -8,9 +8,15 @@ use crate::json_strict::{
 use crate::os::openat_nofollow_rdonly_nonblock;
 use crate::policy_core::{
     ApprovalRequirementCore, AuthSchemeCore, AuthSelectionDecision, BodyEncodingCore,
-    BoundConfigCore, BoundInputCore, BoundScalarKindCore, check_body_bound_value_core,
-    evaluate_approval_requirement_core, is_template_terminator_byte, is_valid_template_value_bytes,
-    plan_mutation_entity, select_auth_transport, validate_body_bound_config_core,
+    BoundConfigCore, BoundInputCore, BoundScalarKindCore, SumUnitModeCore,
+    check_body_bound_value_core, evaluate_approval_requirement_core, is_template_terminator_byte,
+    is_valid_template_value_bytes, plan_mutation_entity, select_auth_transport,
+    validate_body_bound_config_core, validate_sum_unit_config_core,
+};
+use crate::selector::{
+    CompiledObjectTree, CompiledPointer, CompiledRefusalContract, check_form_param_collisions,
+    check_structured_param_collisions, is_credential_shaped_header_name,
+    parse_structured_param_name, validate_path_placeholder_name,
 };
 use crate::traffic::TrafficProfile;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -348,9 +354,30 @@ pub struct AdmissionsAllowanceConfig {
 #[serde(deny_unknown_fields)]
 pub struct SumAllowanceConfig {
     pub field: String,
-    pub unit_field: String,
-    pub unit_value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implicit_unit: Option<String>,
     pub limit: i64,
+}
+
+impl SumAllowanceConfig {
+    pub fn effective_unit_value(&self) -> &str {
+        self.implicit_unit
+            .as_deref()
+            .or(self.unit_value.as_deref())
+            .unwrap_or("")
+    }
+
+    pub fn unit_mode_str(&self) -> &'static str {
+        if self.implicit_unit.is_some() {
+            SumUnitModeCore::Implicit.as_str()
+        } else {
+            SumUnitModeCore::BodyField.as_str()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -611,10 +638,25 @@ pub struct PositiveLookupConfig {
     pub query: BTreeMap<String, String>,
     pub correlation_header: String,
     pub match_attempt_ref_pointer: String,
-    pub acceptance_id_pointer: String,
+    pub execution_id_pointer: String,
     pub receipt_pointer: Option<String>,
     #[serde(default = "default_max_lookups")]
     pub max_lookups: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteRefusalConfig {
+    pub statuses: Vec<u16>,
+    #[serde(default)]
+    pub assert_json: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MutationResponseOutcome {
+    Success(Option<(u64, String)>),
+    Refused,
+    Uncertain(String),
 }
 
 impl PositiveLookupConfig {
@@ -680,6 +722,8 @@ pub struct RouteConfig {
     #[serde(default)]
     pub assert_json: BTreeMap<String, toml::Value>,
     pub receipt_pointer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<RouteRefusalConfig>,
     pub idempotency_key_header: Option<String>,
     pub lookup: Option<PositiveLookupConfig>,
     pub work_key_template: Option<String>,
@@ -875,11 +919,11 @@ impl TargetConfig {
                     "target.identity_path requires target.identity_pointer",
                 ));
             };
-            if !ptr.starts_with('/') {
+            if CompiledPointer::compile(ptr).is_err() {
                 return Err(ConfigError::new(
                     "target.identity_pointer",
                     "invalid_identity_pointer",
-                    format!("target.identity_pointer must start with '/': {ptr}"),
+                    format!("target.identity_pointer must be a valid RFC 6901 pointer: {ptr}"),
                 ));
             }
         } else if self.target.identity_pointer.is_some() {
@@ -902,19 +946,26 @@ impl TargetConfig {
         }
         let lim = &self.target.limits;
         if lim.max_attempts_per_work == 0
+            || lim.max_attempts_per_work > 1_000
             || lim.max_revisions_per_work == 0
+            || lim.max_revisions_per_work > 100
             || lim.max_local_aborts_per_revision == 0
+            || lim.max_local_aborts_per_revision > 100
             || lim.max_unresolved_attempts == 0
+            || lim.max_unresolved_attempts > 100_000
             || lim.max_work_keys == 0
             || lim.max_connections == 0
+            || lim.max_connections > 1_024
             || lim.max_frame_bytes < 4096
             || lim.max_frame_bytes > crate::ipc::MAX_IPC_REQUEST_BYTES
+            || lim.min_spacing_ms > 60_000
             || lim.request_timeout_ms == 0
+            || lim.request_timeout_ms > 120_000
         {
             return Err(ConfigError::new(
                 "target.limits",
                 "invalid_limits",
-                "target.limits values must be positive (max_frame_bytes in 4096..=1048576)",
+                "target.limits values out of bounds (max_unresolved_attempts 1..=100000, max_attempts_per_work 1..=1000, max_revisions_per_work 1..=100, max_local_aborts_per_revision 1..=100, max_connections 1..=1024, max_frame_bytes 4096..=1048576, min_spacing_ms 0..=60000, request_timeout_ms 1..=120000)",
             ));
         }
         if let Some(grace) = lim.shutdown_grace_ms
@@ -958,16 +1009,35 @@ impl TargetConfig {
         self.routes.values().any(|r| r.kind == RouteKind::Mutation)
     }
 
-    pub fn sum_domain_tuple(&self) -> Option<(&str, &str, &str)> {
+    pub fn static_header_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for name in self.target.headers.keys() {
+            if is_credential_shaped_header_name(name) {
+                out.push(format!(
+                    "static header '{name}' in [target.headers] looks credential-shaped; move secrets to [target.auth] credential_file or systemd_credential"
+                ));
+            }
+        }
+        out
+    }
+
+    pub fn sum_domain_spec(&self) -> Option<crate::storage::SumDomainSpec<'_>> {
         self.allowance
             .as_ref()
             .and_then(|a| a.sum.as_ref())
-            .map(|s| {
-                (
-                    s.field.as_str(),
-                    s.unit_field.as_str(),
-                    s.unit_value.as_str(),
-                )
+            .and_then(|s| {
+                if let Some(ref imp) = s.implicit_unit {
+                    Some(crate::storage::SumDomainSpec::Implicit {
+                        field: s.field.as_str(),
+                        unit_value: imp.as_str(),
+                    })
+                } else {
+                    Some(crate::storage::SumDomainSpec::BodyField {
+                        field: s.field.as_str(),
+                        unit_field: s.unit_field.as_deref()?,
+                        unit_value: s.unit_value.as_deref()?,
+                    })
+                }
             })
     }
 
@@ -989,11 +1059,14 @@ impl TargetConfig {
         let Some(sum) = self.allowance.as_ref().and_then(|a| a.sum.as_ref()) else {
             return 0;
         };
+        let Ok(field_ptr) = CompiledPointer::compile_request_selector(&sum.field) else {
+            return 0;
+        };
         self.routes
             .values()
             .filter(|r| r.kind == RouteKind::Mutation)
             .filter_map(|r| {
-                let bound = r.body_bounds.get(&sum.field)?;
+                let (_, bound) = r.find_body_bound_by_canonical(field_ptr.canonical())?;
                 let mut lo = bound.min_int?;
                 if let Some(ref allowed) = bound.enum_values {
                     let enum_min = allowed
@@ -1024,23 +1097,30 @@ impl TargetConfig {
         let Some(sum) = self.allowance.as_ref().and_then(|a| a.sum.as_ref()) else {
             return Ok(0);
         };
-        let Some(Value::Object(map)) = resolved.body.as_ref() else {
+        let Some(body_val) = resolved.body.as_ref() else {
             return Err(ResolveError::BodyBoundViolation(format!(
                 "missing request body for [allowance.sum] field '{}'",
                 sum.field
             )));
         };
-        let unit_ok = map
-            .get(&sum.unit_field)
-            .and_then(Value::as_str)
-            .is_some_and(|u| u == sum.unit_value);
-        if !unit_ok {
-            return Err(ResolveError::BodyBoundViolation(format!(
-                "body field '{}' must equal '{}'",
-                sum.unit_field, sum.unit_value
-            )));
+        if let (Some(uf), Some(uv)) = (sum.unit_field.as_deref(), sum.unit_value.as_deref()) {
+            let unit_ptr = CompiledPointer::compile_request_selector(uf).map_err(|e| {
+                ResolveError::InvalidRequest(format!("invalid unit_field selector: {e}"))
+            })?;
+            let unit_ok = unit_ptr
+                .select_object_only(body_val)
+                .and_then(Value::as_str)
+                .is_some_and(|u| u == uv);
+            if !unit_ok {
+                return Err(ResolveError::BodyBoundViolation(format!(
+                    "body field '{uf}' must equal '{uv}'"
+                )));
+            }
         }
-        let Some(val) = map.get(&sum.field) else {
+        let field_ptr = CompiledPointer::compile_request_selector(&sum.field).map_err(|e| {
+            ResolveError::InvalidRequest(format!("invalid sum field selector: {e}"))
+        })?;
+        let Some(val) = field_ptr.select_object_only(body_val) else {
             return Err(ResolveError::BodyBoundViolation(format!(
                 "missing required [allowance.sum] field '{}'",
                 sum.field
@@ -1083,21 +1163,64 @@ impl TargetConfig {
                     "allowance.sum.field must be non-empty",
                 ));
             }
-            if sum.unit_field.trim().is_empty()
-                || sum.unit_field.bytes().any(|b| b < 0x20 || b == 0x7f)
-                || sum.unit_field == sum.field
-            {
-                return Err(ConfigError::new(
-                    "allowance.sum.unit_field",
-                    "invalid_sum_unit_field",
-                    "allowance.sum.unit_field must be non-empty and distinct from allowance.sum.field",
-                ));
-            }
-            if sum.unit_value.is_empty() || sum.unit_value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            let field_ptr = CompiledPointer::compile_request_selector(&sum.field).map_err(|e| {
+                ConfigError::new(
+                    "allowance.sum.field",
+                    "invalid_sum_field",
+                    format!("allowance.sum.field invalid selector '{}': {e}", sum.field),
+                )
+            })?;
+            let unit_ptr = match sum.unit_field.as_deref() {
+                Some(uf) => {
+                    if uf.trim().is_empty() || uf.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err(ConfigError::new(
+                            "allowance.sum.unit_field",
+                            "invalid_sum_unit_field",
+                            "allowance.sum.unit_field must be non-empty",
+                        ));
+                    }
+                    Some(CompiledPointer::compile_request_selector(uf).map_err(|e| {
+                        ConfigError::new(
+                            "allowance.sum.unit_field",
+                            "invalid_sum_unit_field",
+                            format!("allowance.sum.unit_field invalid selector '{uf}': {e}"),
+                        )
+                    })?)
+                }
+                None => None,
+            };
+            let eq_field = unit_ptr
+                .as_ref()
+                .is_some_and(|up| up.canonical() == field_ptr.canonical());
+            let unit_mode = validate_sum_unit_config_core(
+                sum.unit_field.is_some(),
+                sum.unit_value.is_some(),
+                sum.implicit_unit.is_some(),
+                eq_field,
+            )
+            .map_err(|reason| {
+                if eq_field {
+                    ConfigError::new(
+                        "allowance.sum.unit_field",
+                        "invalid_sum_unit_field",
+                        "allowance.sum.unit_field must be distinct from allowance.sum.field",
+                    )
+                } else {
+                    ConfigError::new(
+                        "allowance.sum",
+                        "invalid_sum_unit_mode",
+                        format!(
+                            "allowance.sum must specify either (unit_field + unit_value) or implicit_unit ({reason})"
+                        ),
+                    )
+                }
+            })?;
+            let unit_val = sum.effective_unit_value();
+            if unit_val.is_empty() || unit_val.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 return Err(ConfigError::new(
                     "allowance.sum.unit_value",
                     "invalid_sum_unit_value",
-                    "allowance.sum.unit_value must be non-empty",
+                    "allowance.sum unit value must be non-empty without control characters",
                 ));
             }
             if sum.limit < 0 {
@@ -1107,67 +1230,89 @@ impl TargetConfig {
                     "allowance.sum.limit must be in 0..=i64::MAX",
                 ));
             }
-        }
-        if !self.has_mutation_routes() {
-            if !allow_retired_allowance {
-                return Err(ConfigError::new(
-                    "allowance",
-                    "allowance_without_mutations",
-                    "[allowance] requires at least one mutation route on a fresh target",
-                ));
+            if self.has_mutation_routes() {
+                for (rname, route) in &self.routes {
+                    if route.kind != RouteKind::Mutation {
+                        continue;
+                    }
+                    if route.effective_body_encoding() == BodyEncoding::None {
+                        return Err(ConfigError::new(
+                            format!("routes.{rname}.body_encoding"),
+                            "sum_allowance_requires_body",
+                            format!(
+                                "route '{rname}': [allowance.sum] forbids body_encoding = \"none\" mutation routes"
+                            ),
+                        ));
+                    }
+                    if route.effective_body_encoding() == BodyEncoding::FormUrlencoded
+                        && (field_ptr.is_nested()
+                            || unit_ptr.as_ref().is_some_and(|up| up.is_nested()))
+                    {
+                        return Err(ConfigError::new(
+                            format!("routes.{rname}.body_encoding"),
+                            "nested_selector_forbidden_on_form",
+                            format!(
+                                "route '{rname}': nested [allowance.sum] selectors are forbidden on form_urlencoded routes"
+                            ),
+                        ));
+                    }
+                    let field_root = field_ptr.root_key();
+                    let field_ok = route.body_allowed().iter().any(|k| k == field_root)
+                        && route.body_required().iter().any(|k| k == field_root)
+                        && route
+                            .find_body_bound_by_canonical(field_ptr.canonical())
+                            .is_some_and(|(_, b)| {
+                                b.scalar_kind() == Some(BoundScalarKindCore::Integer)
+                                    && b.min_int.is_some_and(|lo| lo >= 0)
+                                    && b.max_int.is_some()
+                            });
+                    if !field_ok {
+                        return Err(ConfigError::new(
+                            format!("routes.{rname}.body_bounds.{}", sum.field),
+                            "sum_allowance_field_bound_required",
+                            format!(
+                                "route '{rname}': [allowance.sum] requires '{}' root in body_allowed & body_required and selector in body_bounds with min_int >= 0 and finite max_int",
+                                sum.field
+                            ),
+                        ));
+                    }
+                    if unit_mode == SumUnitModeCore::BodyField
+                        && let (Some(up), Some(uv)) = (unit_ptr.as_ref(), sum.unit_value.as_deref())
+                    {
+                        let uroot = up.root_key();
+                        let unit_ok = route.body_allowed().iter().any(|k| k == uroot)
+                            && route.body_required().iter().any(|k| k == uroot)
+                            && route
+                                .find_body_bound_by_canonical(up.canonical())
+                                .is_some_and(|(_, b)| {
+                                    b.enum_values.as_ref().is_some_and(|vals| {
+                                        vals.len() == 1
+                                            && vals[0] == BoundScalar::String(uv.to_owned())
+                                    })
+                                });
+                        if !unit_ok {
+                            return Err(ConfigError::new(
+                                format!(
+                                    "routes.{rname}.body_bounds.{}",
+                                    sum.unit_field.as_deref().unwrap_or("")
+                                ),
+                                "sum_allowance_unit_bound_required",
+                                format!(
+                                    "route '{rname}': [allowance.sum] requires '{}' root in body_allowed & body_required and selector in body_bounds with singleton string enum [\"{uv}\"]",
+                                    sum.unit_field.as_deref().unwrap_or("")
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
-            return Ok(());
         }
-        if let Some(ref sum) = allowance.sum {
-            for (rname, route) in &self.routes {
-                if route.kind != RouteKind::Mutation {
-                    continue;
-                }
-                if route.effective_body_encoding() == BodyEncoding::None {
-                    return Err(ConfigError::new(
-                        format!("routes.{rname}.body_encoding"),
-                        "sum_allowance_requires_body",
-                        format!(
-                            "route '{rname}': [allowance.sum] forbids body_encoding = \"none\" mutation routes"
-                        ),
-                    ));
-                }
-                let field_ok = route.body_allowed().iter().any(|k| k == &sum.field)
-                    && route.body_required().iter().any(|k| k == &sum.field)
-                    && route.body_bounds.get(&sum.field).is_some_and(|b| {
-                        b.scalar_kind() == Some(BoundScalarKindCore::Integer)
-                            && b.min_int.is_some_and(|lo| lo >= 0)
-                            && b.max_int.is_some()
-                    });
-                if !field_ok {
-                    return Err(ConfigError::new(
-                        format!("routes.{rname}.body_bounds.{}", sum.field),
-                        "sum_allowance_field_bound_required",
-                        format!(
-                            "route '{rname}': [allowance.sum] requires '{}' in body_allowed, body_required, and body_bounds with min_int >= 0 and finite max_int",
-                            sum.field
-                        ),
-                    ));
-                }
-                let unit_ok = route.body_allowed().iter().any(|k| k == &sum.unit_field)
-                    && route.body_required().iter().any(|k| k == &sum.unit_field)
-                    && route.body_bounds.get(&sum.unit_field).is_some_and(|b| {
-                        b.enum_values.as_ref().is_some_and(|vals| {
-                            vals.len() == 1
-                                && vals[0] == BoundScalar::String(sum.unit_value.clone())
-                        })
-                    });
-                if !unit_ok {
-                    return Err(ConfigError::new(
-                        format!("routes.{rname}.body_bounds.{}", sum.unit_field),
-                        "sum_allowance_unit_bound_required",
-                        format!(
-                            "route '{rname}': [allowance.sum] requires '{}' in body_allowed, body_required, and body_bounds with singleton string enum [\"{}\"]",
-                            sum.unit_field, sum.unit_value
-                        ),
-                    ));
-                }
-            }
+        if !self.has_mutation_routes() && !allow_retired_allowance {
+            return Err(ConfigError::new(
+                "allowance",
+                "allowance_without_mutations",
+                "[allowance] requires at least one mutation route on a fresh target",
+            ));
         }
         Ok(())
     }
@@ -1236,6 +1381,12 @@ impl TargetConfig {
         }
 
         #[derive(Serialize)]
+        struct PolicyRefusal<'a> {
+            statuses: &'a [u16],
+            assert_json: BTreeMap<&'a str, Value>,
+        }
+
+        #[derive(Serialize)]
         struct PolicyRoute<'a> {
             kind: RouteKind,
             safe_read: bool,
@@ -1254,6 +1405,7 @@ impl TargetConfig {
             response: ResponseKind,
             assert_json: BTreeMap<&'a str, Value>,
             receipt_pointer: Option<&'a str>,
+            refusal: Option<PolicyRefusal<'a>>,
             idempotency_key_header: Option<&'a str>,
             lookup: Option<&'a PositiveLookupConfig>,
             work_key_template: Option<&'a str>,
@@ -1263,7 +1415,8 @@ impl TargetConfig {
         #[derive(Serialize)]
         struct PolicyAllowanceSum<'a> {
             field: &'a str,
-            unit_field: &'a str,
+            unit_mode: &'static str,
+            unit_field: Option<&'a str>,
             unit_value: &'a str,
         }
 
@@ -1296,6 +1449,19 @@ impl TargetConfig {
             for (ptr, expected) in &route.assert_json {
                 assert_json.insert(ptr.as_str(), toml_value_to_json(expected)?);
             }
+            let refusal = match &route.refusal {
+                Some(r) => {
+                    let mut r_assert = BTreeMap::new();
+                    for (ptr, expected) in &r.assert_json {
+                        r_assert.insert(ptr.as_str(), toml_value_to_json(expected)?);
+                    }
+                    Some(PolicyRefusal {
+                        statuses: &r.statuses,
+                        assert_json: r_assert,
+                    })
+                }
+                None => None,
+            };
             routes.insert(
                 name.as_str(),
                 PolicyRoute {
@@ -1316,6 +1482,7 @@ impl TargetConfig {
                     response: route.response,
                     assert_json,
                     receipt_pointer: route.receipt_pointer.as_deref(),
+                    refusal,
                     idempotency_key_header: route.idempotency_key_header.as_deref(),
                     lookup: route.lookup.as_ref(),
                     work_key_template: route.work_key_template.as_deref(),
@@ -1345,8 +1512,9 @@ impl TargetConfig {
                 .and_then(|a| a.sum.as_ref())
                 .map(|s| PolicyAllowanceSum {
                     field: s.field.as_str(),
-                    unit_field: s.unit_field.as_str(),
-                    unit_value: s.unit_value.as_str(),
+                    unit_mode: s.unit_mode_str(),
+                    unit_field: s.unit_field.as_deref(),
+                    unit_value: s.effective_unit_value(),
                 }),
         };
         let value =
@@ -1357,6 +1525,14 @@ impl TargetConfig {
             canonical.as_bytes(),
         ]))
     }
+}
+
+#[derive(Default)]
+pub struct PrecompiledRouteSelectors<'a> {
+    pub static_body: Option<&'a Map<String, Value>>,
+    pub body_allowed: Option<&'a HashSet<String>>,
+    pub object_tree: Option<&'a CompiledObjectTree>,
+    pub bound_pointers: Option<&'a [(String, CompiledPointer, BodyBound)]>,
 }
 
 impl RouteConfig {
@@ -1374,6 +1550,72 @@ impl RouteConfig {
 
     pub fn body_allowed(&self) -> &[String] {
         self.body_allowed.as_deref().unwrap_or(&[])
+    }
+
+    pub fn find_body_bound_by_canonical<'a>(
+        &'a self,
+        canonical_ptr: &str,
+    ) -> Option<(&'a str, &'a BodyBound)> {
+        for (k, v) in &self.body_bounds {
+            if let Ok(p) = CompiledPointer::compile_request_selector(k)
+                && p.canonical() == canonical_ptr
+            {
+                return Some((k.as_str(), v));
+            }
+        }
+        None
+    }
+
+    pub fn compile_object_tree(&self) -> Result<CompiledObjectTree, String> {
+        let allowed_set: BTreeSet<String> = self.body_allowed().iter().cloned().collect();
+        let req_set: BTreeSet<&str> = self.body_required().iter().map(String::as_str).collect();
+        let static_roots: BTreeSet<String> = self
+            .static_body
+            .as_ref()
+            .map(|sb| sb.keys().cloned().collect())
+            .unwrap_or_default();
+        let approval_canon = self
+            .approval
+            .as_ref()
+            .and_then(|a| a.above.as_ref())
+            .and_then(|ab| CompiledPointer::compile_request_selector(&ab.field).ok())
+            .map(|p| p.canonical().to_owned());
+        let mut template_canons: BTreeSet<String> = BTreeSet::new();
+        if let Ok(Some(parts)) = self.compile_work_key_template() {
+            for p in parts {
+                if let TemplatePart::Placeholder { name, .. } = p
+                    && let Ok(ptr) = CompiledPointer::compile_request_selector(&name)
+                {
+                    template_canons.insert(ptr.canonical().to_owned());
+                }
+            }
+        }
+        let is_form = self.effective_body_encoding() == BodyEncoding::FormUrlencoded;
+
+        let mut entries: Vec<(&str, bool, bool)> = Vec::with_capacity(self.body_bounds.len());
+        for raw_key in self.body_bounds.keys() {
+            let ptr = CompiledPointer::compile_request_selector(raw_key)
+                .map_err(|e| format!("invalid body_bounds selector '{raw_key}': {e}"))?;
+            let required = req_set.contains(raw_key.as_str())
+                || req_set.contains(ptr.canonical())
+                || (!ptr.is_nested() && req_set.contains(ptr.root_key()))
+                || approval_canon.as_deref() == Some(ptr.canonical())
+                || template_canons.contains(ptr.canonical());
+            entries.push((raw_key.as_str(), required, true));
+        }
+        CompiledObjectTree::compile(entries, &allowed_set, &static_roots, is_form)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn compile_refusal_contract(&self) -> Result<Option<CompiledRefusalContract>, String> {
+        let Some(ref r) = self.refusal else {
+            return Ok(None);
+        };
+        let mut json_assertions = BTreeMap::new();
+        for (ptr, val) in &r.assert_json {
+            json_assertions.insert(ptr.clone(), toml_value_to_json(val)?);
+        }
+        CompiledRefusalContract::compile(&r.statuses, &json_assertions).map(Some)
     }
 
     pub fn validate_structured(
@@ -1444,6 +1686,13 @@ impl RouteConfig {
                         "read routes cannot configure approval".into(),
                     ));
                 }
+                if self.refusal.is_some() {
+                    return Err(route_err(
+                        "refusal",
+                        "refusal_on_read",
+                        "read routes cannot configure refusal".into(),
+                    ));
+                }
             }
             RouteKind::Mutation => {
                 if self.safe_read {
@@ -1490,9 +1739,11 @@ impl RouteConfig {
             ));
         }
 
+        let mut parsed_query_names = Vec::new();
         for (qname, qrule) in &self.query_params {
-            validate_query_name("query_params", qname)
+            let parsed = parse_structured_param_name(qname)
                 .map_err(|m| route_err("query_params", "invalid_query_param", m))?;
+            parsed_query_names.push(parsed);
             if query_auth_name.is_some_and(|qa| qname.eq_ignore_ascii_case(qa)) {
                 return Err(route_err(
                     "query_params",
@@ -1532,8 +1783,9 @@ impl RouteConfig {
             }
         }
         for (qname, qval) in &self.static_query {
-            validate_query_name("static_query", qname)
+            let parsed = parse_structured_param_name(qname)
                 .map_err(|m| route_err("static_query", "invalid_static_query", m))?;
+            parsed_query_names.push(parsed);
             if query_auth_name.is_some_and(|qa| qname.eq_ignore_ascii_case(qa)) {
                 return Err(route_err(
                     "static_query",
@@ -1549,6 +1801,8 @@ impl RouteConfig {
                 ));
             }
         }
+        check_structured_param_collisions(&parsed_query_names, query_auth_name)
+            .map_err(|m| route_err("query_params", "query_param_collision", m))?;
         let mut query_req_seen = BTreeSet::new();
         for req in &self.query_required {
             if !query_req_seen.insert(req.as_str()) {
@@ -1662,21 +1916,42 @@ impl RouteConfig {
 
         for (bkey, bound) in &self.body_bounds {
             let bpath = format!("{route_field}.body_bounds.{bkey}");
-            if !allowed_set.contains(bkey.as_str())
+            let ptr = CompiledPointer::compile_request_selector(bkey).map_err(|e| {
+                ConfigError::new(
+                    &bpath,
+                    "invalid_json_pointer",
+                    format!("route '{name}': invalid body_bounds selector '{bkey}': {e}"),
+                )
+            })?;
+            if effective_encoding == BodyEncoding::FormUrlencoded && ptr.is_nested() {
+                return Err(ConfigError::new(
+                    &bpath,
+                    "nested_selector_forbidden_on_form",
+                    format!(
+                        "route '{name}': nested selector '{bkey}' is forbidden on form_urlencoded routes"
+                    ),
+                ));
+            }
+            let root = ptr.root_key();
+            if !allowed_set.contains(root)
                 || self
                     .static_body
                     .as_ref()
-                    .is_some_and(|sb| sb.contains_key(bkey))
+                    .is_some_and(|sb| sb.contains_key(root))
             {
                 return Err(ConfigError::new(
                     bpath,
                     "body_bound_field_not_allowed",
                     format!(
-                        "route '{name}': body_bounds field '{bkey}' must appear in body_allowed and not static_body"
+                        "route '{name}': body_bounds selector '{bkey}' root '{root}' must appear in body_allowed and not static_body"
                     ),
                 ));
             }
             bound.validate_static(&bpath)?;
+        }
+        if effective_encoding != BodyEncoding::None && !self.body_bounds.is_empty() {
+            self.compile_object_tree()
+                .map_err(|m| route_err("body_bounds", "invalid_selector_tree", m))?;
         }
 
         if let Some(ref tpl) = self.work_key_template {
@@ -1700,24 +1975,58 @@ impl RouteConfig {
                             .into(),
                     ));
                 }
-                let bound_ok = allowed_set.contains(above.field.as_str())
-                    && body_req_seen.contains(above.field.as_str())
-                    && self.body_bounds.get(&above.field).is_some_and(|b| {
-                        b.scalar_kind() == Some(BoundScalarKindCore::Integer)
-                            && b.min_int.is_some_and(|lo| lo <= above.value)
-                            && b.max_int.is_some_and(|hi| above.value < hi)
-                    });
+                let above_ptr =
+                    CompiledPointer::compile_request_selector(&above.field).map_err(|e| {
+                        route_err(
+                            "approval.above.field",
+                            "invalid_approval_threshold",
+                            format!(
+                                "invalid approval.above.field selector '{}': {e}",
+                                above.field
+                            ),
+                        )
+                    })?;
+                if effective_encoding == BodyEncoding::FormUrlencoded && above_ptr.is_nested() {
+                    return Err(route_err(
+                        "approval.above.field",
+                        "nested_selector_forbidden_on_form",
+                        "nested approval.above.field is forbidden on form_urlencoded routes".into(),
+                    ));
+                }
+                let above_root = above_ptr.root_key();
+                let bound_ok = allowed_set.contains(above_root)
+                    && body_req_seen.contains(above_root)
+                    && self
+                        .find_body_bound_by_canonical(above_ptr.canonical())
+                        .is_some_and(|(_, b)| {
+                            b.scalar_kind() == Some(BoundScalarKindCore::Integer)
+                                && b.min_int.is_some_and(|lo| lo <= above.value)
+                                && b.max_int.is_some_and(|hi| above.value < hi)
+                        });
                 if !bound_ok {
                     return Err(route_err(
                         "approval.above",
                         "invalid_approval_threshold",
                         format!(
-                            "approval.above field '{}' must be a body_required integer field in body_bounds with min_int <= value < max_int",
+                            "approval.above field '{}' must be a body_required integer selector in body_bounds with min_int <= value < max_int",
                             above.field
                         ),
                     ));
                 }
             }
+        }
+
+        if let Some(ref r) = self.refusal {
+            if self.response != ResponseKind::Json {
+                return Err(route_err(
+                    "refusal",
+                    "refusal_requires_json_response",
+                    "routes declaring [refusal] must use response = \"json\"".into(),
+                ));
+            }
+            let _ = r;
+            self.compile_refusal_contract()
+                .map_err(|m| route_err("refusal", "invalid_refusal_contract", m))?;
         }
 
         if self.success_statuses.is_empty()
@@ -1752,20 +2061,20 @@ impl RouteConfig {
             ));
         }
         if let Some(r) = &self.receipt_pointer
-            && !r.starts_with('/')
+            && CompiledPointer::compile(r).is_err()
         {
             return Err(route_err(
                 "receipt_pointer",
                 "invalid_json_pointer",
-                format!("receipt_pointer must be a JSON pointer starting with '/': {r}"),
+                format!("receipt_pointer must be a valid RFC 6901 pointer: {r}"),
             ));
         }
         for ptr in self.assert_json.keys() {
-            if !ptr.starts_with('/') {
+            if CompiledPointer::compile(ptr).is_err() {
                 return Err(route_err(
                     "assert_json",
                     "invalid_json_pointer",
-                    format!("assert_json key must start with '/': {ptr}"),
+                    format!("assert_json key must be a valid RFC 6901 pointer: {ptr}"),
                 ));
             }
         }
@@ -1790,9 +2099,11 @@ impl RouteConfig {
                     "lookup.path may only contain the {attempt_ref} placeholder".into(),
                 ));
             }
+            let mut lk_parsed_names = Vec::new();
             for (qname, qval) in &lk.query {
-                validate_query_name("lookup.query", qname)
+                let parsed = parse_structured_param_name(qname)
                     .map_err(|m| route_err("lookup.query", "invalid_lookup_query", m))?;
+                lk_parsed_names.push(parsed);
                 if query_auth_name.is_some_and(|qa| qname.eq_ignore_ascii_case(qa)) {
                     return Err(route_err(
                         "lookup.query",
@@ -1821,6 +2132,8 @@ impl RouteConfig {
                     }
                 }
             }
+            check_structured_param_collisions(&lk_parsed_names, query_auth_name)
+                .map_err(|m| route_err("lookup.query", "query_param_collision", m))?;
             validate_custom_header_name(
                 "lookup.correlation_header",
                 &lk.correlation_header,
@@ -1837,22 +2150,22 @@ impl RouteConfig {
                     "lookup.correlation_header must be distinct from idempotency_key_header".into(),
                 ));
             }
-            if !lk.match_attempt_ref_pointer.starts_with('/')
-                || !lk.acceptance_id_pointer.starts_with('/')
+            if CompiledPointer::compile(&lk.match_attempt_ref_pointer).is_err()
+                || CompiledPointer::compile(&lk.execution_id_pointer).is_err()
             {
                 return Err(route_err(
                     "lookup",
                     "invalid_json_pointer",
-                    "lookup JSON pointers must start with '/'".into(),
+                    "lookup JSON pointers must be valid RFC 6901 pointers".into(),
                 ));
             }
             if let Some(rptr) = &lk.receipt_pointer
-                && !rptr.starts_with('/')
+                && CompiledPointer::compile(rptr).is_err()
             {
                 return Err(route_err(
                     "lookup.receipt_pointer",
                     "invalid_json_pointer",
-                    "lookup.receipt_pointer must start with '/'".into(),
+                    "lookup.receipt_pointer must be a valid RFC 6901 pointer".into(),
                 ));
             }
             if lk.max_lookups == 0 || lk.max_lookups > 10 {
@@ -1906,12 +2219,12 @@ impl RouteConfig {
         let field = format!("routes.{route_name}.work_key_template");
         let parts = parse_work_key_template_parts(&field, tpl)?;
         let mut seen = BTreeSet::new();
-        let mut max_bytes: usize = 0;
+        let mut min_bytes: usize = 0;
 
         for part in &parts {
             match part {
                 TemplatePart::Literal(lit) => {
-                    max_bytes = max_bytes.saturating_add(lit.len());
+                    min_bytes = min_bytes.saturating_add(lit.len());
                 }
                 TemplatePart::Placeholder { name, terminator } => {
                     if !seen.insert(name.as_str()) {
@@ -1924,22 +2237,34 @@ impl RouteConfig {
                         ));
                     }
                     let in_path = self.path_params.get(name);
+                    let in_query_any = self.query_params.contains_key(name);
                     let in_query = self
                         .query_required
                         .iter()
                         .any(|q| q == name)
                         .then(|| self.query_params.get(name))
                         .flatten();
-                    let in_body = self
-                        .body_required()
-                        .iter()
-                        .any(|b| b == name)
-                        .then(|| self.body_bounds.get(name))
-                        .flatten();
+                    let body_ptr = CompiledPointer::compile_request_selector(name).ok();
+                    let in_body_any = body_ptr
+                        .as_ref()
+                        .is_some_and(|bp| self.body_allowed().iter().any(|b| b == bp.root_key()));
+                    let in_body = body_ptr.as_ref().and_then(|bp| {
+                        self.body_required()
+                            .iter()
+                            .any(|b| b == bp.root_key())
+                            .then(|| {
+                                self.find_body_bound_by_canonical(bp.canonical())
+                                    .map(|(_, b)| b)
+                            })
+                            .flatten()
+                    });
+                    let any_hits = usize::from(in_path.is_some())
+                        + usize::from(in_query_any)
+                        + usize::from(in_body_any);
                     let hits = usize::from(in_path.is_some())
                         + usize::from(in_query.is_some())
                         + usize::from(in_body.is_some());
-                    if hits > 1 {
+                    if any_hits > 1 || hits > 1 {
                         return Err(ConfigError::new(
                             &field,
                             "ambiguous_placeholder",
@@ -1949,25 +2274,26 @@ impl RouteConfig {
                         ));
                     }
                     if hits == 0 {
+                        let root_name = body_ptr.as_ref().map(|p| p.root_key()).unwrap_or(name);
                         let (reason, detail) = if self.static_query.contains_key(name)
                             || self
                                 .static_body
                                 .as_ref()
-                                .is_some_and(|sb| sb.contains_key(name))
+                                .is_some_and(|sb| sb.contains_key(root_name))
                         {
                             (
                                 "static_placeholder",
                                 format!("placeholder '{{{name}}}' cannot reference a static field"),
                             )
                         } else if self.query_params.contains_key(name)
-                            || (self.body_allowed().iter().any(|b| b == name)
-                                && !self.body_required().iter().any(|b| b == name))
+                            || (self.body_allowed().iter().any(|b| b == root_name)
+                                && !self.body_required().iter().any(|b| b == root_name))
                         {
                             (
                                 "optional_placeholder",
                                 format!("placeholder '{{{name}}}' must be a required parameter"),
                             )
-                        } else if self.body_required().iter().any(|b| b == name) {
+                        } else if self.body_required().iter().any(|b| b == root_name) {
                             (
                                 "unbounded_placeholder",
                                 format!(
@@ -1987,18 +2313,18 @@ impl RouteConfig {
                         ));
                     }
 
-                    let p_max = if let Some(ptype) = in_path {
+                    let p_min = if let Some(ptype) = in_path {
                         match ptype {
-                            PathParamType::PositiveInteger => 20,
-                            PathParamType::SafeSegment | PathParamType::WorkflowFilename => 128,
+                            PathParamType::PositiveInteger | PathParamType::SafeSegment => 1,
+                            PathParamType::WorkflowFilename => 5,
                         }
                     } else if let Some(qrule) = in_query {
                         match qrule {
-                            QueryRule::Type(QueryType::PositiveInteger) => 20,
-                            QueryRule::Type(QueryType::Boolean) => 5,
-                            QueryRule::Type(QueryType::SafeSegment) => 128,
+                            QueryRule::Type(QueryType::PositiveInteger)
+                            | QueryRule::Type(QueryType::SafeSegment) => 1,
+                            QueryRule::Type(QueryType::Boolean) => 4,
                             QueryRule::Enum(r) => {
-                                let mut longest = 0usize;
+                                let mut shortest = usize::MAX;
                                 for c in &r.choices {
                                     if c.is_empty() {
                                         return Err(ConfigError::new(
@@ -2020,9 +2346,9 @@ impl RouteConfig {
                                             ),
                                         ));
                                     }
-                                    longest = longest.max(c.len());
+                                    shortest = shortest.min(c.len());
                                 }
-                                longest
+                                if shortest == usize::MAX { 1 } else { shortest }
                             }
                         }
                     } else if let Some(bound) = in_body {
@@ -2036,6 +2362,7 @@ impl RouteConfig {
                             ));
                         };
                         if let Some(vals) = &bound.enum_values {
+                            let mut shortest = usize::MAX;
                             for v in vals {
                                 let rendered = v.render_template_str();
                                 if rendered.is_empty()
@@ -2060,53 +2387,52 @@ impl RouteConfig {
                                         ),
                                     ));
                                 }
+                                shortest = shortest.min(rendered.len());
                             }
-                        } else if kind == BoundScalarKindCore::Integer
-                            && *terminator == Some(b'-')
-                            && bound.min_int.is_none_or(|lo| lo < 0)
-                        {
-                            return Err(ConfigError::new(
-                                &field,
-                                "terminator_conflicts_with_negative_int",
-                                format!(
-                                    "route '{route_name}': integer placeholder '{{{name}}}' with '-' terminator requires min_int >= 0"
-                                ),
-                            ));
-                        }
-                        match kind {
-                            BoundScalarKindCore::Integer => 20,
-                            BoundScalarKindCore::Boolean => 5,
-                            BoundScalarKindCore::String => {
-                                if let Some(mb) = bound.max_bytes {
-                                    mb
-                                } else {
-                                    bound
-                                        .enum_values
-                                        .as_ref()
-                                        .map(|vals| {
-                                            vals.iter()
-                                                .map(|v| v.render_template_str().len())
-                                                .max()
-                                                .unwrap_or(0)
-                                        })
-                                        .unwrap_or(0)
+                            if shortest == usize::MAX { 1 } else { shortest }
+                        } else {
+                            if kind == BoundScalarKindCore::Integer
+                                && *terminator == Some(b'-')
+                                && bound.min_int.is_none_or(|lo| lo < 0)
+                            {
+                                return Err(ConfigError::new(
+                                    &field,
+                                    "terminator_conflicts_with_negative_int",
+                                    format!(
+                                        "route '{route_name}': integer placeholder '{{{name}}}' with '-' terminator requires min_int >= 0"
+                                    ),
+                                ));
+                            }
+                            match kind {
+                                BoundScalarKindCore::Integer => {
+                                    let lo = bound.min_int.unwrap_or(i64::MIN);
+                                    let hi = bound.max_int.unwrap_or(i64::MAX);
+                                    if lo <= 0 && hi >= 0 {
+                                        1
+                                    } else if lo > 0 {
+                                        lo.to_string().len()
+                                    } else {
+                                        hi.to_string().len()
+                                    }
                                 }
+                                BoundScalarKindCore::String => 1,
+                                BoundScalarKindCore::Boolean => 4,
                             }
                         }
                     } else {
                         unreachable!()
                     };
-                    max_bytes = max_bytes.saturating_add(p_max);
+                    min_bytes = min_bytes.saturating_add(p_min);
                 }
             }
         }
 
-        if max_bytes > MAX_WORK_KEY_BYTES {
+        if min_bytes > MAX_WORK_KEY_BYTES {
             return Err(ConfigError::new(
                 &field,
                 "work_key_template_too_long",
                 format!(
-                    "route '{route_name}': work_key_template conservative max rendered length ({max_bytes} bytes) exceeds {MAX_WORK_KEY_BYTES}"
+                    "route '{route_name}': work_key_template minimum rendered length ({min_bytes} bytes) exceeds {MAX_WORK_KEY_BYTES}"
                 ),
             ));
         }
@@ -2139,9 +2465,21 @@ impl RouteConfig {
         let mut rendered = String::new();
         for part in parts {
             match part {
-                TemplatePart::Literal(lit) => rendered.push_str(lit),
+                TemplatePart::Literal(lit) => {
+                    if rendered.len().saturating_add(lit.len()) > MAX_WORK_KEY_BYTES {
+                        return Err(ResolveError::WorkKeyInvalidValue(format!(
+                            "rendered work_key_template length exceeds {MAX_WORK_KEY_BYTES} UTF-8 bytes"
+                        )));
+                    }
+                    rendered.push_str(lit);
+                }
                 TemplatePart::Placeholder { name, terminator } => {
-                    let Some(val) = resolved.template_values.get(name) else {
+                    let val = resolved.template_values.get(name).or_else(|| {
+                        CompiledPointer::compile_request_selector(name)
+                            .ok()
+                            .and_then(|p| resolved.template_values.get(p.canonical()))
+                    });
+                    let Some(val) = val else {
                         return Err(ResolveError::WorkKeyInvalidValue(format!(
                             "missing validated value for work_key_template placeholder '{name}'"
                         )));
@@ -2149,6 +2487,11 @@ impl RouteConfig {
                     if !is_valid_template_value_bytes(val.as_bytes(), *terminator) {
                         return Err(ResolveError::WorkKeyInvalidValue(format!(
                             "parameter '{name}' value is invalid for work_key_template (empty, control char, or contains terminator)"
+                        )));
+                    }
+                    if rendered.len().saturating_add(val.len()) > MAX_WORK_KEY_BYTES {
+                        return Err(ResolveError::WorkKeyInvalidValue(format!(
+                            "rendered work_key_template length exceeds {MAX_WORK_KEY_BYTES} UTF-8 bytes"
                         )));
                     }
                     rendered.push_str(val);
@@ -2220,11 +2563,17 @@ impl RouteConfig {
         let (above_val, field_val) = match &app.above {
             None => (None, None),
             Some(thresh) => {
+                let ptr =
+                    CompiledPointer::compile_request_selector(&thresh.field).map_err(|e| {
+                        ResolveError::InvalidRequest(format!(
+                            "invalid approval.above.field selector '{}': {e}",
+                            thresh.field
+                        ))
+                    })?;
                 let v = resolved
                     .body
                     .as_ref()
-                    .and_then(Value::as_object)
-                    .and_then(|m| m.get(&thresh.field))
+                    .and_then(|b| ptr.select_object_only(b))
                     .and_then(strict_i64);
                 (Some(thresh.value), v)
             }
@@ -2261,7 +2610,12 @@ impl RouteConfig {
         let (parsed, canonical_params, params_digest) =
             canonicalize_params_and_digest(raw_params_json)
                 .map_err(ResolveError::InvalidRequest)?;
-        self.resolve_parsed_request(parsed, canonical_params, params_digest, None, None)
+        self.resolve_parsed_request(
+            parsed,
+            canonical_params,
+            params_digest,
+            &PrecompiledRouteSelectors::default(),
+        )
     }
 
     pub fn resolve_parsed_request(
@@ -2269,9 +2623,10 @@ impl RouteConfig {
         parsed: Value,
         canonical_params: String,
         params_digest: String,
-        precompiled_static_body: Option<&Map<String, Value>>,
-        precompiled_allowed: Option<&HashSet<String>>,
+        precompiled: &PrecompiledRouteSelectors<'_>,
     ) -> Result<ResolvedRequest, ResolveError> {
+        let precompiled_static_body = precompiled.static_body;
+        let precompiled_allowed = precompiled.body_allowed;
         let Value::Object(mut obj) = parsed else {
             return Err(ResolveError::InvalidRequest(
                 "request parameters must be a JSON object".into(),
@@ -2361,11 +2716,41 @@ impl RouteConfig {
                 let mut body_map = Map::new();
                 for key in body_allowed {
                     if let Some(v) = obj.remove(key) {
-                        if let Some(bound) = self.body_bounds.get(key) {
-                            let rendered = bound.validate_runtime_value(key, &v)?;
-                            template_values.insert(key.clone(), rendered);
-                        }
                         body_map.insert(key.clone(), v);
+                    }
+                }
+                if !self.body_bounds.is_empty() {
+                    let owned_tree;
+                    let tree = match precompiled.object_tree {
+                        Some(t) => t,
+                        None => {
+                            owned_tree = self
+                                .compile_object_tree()
+                                .map_err(ResolveError::InvalidRequest)?;
+                            &owned_tree
+                        }
+                    };
+                    let extracted = tree
+                        .validate_and_extract(&body_map)
+                        .map_err(|e| ResolveError::BodyBoundViolation(e.to_string()))?;
+                    if let Some(bounds) = precompiled.bound_pointers {
+                        for (raw_key, ptr, bound) in bounds {
+                            if let Some(val) = extracted.get(ptr.canonical()) {
+                                let rendered = bound.validate_runtime_value(raw_key, val)?;
+                                template_values.insert(raw_key.clone(), rendered.clone());
+                                template_values.insert(ptr.canonical().to_owned(), rendered);
+                            }
+                        }
+                    } else {
+                        for (raw_key, bound) in &self.body_bounds {
+                            let ptr = CompiledPointer::compile_request_selector(raw_key)
+                                .map_err(|e| ResolveError::InvalidRequest(e.to_string()))?;
+                            if let Some(val) = extracted.get(ptr.canonical()) {
+                                let rendered = bound.validate_runtime_value(raw_key, val)?;
+                                template_values.insert(raw_key.clone(), rendered.clone());
+                                template_values.insert(ptr.canonical().to_owned(), rendered);
+                            }
+                        }
                     }
                 }
                 if let Some(static_obj) = precompiled_static_body {
@@ -2542,6 +2927,52 @@ impl RouteConfig {
         }
     }
 
+    #[cfg(test)]
+    pub fn validate_mutation_response(
+        &self,
+        status: u16,
+        body: &[u8],
+        guard: Option<SecretGuard<'_>>,
+    ) -> MutationResponseOutcome {
+        let compiled_refusal = self.compile_refusal_contract().ok().flatten();
+        self.validate_mutation_response_compiled(status, body, guard, compiled_refusal.as_ref())
+    }
+
+    pub fn validate_mutation_response_compiled(
+        &self,
+        status: u16,
+        body: &[u8],
+        guard: Option<SecretGuard<'_>>,
+        precompiled_refusal: Option<&CompiledRefusalContract>,
+    ) -> MutationResponseOutcome {
+        if self.success_statuses.contains(&status) {
+            return match self.validate_success_response(status, body, guard) {
+                Ok(receipt) => MutationResponseOutcome::Success(receipt),
+                Err(e) => MutationResponseOutcome::Uncertain(e),
+            };
+        }
+        if status == 402
+            && let Some(refusal_contract) = precompiled_refusal
+        {
+            match crate::json_strict::decode_strict(body, guard) {
+                Ok(val) if refusal_contract.matches_response(status, &val) => {
+                    return MutationResponseOutcome::Refused;
+                }
+                Ok(_) => {
+                    return MutationResponseOutcome::Uncertain(
+                        "HTTP 402 response did not match route refusal assertions".into(),
+                    );
+                }
+                Err(e) => {
+                    return MutationResponseOutcome::Uncertain(format!(
+                        "HTTP 402 response failed strict JSON validation: {e}"
+                    ));
+                }
+            }
+        }
+        MutationResponseOutcome::Uncertain(format!("unexpected HTTP status {status}"))
+    }
+
     pub fn guarantee_sentence(&self) -> String {
         match self.kind {
             RouteKind::Read => {
@@ -2552,7 +2983,7 @@ impl RouteConfig {
                     "At-most-once local dispatch with bounded positive-only lookup on unknown outcomes."
                         .into()
                 } else if self.response == ResponseKind::Empty {
-                    "At-most-once local dispatch; 204 empty success records dispatched_unverified and unknown outcomes hold for operator reconciliation."
+                    "At-most-once local dispatch; 204 empty success records http_success_validated and unknown outcomes hold for operator reconciliation."
                         .into()
                 } else {
                     "At-most-once local dispatch; unknown outcomes fail closed and hold for operator reconciliation."
@@ -2802,70 +3233,12 @@ fn push_form_encoded(out: &mut Vec<u8>, s: &str) {
     }
 }
 
-fn parse_form_key_segments(key: &str) -> Result<Vec<&str>, String> {
-    if key.is_empty() || key.len() > 128 {
-        return Err(format!("invalid form_urlencoded field name '{key}'"));
-    }
-    let Some(first_bracket) = key.find('[') else {
-        if key.contains(']') {
-            return Err(format!(
-                "malformed bracket in form_urlencoded field '{key}'"
-            ));
-        }
-        validate_query_name("form_urlencoded field", key)?;
-        return Ok(vec![key]);
-    };
-    let base = &key[..first_bracket];
-    validate_query_name("form_urlencoded field base", base)?;
-    let mut segments = vec![base];
-    let mut rest = &key[first_bracket..];
-    while !rest.is_empty() {
-        let Some(after_open) = rest.strip_prefix('[') else {
-            return Err(format!(
-                "malformed bracket syntax in form_urlencoded field '{key}'"
-            ));
-        };
-        let Some(close_idx) = after_open.find(']') else {
-            return Err(format!("unclosed bracket in form_urlencoded field '{key}'"));
-        };
-        let seg = &after_open[..close_idx];
-        if seg.is_empty()
-            || seg.len() > 64
-            || !seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            return Err(format!(
-                "invalid bracket segment '[{seg}]' in form_urlencoded field '{key}'"
-            ));
-        }
-        segments.push(seg);
-        rest = &after_open[close_idx + 1..];
-    }
-    Ok(segments)
-}
-
 fn validate_form_keys(keys: &[&str]) -> Result<(), String> {
-    let mut parsed: Vec<(&str, Vec<&str>)> = Vec::with_capacity(keys.len());
+    let mut parsed = Vec::with_capacity(keys.len());
     for &k in keys {
-        parsed.push((k, parse_form_key_segments(k)?));
+        parsed.push(parse_structured_param_name(k)?);
     }
-    for i in 0..parsed.len() {
-        for j in 0..parsed.len() {
-            if i == j {
-                continue;
-            }
-            let a = &parsed[i].1;
-            let b = &parsed[j].1;
-            if a.len() < b.len() && b[..a.len()] == a[..] {
-                return Err(format!(
-                    "conflicting form_urlencoded scalar/container fields '{}' and '{}'",
-                    parsed[i].0, parsed[j].0
-                ));
-            }
-        }
-    }
-    Ok(())
+    check_form_param_collisions(&parsed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2889,16 +3262,7 @@ pub fn derive_idempotency_key(input: IdempotencyKeyInput<'_>) -> String {
 }
 
 pub(crate) fn validate_query_name(label: &str, name: &str) -> Result<(), String> {
-    let bytes = name.as_bytes();
-    let valid = !bytes.is_empty()
-        && bytes.len() <= 64
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-    if !valid {
-        return Err(format!("invalid {label} name '{name}'"));
-    }
+    parse_structured_param_name(name).map_err(|_| format!("invalid {label} name '{name}'"))?;
     Ok(())
 }
 
@@ -2930,9 +3294,8 @@ fn extract_placeholders(path: &str) -> Result<Vec<String>, String> {
             .find('}')
             .ok_or_else(|| format!("unclosed path placeholder in {path}"))?;
         let name = &after[..end];
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return Err(format!("invalid placeholder name '{{{name}}}'"));
-        }
+        validate_path_placeholder_name(name)
+            .map_err(|_| format!("invalid placeholder name '{{{name}}}'"))?;
         if !seen.insert(name.to_owned()) {
             return Err(format!("repeated placeholder '{{{name}}}' in {path}"));
         }
@@ -3548,7 +3911,7 @@ view = "compact+v1"
             "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { \"1bad\" = \"boolean\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
             "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { s = { enum = [\"a\", \"a\"] } }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
             "[target]\norigin = \"https://api.example.com\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { s = { enum = [\"a\"], extra = 1 } }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\nquery = { a = \"{other}\" }\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\nquery = { a = \"{other}\" }\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nexecution_id_pointer = \"/id\"\n",
         ] {
             assert!(
                 TargetConfig::parse_str(bad_cfg).is_err(),
@@ -3618,7 +3981,14 @@ view = "compact+v1"
         assert!(cfg.target.operator_uid.is_none());
         assert_eq!(cfg.admissions_limit(), Some(50));
         assert_eq!(cfg.sum_limit(), Some(50000));
-        assert_eq!(cfg.sum_domain_tuple(), Some(("amount", "currency", "usd")));
+        assert_eq!(
+            cfg.sum_domain_spec(),
+            Some(crate::storage::SumDomainSpec::BodyField {
+                field: "amount",
+                unit_field: "currency",
+                unit_value: "usd",
+            })
+        );
         let pi_res = pi
             .resolve_request_typed(pi.example.as_deref().unwrap().as_bytes())
             .unwrap();
@@ -3702,7 +4072,7 @@ view = "compact+v1"
 
         let base_r = "[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n";
         for bad_cfg in [
-            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[]\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"items[][id]\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
             "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[b\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
             "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a]b\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
             "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"a[b]c\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
@@ -3738,7 +4108,7 @@ view = "compact+v1"
             ),
             "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nquery_params = { API_KEY = \"safe_segment\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
             "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nstatic_query = { Api_Key = \"x\" }\nsuccess_statuses = [200]\nresponse = \"json\"\n",
-            "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\nquery = { API_KEY = \"x\" }\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"c\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\nquery = { API_KEY = \"x\" }\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nexecution_id_pointer = \"/id\"\n",
             &format!(
                 "[target]\norigin = \"https://api.example.com\"\n[target.auth]\ncredential_file = \"c\"\nrotation_mode = \"verify_on_change\"\n{base_r}"
             ),
@@ -3751,7 +4121,7 @@ view = "compact+v1"
             &format!(
                 "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nheader = \"Accept-Encoding\"\n{base_r}"
             ),
-            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\ncorrelation_header = \"Accept-Encoding\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
+            "[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/events\"\ncorrelation_header = \"Accept-Encoding\"\nmatch_attempt_ref_pointer = \"/ref\"\nexecution_id_pointer = \"/id\"\n",
         ] {
             assert!(
                 TargetConfig::parse_str(bad_cfg).is_err(),
@@ -3917,9 +4287,16 @@ view = "compact+v1"
             assert_eq!(err.reason, reason, "tpl={tpl:?} err={err:?}");
         }
 
+        assert!(
+            TargetConfig::parse_str_structured(&make_toml(&format!(
+                "{}:{{metadata[order_id]}}",
+                "p".repeat(200)
+            )))
+            .is_ok()
+        );
         let err_len = TargetConfig::parse_str_structured(&make_toml(&format!(
             "{}:{{metadata[order_id]}}",
-            "p".repeat(200)
+            "p".repeat(255)
         )))
         .unwrap_err();
         assert_eq!(err_len.reason, "work_key_template_too_long");
@@ -4134,5 +4511,300 @@ view = "compact+v1"
         let (ttl, ft) = a.routes["m"].evaluate_approval(&r_above).unwrap().unwrap();
         assert_eq!(ttl, 600);
         assert_eq!(ft.unwrap().value, 100);
+    }
+
+    #[test]
+    fn selectors_units_structured_params_refusal_402_limits_and_header_warnings() {
+        let nested_cfg = TargetConfig::parse_str(
+            r#"
+[target]
+origin = "https://api.example.test"
+operator_uid = 2002
+[target.headers]
+X-Api-Key = "should-warn"
+X-Api-Version = "2026-01"
+[allowance.sum]
+field = "/amount/value"
+unit_field = "/amount/currency"
+unit_value = "USD"
+limit = 50000
+[routes.pay]
+kind = "mutation"
+method = "POST"
+path = "/v1/orders/{flight-orderId}/pay"
+path_params = { "flight-orderId" = "safe_segment" }
+body_allowed = ["amount", "description"]
+body_required = ["amount"]
+success_statuses = [200]
+response = "json"
+work_key_template = "ord:{flight-orderId}:{/amount/currency}"
+[routes.pay.body_bounds]
+"/amount/value" = { min_int = 1, max_int = 10000 }
+"/amount/currency" = { enum = ["USD"] }
+description = { max_bytes = 200 }
+[routes.pay.approval]
+above = { field = "/amount/value", value = 1000 }
+ttl_secs = 600
+[routes.pay.refusal]
+statuses = [402]
+[routes.pay.refusal.assert_json]
+"/error/type" = "card_error"
+"/error/payment_intent/status" = "requires_payment_method"
+"/error/payment_intent/amount_received" = 0
+[routes.search]
+kind = "read"
+safe_read = true
+method = "GET"
+path = "/v1/orders"
+success_statuses = [200]
+response = "json"
+[routes.search.query_params]
+"created[gte]" = "positive_integer"
+"page.size" = "positive_integer"
+"expand[]" = "safe_segment"
+"#,
+        )
+        .unwrap();
+
+        let warnings = nested_cfg.static_header_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("X-Api-Key"));
+        assert!(!warnings[0].contains("should-warn"));
+
+        let pay = &nested_cfg.routes["pay"];
+        let ok = pay
+            .resolve_request_typed(
+                br#"{"flight-orderId":"ord-9","amount":{"value":1500,"currency":"USD"},"description":"hi"}"#,
+            )
+            .unwrap();
+        assert_eq!(ok.resolved_path, "/v1/orders/ord-9/pay");
+        assert_eq!(nested_cfg.extract_sum_debit(pay, &ok).unwrap(), 1500);
+        assert!(pay.evaluate_approval(&ok).unwrap().is_some());
+        assert_eq!(
+            pay.render_work_key_template(&ok).unwrap().as_deref(),
+            Some("ord:ord-9:USD")
+        );
+
+        assert!(
+            pay.resolve_request_typed(
+                br#"{"flight-orderId":"ord-9","amount":{"value":150,"currency":"USD","override_amount":99999}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            pay.resolve_request_typed(br#"{"flight-orderId":"ord-9","amount":150}"#)
+                .is_err()
+        );
+        assert!(
+            pay.resolve_request_typed(
+                br#"{"flight-orderId":"ord-9","amount":{"value":{"nested":1},"currency":"USD"}}"#
+            )
+            .is_err()
+        );
+        let missing_sum =
+            pay.resolve_request_typed(br#"{"flight-orderId":"ord-9","amount":{"currency":"USD"}}"#);
+        assert!(missing_sum.is_err());
+
+        let decline_402 = br#"{"error":{"type":"card_error","code":"card_declined","payment_intent":{"status":"requires_payment_method","amount_received":0}}}"#;
+        assert_eq!(
+            pay.validate_mutation_response(402, decline_402, None),
+            MutationResponseOutcome::Refused
+        );
+        let partial_402 = br#"{"error":{"type":"card_error","payment_intent":{"status":"requires_payment_method","amount_received":10}}}"#;
+        assert!(matches!(
+            pay.validate_mutation_response(402, partial_402, None),
+            MutationResponseOutcome::Uncertain(_)
+        ));
+        let dup_402 = br#"{"error":{"type":"card_error","payment_intent":{"status":"requires_payment_method","amount_received":10,"amount_received":0}}}"#;
+        assert!(matches!(
+            pay.validate_mutation_response(402, dup_402, None),
+            MutationResponseOutcome::Uncertain(_)
+        ));
+
+        let imp_cfg = TargetConfig::parse_str(
+            r#"
+[target]
+origin = "https://api.example.test"
+[allowance.sum]
+field = "amount"
+implicit_unit = "usd"
+limit = 5000
+[routes.pay]
+kind = "mutation"
+method = "POST"
+path = "/v1/pay"
+body_allowed = ["amount"]
+body_required = ["amount"]
+success_statuses = [200]
+response = "json"
+[routes.pay.body_bounds]
+amount = { min_int = 0, max_int = 1000 }
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            imp_cfg.sum_domain_spec(),
+            Some(crate::storage::SumDomainSpec::Implicit {
+                field: "amount",
+                unit_value: "usd",
+            })
+        );
+        let r_imp = imp_cfg.routes["pay"]
+            .resolve_request_typed(br#"{"amount":250}"#)
+            .unwrap();
+        assert_eq!(
+            imp_cfg
+                .extract_sum_debit(&imp_cfg.routes["pay"], &r_imp)
+                .unwrap(),
+            250
+        );
+
+        for bad_cfg in [
+            "[target]\norigin = \"https://api.example.test\"\n[target.limits]\nmax_unresolved_attempts = 100001\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.test\"\n[target.limits]\nrequest_timeout_ms = 120001\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.test\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.refusal]\nstatuses = [422]\n[routes.m.refusal.assert_json]\n\"/err\" = \"x\"\n",
+            "[target]\norigin = \"https://api.example.test\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_allowed = [\"amount\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.body_bounds]\namount = { min_int = 1, max_int = 10 }\n\"/amount\" = { min_int = 1, max_int = 10 }\n",
+            "[target]\norigin = \"https://api.example.test\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.r.query_params]\ncreated = \"safe_segment\"\n\"created[gte]\" = \"positive_integer\"\n",
+            "[target]\norigin = \"https://api.example.test\"\n[allowance.sum]\nfield = \"amount\"\nunit_field = \"currency\"\nunit_value = \"usd\"\nimplicit_unit = \"usd\"\nlimit = 100\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_allowed = [\"amount\", \"currency\"]\nbody_required = [\"amount\", \"currency\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.body_bounds]\namount = { min_int = 0, max_int = 100 }\ncurrency = { enum = [\"usd\"] }\n",
+        ] {
+            assert!(
+                TargetConfig::parse_str(bad_cfg).is_err(),
+                "expected Wave 2 invalid config rejected:\n{bad_cfg}"
+            );
+        }
+    }
+
+    #[test]
+    fn selector_collision_template_ambiguity_and_header_hardening() {
+        for bad_cfg in [
+            "[target]\norigin = \"https://api.example.test\"\nauth_scheme = \"query_param\"\nquery_auth_name = \"auth[token]\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.r.query_params]\nauth = \"safe_segment\"\n",
+            "[target]\norigin = \"https://api.example.test\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_encoding = \"form_urlencoded\"\nbody_allowed = [\"charge.amount\", \"charge_amount\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+            "[target]\norigin = \"https://api.example.test\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.refusal]\nstatuses = [402]\n[routes.m.refusal.assert_json]\n\"/error\" = \"card\"\n\"/error/type\" = \"card_error\"\n",
+        ] {
+            assert!(
+                TargetConfig::parse_str(bad_cfg).is_err(),
+                "expected R1-B1 invalid config rejected:\n{bad_cfg}"
+            );
+        }
+
+        let ambig_err = TargetConfig::parse_str_structured(
+            r#"
+[target]
+origin = "https://api.example.test"
+[routes.m]
+kind = "mutation"
+method = "POST"
+path = "/m"
+work_key_template = "wk:{id}"
+body_allowed = ["id"]
+body_required = ["id"]
+success_statuses = [200]
+response = "json"
+[routes.m.query_params]
+id = "safe_segment"
+[routes.m.body_bounds]
+id = { max_bytes = 32 }
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(ambig_err.reason, "namespace_collision");
+
+        let len_err = TargetConfig::parse_str_structured(
+            r#"
+[target]
+origin = "https://api.example.test"
+[routes.m]
+kind = "mutation"
+method = "POST"
+path = "/m"
+work_key_template = "{a0}:{a1}:{a2}:{a3}:{a4}:{a5}:{a6}:{a7}:{a8}:{a9}:{a10}:{a11}:{a12}:{a13}"
+body_allowed = ["a0","a1","a2","a3","a4","a5","a6","a7","a8","a9","a10","a11","a12","a13"]
+body_required = ["a0","a1","a2","a3","a4","a5","a6","a7","a8","a9","a10","a11","a12","a13"]
+success_statuses = [200]
+response = "json"
+[routes.m.body_bounds]
+a0 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a1 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a2 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a3 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a4 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a5 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a6 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a7 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a8 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a9 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a10 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a11 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a12 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+a13 = { min_int = 100000000000000000, max_int = 100000000000000001 }
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(len_err.reason, "work_key_template_too_long");
+
+        let tpl_nested = TargetConfig::parse_str(
+            r#"
+[target]
+origin = "https://api.example.test"
+[routes.m]
+kind = "mutation"
+method = "POST"
+path = "/m"
+work_key_template = "ord:{/meta/id}"
+body_allowed = ["meta", "amount"]
+body_required = ["meta", "amount"]
+success_statuses = [200]
+response = "json"
+[routes.m.body_bounds]
+"/meta/id" = { max_bytes = 32 }
+"#,
+        )
+        .unwrap();
+        assert!(
+            tpl_nested.routes["m"]
+                .resolve_request_typed(br#"{"amount":10,"meta":{}}"#)
+                .is_err()
+        );
+        assert!(
+            tpl_nested.routes["m"]
+                .resolve_request_typed(br#"{"amount":10,"meta":{"id":"x1"}}"#)
+                .is_ok()
+        );
+
+        let form_ok = TargetConfig::parse_str(
+            r#"
+[target]
+origin = "https://api.example.test"
+[routes.m]
+kind = "mutation"
+method = "POST"
+path = "/m"
+body_encoding = "form_urlencoded"
+body_allowed = ["amount", "metadata[order_id]"]
+success_statuses = [200]
+response = "json"
+"#,
+        )
+        .unwrap();
+        assert!(form_ok.routes.contains_key("m"));
+
+        for hdr in [
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "apikey",
+            "X-ApiKey",
+            "Password",
+            "X-User-Password",
+            "X-Aws-Access-Key",
+        ] {
+            assert!(
+                crate::selector::is_credential_shaped_header_name(hdr),
+                "expected credential-shaped header: {hdr}"
+            );
+        }
+        assert!(!crate::selector::is_credential_shaped_header_name(
+            "X-GitHub-Api-Version"
+        ));
     }
 }

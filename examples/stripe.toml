@@ -2,7 +2,7 @@
 origin = "https://api.stripe.com"
 identity_path = "/v1/account"
 identity_pointer = "/id"
-# Two-UID approval opt-in: set a non-zero approving operator UID and run under 0710 two-UID custody.
+# Multi-account approval opt-in: set a non-zero approving operator UID and run under three-account (0711 root, disjoint 0710 admin/ and agent/) or two-UID (0710 root) custody.
 # operator_uid = <numeric_uid_of_approving_operator>
 
 [target.auth]
@@ -45,6 +45,10 @@ work_key_template = "stripe:acct-example:test:payment:{metadata[order_id]}"
 work_key_guidance = "Authority-wide account + mode + order key matching work_key_template, e.g. stripe:acct-example:test:payment:order-42"
 example = '{"amount":2500,"currency":"usd","metadata[order_id]":"order-42"}'
 
+[routes.create_payment_intent.refusal]
+statuses = [402]
+assert_json = { "/error/type" = "card_error", "/error/payment_intent/status" = "requires_payment_method", "/error/payment_intent/amount_received" = 0 }
+
 [routes.create_payment_intent.body_bounds]
 amount = { min_int = 50, max_int = 10000 }
 currency = { enum = ["usd"] }
@@ -52,7 +56,7 @@ customer = { max_bytes = 64 }
 description = { max_bytes = 500 }
 "metadata[order_id]" = { max_bytes = 64 }
 
-# Uncomment with target.operator_uid and two-UID custody (0710 root) to require approval above $25.00 USD:
+# Uncomment with target.operator_uid and multi-account custody (0711 three-account or 0710 two-UID) to require approval above $25.00 USD:
 # [routes.create_payment_intent.approval]
 # above = { field = "amount", value = 2500 }
 # ttl_secs = 900

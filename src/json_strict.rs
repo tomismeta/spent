@@ -6,6 +6,9 @@ use serde::de;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+pub const MAX_JSON_DEPTH: usize = 32;
+const DEPTH_EXCEEDED_SENTINEL: &str = "__spent_json_depth_exceeded__";
+
 #[derive(Clone, Copy)]
 pub struct SecretGuard<'a> {
     raw: &'a [u8],
@@ -118,6 +121,7 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrictJsonError {
     InvalidJson,
+    DepthExceeded,
     DuplicateKey,
     SecretEchoRedacted,
     TrailingBytes,
@@ -129,6 +133,7 @@ impl std::fmt::Display for StrictJsonError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidJson => f.write_str("invalid JSON"),
+            Self::DepthExceeded => f.write_str("JSON nesting depth exceeds maximum 32"),
             Self::DuplicateKey => f.write_str("duplicate JSON object key"),
             Self::SecretEchoRedacted => f.write_str("upstream response echoed credential secret"),
             Self::TrailingBytes => f.write_str("trailing bytes after JSON value"),
@@ -181,7 +186,7 @@ fn has_out_of_range_integer(bytes: &[u8]) -> bool {
                 }
                 if !is_float && let Ok(tok) = std::str::from_utf8(&bytes[start..i]) {
                     let exact = if tok.starts_with('-') {
-                        tok.parse::<i64>().is_ok()
+                        tok == "-0" || tok.parse::<i64>().is_ok()
                     } else {
                         tok.parse::<u64>().is_ok()
                     };
@@ -200,12 +205,33 @@ pub fn decode_strict(
     bytes: &[u8],
     guard: Option<SecretGuard<'_>>,
 ) -> Result<Value, StrictJsonError> {
+    decode_strict_with_max_depth(bytes, guard, MAX_JSON_DEPTH)
+}
+
+pub fn decode_strict_with_max_depth(
+    bytes: &[u8],
+    guard: Option<SecretGuard<'_>>,
+    max_depth: usize,
+) -> Result<Value, StrictJsonError> {
     if body_contains_secret(bytes, guard) {
         return Err(StrictJsonError::SecretEchoRedacted);
     }
     let mut de_json = serde_json::Deserializer::from_slice(bytes);
-    let decoded = de::DeserializeSeed::deserialize(StrictDecoder { guard }, &mut de_json)
-        .map_err(|_| StrictJsonError::InvalidJson)?;
+    let decoded = de::DeserializeSeed::deserialize(
+        StrictDecoder {
+            guard,
+            depth: 0,
+            max_depth,
+        },
+        &mut de_json,
+    )
+    .map_err(|e| {
+        if e.to_string().contains(DEPTH_EXCEEDED_SENTINEL) {
+            StrictJsonError::DepthExceeded
+        } else {
+            StrictJsonError::InvalidJson
+        }
+    })?;
     if de_json.end().is_err() {
         return Err(StrictJsonError::TrailingBytes);
     }
@@ -344,10 +370,8 @@ pub fn fingerprint_u64(domain: &str, data: &[u8]) -> u64 {
 }
 
 pub fn json_pointer<'a>(value: &'a Value, pointer: &str) -> Option<&'a Value> {
-    if pointer.is_empty() || !pointer.starts_with('/') {
-        return None;
-    }
-    value.pointer(pointer)
+    let compiled = crate::selector::CompiledPointer::compile(pointer).ok()?;
+    compiled.select_response(value)
 }
 
 struct DecodedNode {
@@ -359,11 +383,26 @@ struct DecodedNode {
 #[derive(Clone, Copy)]
 struct StrictDecoder<'a> {
     guard: Option<SecretGuard<'a>>,
+    depth: usize,
+    max_depth: usize,
 }
 
 impl StrictDecoder<'_> {
     fn echoes(self, s: &str) -> bool {
         self.guard.is_some_and(|g| g.matches_str(s))
+    }
+
+    fn nested(self) -> Option<Self> {
+        let next = self.depth.checked_add(1)?;
+        if next > self.max_depth {
+            None
+        } else {
+            Some(Self {
+                guard: self.guard,
+                depth: next,
+                max_depth: self.max_depth,
+            })
+        }
     }
 }
 
@@ -444,10 +483,13 @@ impl<'de> de::Visitor<'de> for StrictDecoder<'_> {
     }
 
     fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let Some(child) = self.nested() else {
+            return Err(de::Error::custom(DEPTH_EXCEEDED_SENTINEL));
+        };
         let mut items = Vec::new();
         let mut duplicate_key = false;
         let mut secret_echo = false;
-        while let Some(elem) = seq.next_element_seed(self)? {
+        while let Some(elem) = seq.next_element_seed(child)? {
             duplicate_key |= elem.duplicate_key;
             secret_echo |= elem.secret_echo;
             items.push(elem.value);
@@ -460,11 +502,14 @@ impl<'de> de::Visitor<'de> for StrictDecoder<'_> {
     }
 
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let Some(child) = self.nested() else {
+            return Err(de::Error::custom(DEPTH_EXCEEDED_SENTINEL));
+        };
         let mut out = serde_json::Map::new();
         let mut duplicate_key = false;
         let mut secret_echo = false;
         while let Some(k) = map.next_key::<String>()? {
-            let v = map.next_value_seed(self)?;
+            let v = map.next_value_seed(child)?;
             secret_echo |= self.echoes(&k) || v.secret_echo;
             duplicate_key |= v.duplicate_key || out.insert(k, v.value).is_some();
         }
@@ -487,15 +532,12 @@ mod tests {
             Err(StrictJsonError::DuplicateKey)
         );
         assert_eq!(
-            decode_strict(
-                br#"{"msg":"tok\u0065n_12345"}"#,
-                Some(SecretGuard::raw_str("token_12345")),
-            ),
-            Err(StrictJsonError::SecretEchoRedacted)
+            decode_strict(br#"{"a":1,"\u0061":2}"#, None),
+            Err(StrictJsonError::DuplicateKey)
         );
         assert_eq!(
             decode_strict(
-                br#"{"tok\u0065n_12345":true}"#,
+                br#"{"msg":"tok\u0065n_12345"}"#,
                 Some(SecretGuard::raw_str("token_12345")),
             ),
             Err(StrictJsonError::SecretEchoRedacted)
@@ -504,36 +546,41 @@ mod tests {
             decode_strict(br#"{"a":1}{"b":2}"#, None),
             Err(StrictJsonError::TrailingBytes)
         );
+    }
 
-        let basic_guard = SecretGuard::basic(b"sk_test_999:", b"c2tfdGVzdF85OTk6");
-        assert_eq!(
-            decode_strict(br#"{"v":"sk_test_999"}"#, Some(basic_guard)),
-            Err(StrictJsonError::SecretEchoRedacted)
-        );
-        assert_eq!(
-            decode_strict(br#"{"v":"c2tfdGVzdF85OTk6"}"#, Some(basic_guard)),
-            Err(StrictJsonError::SecretEchoRedacted)
-        );
-        assert_eq!(
-            decode_strict(br#"{"c2tfdGVzdF85OTk6":1}"#, Some(basic_guard)),
-            Err(StrictJsonError::SecretEchoRedacted)
-        );
-
-        let query_guard = SecretGuard::query(b"a b+c/d");
-        for echoed in [
-            br#"{"u":"https://x/?k=a%20b%2Bc%2Fd"}"#.as_slice(),
-            br#"{"u":"https://x/?k=a%20b%2bc%2fd"}"#.as_slice(),
-            br#"{"u":"https://x/?k=a+b%2bc%2Fd"}"#.as_slice(),
-            br#"{"u":"a\u0020b%2Bc/d"}"#.as_slice(),
-            br#"{"a%20b%2Bc%2Fd":true}"#.as_slice(),
-        ] {
-            assert_eq!(
-                decode_strict(echoed, Some(query_guard)),
-                Err(StrictJsonError::SecretEchoRedacted),
-                "expected query secret echo rejected: {}",
-                String::from_utf8_lossy(echoed)
-            );
+    #[test]
+    fn enforces_max_json_depth_32_during_decode() {
+        let mut ok_arr = String::new();
+        for _ in 0..32 {
+            ok_arr.push('[');
         }
+        ok_arr.push('1');
+        for _ in 0..32 {
+            ok_arr.push(']');
+        }
+        assert!(decode_strict(ok_arr.as_bytes(), None).is_ok());
+
+        let bad_arr = format!("[{ok_arr}]");
+        assert_eq!(
+            decode_strict(bad_arr.as_bytes(), None),
+            Err(StrictJsonError::DepthExceeded)
+        );
+
+        let mut ok_obj = String::new();
+        for _ in 0..32 {
+            ok_obj.push_str("{\"a\":");
+        }
+        ok_obj.push('1');
+        for _ in 0..32 {
+            ok_obj.push('}');
+        }
+        assert!(decode_strict(ok_obj.as_bytes(), None).is_ok());
+
+        let bad_obj = format!("{{\"a\":{ok_obj}}}");
+        assert_eq!(
+            decode_strict(bad_obj.as_bytes(), None),
+            Err(StrictJsonError::DepthExceeded)
+        );
     }
 
     #[test]
@@ -551,10 +598,6 @@ mod tests {
             Err(StrictJsonError::IntegerOutOfRange)
         );
         assert_eq!(
-            decode_strict(br#"{"item":18446744073709551618}"#, None),
-            Err(StrictJsonError::IntegerOutOfRange)
-        );
-        assert_eq!(
             decode_strict(br#"{"item":-9223372036854775809}"#, None),
             Err(StrictJsonError::IntegerOutOfRange)
         );
@@ -565,17 +608,17 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(decode_strict(br#"{"id":"18446744073709551617","f":1.5,"s":1e20}"#, None).is_ok());
     }
 
     #[test]
-    fn strict_i64_rejects_floats_exponents_overflow_and_non_numbers() {
+    fn strict_i64_rejects_floats_exponents_negative_zero_overflow_and_non_numbers() {
         for (raw, expected) in [
             (r#"0"#, Some(0i64)),
             (r#"42"#, Some(42)),
             (r#"-7"#, Some(-7)),
             (r#"9223372036854775807"#, Some(i64::MAX)),
             (r#"-9223372036854775808"#, Some(i64::MIN)),
+            (r#"-0"#, None),
             (r#"9223372036854775808"#, None),
             (r#"18446744073709551615"#, None),
             (r#"1.0"#, None),

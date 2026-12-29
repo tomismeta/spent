@@ -1,7 +1,7 @@
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -117,23 +117,6 @@ pub fn openat_nofollow_rdonly_nonblock(dir: &File, name: &OsStr) -> io::Result<F
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-pub fn openat_nofollow_rdonly(dir: &File, name: &OsStr) -> io::Result<File> {
-    let cname = c_os(name)?;
-    // SAFETY: dir is a valid open directory fd and cname is a NUL-terminated relative name.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            cname.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a valid, newly owned descriptor transferred once to File.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
 pub fn openat_rdwr_nofollow(
     dir: &File,
     name: &OsStr,
@@ -205,6 +188,68 @@ pub fn fchmod_fd(file: &File, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+pub fn fchmodat_regular_if_needed(dir: &File, name: &OsStr, mode: u32) -> io::Result<()> {
+    let cname = c_os(name)?;
+    let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: dir is a valid open directory fd, cname is NUL-terminated, and stat_buf is writable.
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            stat_buf.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatat returned 0, guaranteeing stat_buf is initialized.
+    let st = unsafe { stat_buf.assume_init() };
+    let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+    if !is_reg {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sqlite sidecar is not a regular file",
+        ));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let current_mode = (st.st_mode as u32) & 0o7777;
+    if current_mode == mode {
+        return Ok(());
+    }
+    // SAFETY: dir is a valid open directory fd, cname is NUL-terminated, and mode is a scalar mode_t.
+    if unsafe { libc::fchmodat(dir.as_raw_fd(), cname.as_ptr(), mode as libc::mode_t, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn verify_regular_if_present(dir: &File, name: &OsStr) -> io::Result<()> {
+    let cname = c_os(name)?;
+    let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: dir is a valid open directory fd, cname is NUL-terminated, and stat_buf is writable.
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            stat_buf.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatat returned 0, guaranteeing stat_buf is initialized.
+    let st = unsafe { stat_buf.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sqlite sidecar is not a regular file",
+        ));
+    }
+    Ok(())
+}
+
 pub fn fchown_gid(file: &File, gid: u32) -> io::Result<()> {
     // SAFETY: file owns a valid open descriptor and uid_t::MAX leaves owner UID unchanged per POSIX.
     if unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, gid as libc::gid_t) } != 0 {
@@ -269,14 +314,66 @@ pub fn unlock_file(file: &File) -> io::Result<()> {
     }
 }
 
-pub fn wait_readable_fd(fd: BorrowedFd<'_>, timeout_ms: i32) {
-    let mut pfd = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: pfd is a valid stack-allocated pollfd array of length 1 for the open borrowed fd.
-    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+pub struct WakePipe {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+impl WakePipe {
+    pub fn new() -> io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: fds is a valid writable 2-element array matching pipe(2)'s contract.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: pipe(2) succeeded and returned two newly owned descriptors transferred once.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: pipe(2) succeeded and returned two newly owned descriptors transferred once.
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+            // SAFETY: fd is a live owned pipe descriptor and F_SETFD takes an integer flag.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fd is a live owned pipe descriptor and F_GETFL takes no extra arguments.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fd is a live owned pipe descriptor and F_SETFL takes the updated status flags.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self { read, write })
+    }
+
+    pub fn read_fd(&self) -> BorrowedFd<'_> {
+        self.read.as_fd()
+    }
+
+    pub fn wake(&self) {
+        let byte = [1u8];
+        // SAFETY: write owns a valid nonblocking pipe descriptor and byte points to 1 readable byte.
+        let _ = unsafe { libc::write(self.write.as_raw_fd(), byte.as_ptr().cast(), 1) };
+    }
+}
+
+pub fn poll_readable_or_wake(fd: BorrowedFd<'_>, wake_fd: BorrowedFd<'_>) {
+    let mut pfds = [
+        libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // SAFETY: pfds is a valid stack-allocated 2-element pollfd array for open borrowed descriptors.
+    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
 }
 
 pub fn poll_fd_ready(fd: BorrowedFd<'_>, writable: bool, timeout_ms: i32) -> io::Result<bool> {
@@ -664,5 +761,33 @@ mod tests {
         drop(f2);
         drop(dup_ofd);
         let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    #[test]
+    fn wake_pipe_unblocks_multiple_pollers_immediately_and_idempotently() {
+        let wake = std::sync::Arc::new(WakePipe::new().unwrap());
+        let (a, _a_peer) = UnixStream::pair().unwrap();
+        let (b, _b_peer) = UnixStream::pair().unwrap();
+        let w1 = std::sync::Arc::clone(&wake);
+        let w2 = std::sync::Arc::clone(&wake);
+        let t1 = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            poll_readable_or_wake(a.as_fd(), w1.read_fd());
+            t0.elapsed()
+        });
+        let t2 = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            poll_readable_or_wake(b.as_fd(), w2.read_fd());
+            t0.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let t_wake = std::time::Instant::now();
+        wake.wake();
+        wake.wake();
+        let d1 = t1.join().unwrap();
+        let d2 = t2.join().unwrap();
+        assert!(t_wake.elapsed() < std::time::Duration::from_millis(50));
+        assert!(d1 < std::time::Duration::from_millis(150));
+        assert!(d2 < std::time::Duration::from_millis(150));
     }
 }

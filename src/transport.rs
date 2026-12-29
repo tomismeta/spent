@@ -39,10 +39,14 @@ const MAX_REQUEST_LINE_BYTES: usize = TRANSPORT_OUTPUT_BUFFER_BYTES - 256;
 const MAX_REUSABLE_BUF_BYTES: usize = 16 * 1024;
 const MIN_TMP_BUFFER_BYTES: usize = 10 * 1024;
 
+pub type PreWireGateFn = Box<dyn FnOnce() -> Result<(), String>>;
+
 struct ActiveSendState {
     stage: Cell<u8>,
     deadline: Cell<Option<Instant>>,
     min_output_bytes: Cell<usize>,
+    pre_wire_gate: RefCell<Option<PreWireGateFn>>,
+    pre_wire_abort_reason: RefCell<Option<String>>,
 }
 
 thread_local! {
@@ -51,6 +55,8 @@ thread_local! {
             stage: Cell::new(STAGE_PRE_HTTP),
             deadline: Cell::new(None),
             min_output_bytes: Cell::new(TRANSPORT_INITIAL_OUTPUT_BYTES),
+            pre_wire_gate: RefCell::new(None),
+            pre_wire_abort_reason: RefCell::new(None),
         }
     };
     static TRANSPORT_BUF_CACHE: RefCell<Option<(Vec<u8>, Vec<u8>)>> = const { RefCell::new(None) };
@@ -60,24 +66,39 @@ struct SendScopeGuard {
     prev_stage: u8,
     prev_deadline: Option<Instant>,
     prev_min_output_bytes: usize,
+    prev_pre_wire_gate: Option<PreWireGateFn>,
+    prev_pre_wire_abort_reason: Option<String>,
 }
 
 impl SendScopeGuard {
-    fn enter(deadline: Instant, min_output_bytes: usize) -> Self {
+    fn enter(
+        deadline: Instant,
+        min_output_bytes: usize,
+        pre_wire_gate: Option<PreWireGateFn>,
+    ) -> Self {
         ACTIVE_SEND.with(|s| {
             let prev_stage = s.stage.replace(STAGE_PRE_HTTP);
             let prev_deadline = s.deadline.replace(Some(deadline));
             let prev_min_output_bytes = s.min_output_bytes.replace(min_output_bytes);
+            let prev_pre_wire_gate =
+                mem::replace(&mut *s.pre_wire_gate.borrow_mut(), pre_wire_gate);
+            let prev_pre_wire_abort_reason = s.pre_wire_abort_reason.borrow_mut().take();
             Self {
                 prev_stage,
                 prev_deadline,
                 prev_min_output_bytes,
+                prev_pre_wire_gate,
+                prev_pre_wire_abort_reason,
             }
         })
     }
 
     fn stage(&self) -> u8 {
         ACTIVE_SEND.with(|s| s.stage.get())
+    }
+
+    fn take_pre_wire_abort_reason(&self) -> Option<String> {
+        ACTIVE_SEND.with(|s| s.pre_wire_abort_reason.borrow_mut().take())
     }
 }
 
@@ -87,6 +108,8 @@ impl Drop for SendScopeGuard {
             s.stage.set(self.prev_stage);
             s.deadline.set(self.prev_deadline);
             s.min_output_bytes.set(self.prev_min_output_bytes);
+            *s.pre_wire_gate.borrow_mut() = self.prev_pre_wire_gate.take();
+            *s.pre_wire_abort_reason.borrow_mut() = self.prev_pre_wire_abort_reason.take();
         });
     }
 }
@@ -582,6 +605,18 @@ impl<In: Transport> Connector<In> for StageMarkConnector {
         chained: Option<In>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
         if let Some(t) = chained {
+            let gate = ACTIVE_SEND.with(|s| s.pre_wire_gate.borrow_mut().take());
+            if let Some(gate_fn) = gate
+                && let Err(reason) = gate_fn()
+            {
+                ACTIVE_SEND.with(|s| {
+                    *s.pre_wire_abort_reason.borrow_mut() = Some(reason);
+                });
+                drop(t);
+                return Err(ureq::Error::Io(std::io::Error::other(
+                    "pre_wire_gate_aborted",
+                )));
+            }
             ACTIVE_SEND.with(|s| s.stage.set(STAGE_HTTP_DISPATCH));
             Ok(Some(t))
         } else {
@@ -886,9 +921,17 @@ impl SharedHttpTransport {
     }
 
     pub(crate) fn execute_single_send(&self, req: &HttpRequestSpec<'_>) -> TransportResult {
+        self.execute_single_send_gated(req, None).0
+    }
+
+    pub(crate) fn execute_single_send_gated(
+        &self,
+        req: &HttpRequestSpec<'_>,
+        pre_wire_gate: Option<PreWireGateFn>,
+    ) -> (TransportResult, Option<String>) {
         let wire_uri = match build_wire_uri(req) {
             Ok(u) => u,
-            Err(fault) => return TransportResult::LocalAbort(fault),
+            Err(fault) => return (TransportResult::LocalAbort(fault), None),
         };
         let auth_header = req
             .credential
@@ -920,7 +963,10 @@ impl SharedHttpTransport {
             );
         }
         if max_line_len > MAX_REQUEST_LINE_BYTES {
-            return TransportResult::LocalAbort(TransportFault::InvalidHeader);
+            return (
+                TransportResult::LocalAbort(TransportFault::InvalidHeader),
+                None,
+            );
         }
         let min_output_bytes = if max_line_len > TRANSPORT_INITIAL_OUTPUT_BYTES - 512 {
             TRANSPORT_OUTPUT_BUFFER_BYTES
@@ -931,7 +977,8 @@ impl SharedHttpTransport {
         let timeout_ms = req.timeout_ms.max(100);
         let timeout = Duration::from_millis(timeout_ms);
         let custom_timeout = (timeout_ms != self.default_timeout_ms).then_some(timeout);
-        let scope = SendScopeGuard::enter(Instant::now() + timeout, min_output_bytes);
+        let scope =
+            SendScopeGuard::enter(Instant::now() + timeout, min_output_bytes, pre_wire_gate);
 
         let result = match req.method {
             "GET" => apply_request_options(
@@ -997,7 +1044,12 @@ impl SharedHttpTransport {
                     r.call()
                 }
             }
-            _ => return TransportResult::LocalAbort(TransportFault::UnsupportedMethod),
+            _ => {
+                return (
+                    TransportResult::LocalAbort(TransportFault::UnsupportedMethod),
+                    None,
+                );
+            }
         };
 
         match result {
@@ -1005,11 +1057,14 @@ impl SharedHttpTransport {
                 let status = resp.status().as_u16();
                 let traffic_headers = extract_traffic_headers(resp.headers());
                 if has_unsupported_content_encoding(resp.headers()) {
-                    return TransportResult::PartialResponse {
-                        status,
-                        traffic_headers,
-                        fault: TransportFault::UnsupportedContentEncoding,
-                    };
+                    return (
+                        TransportResult::PartialResponse {
+                            status,
+                            traffic_headers,
+                            fault: TransportFault::UnsupportedContentEncoding,
+                        },
+                        None,
+                    );
                 }
                 let hint = resp
                     .headers()
@@ -1022,7 +1077,7 @@ impl SharedHttpTransport {
                     .into_body()
                     .into_reader()
                     .take((MAX_RESPONSE_BODY_BYTES + 1) as u64);
-                match reader.read_to_end(&mut body) {
+                let tr = match reader.read_to_end(&mut body) {
                     Ok(_) if body.len() > MAX_RESPONSE_BODY_BYTES => {
                         TransportResult::PartialResponse {
                             status,
@@ -1040,15 +1095,22 @@ impl SharedHttpTransport {
                         traffic_headers,
                         fault: TransportFault::ResponseInterrupted,
                     },
-                }
+                };
+                (tr, None)
             }
             Err(err) => {
                 let pre_dispatch = scope.stage() == STAGE_PRE_HTTP;
+                if pre_dispatch && let Some(reason) = scope.take_pre_wire_abort_reason() {
+                    return (
+                        TransportResult::LocalAbort(TransportFault::PreDispatchIo),
+                        Some(reason),
+                    );
+                }
                 let fault = classify_ureq_fault(&err, pre_dispatch);
                 if pre_dispatch {
-                    TransportResult::LocalAbort(fault)
+                    (TransportResult::LocalAbort(fault), None)
                 } else {
-                    TransportResult::Uncertain(fault)
+                    (TransportResult::Uncertain(fault), None)
                 }
             }
         }
@@ -1703,5 +1765,48 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn post_connect_pre_wire_gate_aborts_before_http_byte_zero() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_bytes = Arc::new(AtomicUsize::new(0));
+        let rx_clone = Arc::clone(&received_bytes);
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 256];
+                if let Ok(n) = stream.read(&mut buf) {
+                    rx_clone.fetch_add(n, Ordering::AcqRel);
+                }
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let policy = DestinationPolicy::LoopbackRelay(addr);
+        let shared = SharedHttpTransport::new(&policy, 2_000);
+        let req = HttpRequestSpec {
+            method: "POST",
+            base_url: &base_url,
+            resolved_path: "/charge",
+            headers: vec![],
+            body: Some(br#"{"amount":100}"#),
+            credential: None,
+            is_mutation: true,
+            timeout_ms: 2_000,
+        };
+        let gate: PreWireGateFn = Box::new(|| Err("pre_send_lifecycle_paused".to_owned()));
+        let (res, reason) = shared.execute_single_send_gated(&req, Some(gate));
+        assert!(matches!(
+            res,
+            TransportResult::LocalAbort(TransportFault::PreDispatchIo)
+        ));
+        assert_eq!(reason.as_deref(), Some("pre_send_lifecycle_paused"));
+        srv.join().unwrap();
+        assert_eq!(received_bytes.load(Ordering::Acquire), 0);
     }
 }

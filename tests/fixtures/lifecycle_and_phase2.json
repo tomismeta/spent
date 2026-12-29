@@ -1,0 +1,302 @@
+{
+  "fixture_version": 1,
+  "origin": "https://api.example.test",
+  "evidence_lattice_cases": [
+    { "from": "admitted", "evidence": "local_abort", "route_allows_lookup": false, "to": "aborted_local" },
+    { "from": "admitted", "evidence": "uncertain", "route_allows_lookup": false, "to": "outcome_unknown" },
+    { "from": "admitted", "evidence": "http_success_validated", "route_allows_lookup": false, "to": "http_success_validated" },
+    { "from": "admitted", "evidence": "http_refusal_validated", "route_allows_lookup": false, "to": "http_refusal_validated" },
+    { "from": "outcome_unknown", "evidence": "http_refusal_validated", "route_allows_lookup": false, "to": "http_refusal_validated" },
+    { "from": "outcome_unknown", "evidence": "execution_confirmed_operator", "route_allows_lookup": false, "to": "execution_confirmed" },
+    { "from": "outcome_unknown", "evidence": "execution_confirmed_lookup", "route_allows_lookup": true, "to": "execution_confirmed" },
+    { "from": "outcome_unknown", "evidence": "execution_confirmed_lookup", "route_allows_lookup": false, "to": "outcome_unknown" },
+    { "from": "outcome_unknown", "evidence": "not_executed", "route_allows_lookup": false, "to": "not_executed" },
+    { "from": "http_refusal_validated", "evidence": "uncertain", "route_allows_lookup": false, "to": "http_refusal_validated" },
+    { "from": "http_refusal_validated", "evidence": "http_refusal_validated", "route_allows_lookup": false, "to": "http_refusal_validated" },
+    { "from": "http_refusal_validated", "evidence": "http_success_validated", "route_allows_lookup": false, "to": "disputed" },
+    { "from": "http_refusal_validated", "evidence": "execution_confirmed_lookup", "route_allows_lookup": true, "to": "disputed" },
+    { "from": "http_refusal_validated", "evidence": "execution_confirmed_operator", "route_allows_lookup": false, "to": "disputed" },
+    { "from": "http_refusal_validated", "evidence": "not_executed", "route_allows_lookup": false, "to": "disputed" },
+    { "from": "http_refusal_validated", "evidence": "local_abort", "route_allows_lookup": false, "to": "disputed" },
+    { "from": "aborted_local", "evidence": "execution_confirmed_lookup", "route_allows_lookup": true, "to": "disputed" },
+    { "from": "not_executed", "evidence": "execution_confirmed_lookup", "route_allows_lookup": true, "to": "disputed" },
+    { "from": "disputed", "evidence": "http_success_validated", "route_allows_lookup": true, "to": "disputed" },
+    { "from": "disputed", "evidence": "http_refusal_validated", "route_allows_lookup": true, "to": "disputed" }
+  ],
+  "disposition_and_action_basis_matrix": [
+    {
+      "label": "disputed_overrides_closed_and_everything",
+      "action_basis": "unresolved",
+      "any_disputed": true,
+      "is_closed": true,
+      "expected_disposition": "disputed",
+      "expected_health_bucket": "unresolved_works",
+      "expected_next": "operator_required",
+      "expected_exit_code": 4
+    },
+    {
+      "label": "in_flight_normal",
+      "action_basis": "admitted",
+      "any_in_flight": true,
+      "failed_evidence_overlay": false,
+      "expected_disposition": "in_flight",
+      "expected_health_bucket": "in_flight",
+      "expected_next": "inspect",
+      "expected_exit_code": 2
+    },
+    {
+      "label": "in_flight_with_failed_evidence_overlay_becomes_outcome_unknown",
+      "action_basis": "admitted",
+      "any_in_flight": true,
+      "failed_evidence_overlay": true,
+      "expected_disposition": "outcome_unknown",
+      "expected_health_bucket": "unresolved_works",
+      "expected_next": "operator_required",
+      "expected_exit_code": 4
+    },
+    {
+      "label": "outcome_unknown",
+      "action_basis": "unresolved",
+      "any_unknown": true,
+      "expected_disposition": "outcome_unknown",
+      "expected_health_bucket": "unresolved_works",
+      "expected_next": "operator_required",
+      "expected_exit_code": 4
+    },
+    {
+      "label": "execution_confirmed",
+      "action_basis": "settled",
+      "any_execution_confirmed": true,
+      "expected_disposition": "execution_confirmed",
+      "expected_health_bucket": null,
+      "expected_next": "done",
+      "expected_exit_code": 0
+    },
+    {
+      "label": "http_success_validated",
+      "action_basis": "settled",
+      "any_http_success_validated": true,
+      "expected_disposition": "http_success_validated",
+      "expected_health_bucket": null,
+      "expected_next": "done",
+      "expected_exit_code": 0
+    },
+    {
+      "label": "http_refusal_validated",
+      "action_basis": "settled",
+      "any_http_refusal_validated": true,
+      "expected_disposition": "http_refusal_validated",
+      "expected_health_bucket": null,
+      "expected_next": "done",
+      "expected_exit_code": 3
+    },
+    {
+      "label": "not_executed_closed",
+      "action_basis": "settled",
+      "is_closed": true,
+      "current_rev_not_executed": true,
+      "expected_disposition": "not_executed_closed",
+      "expected_health_bucket": null,
+      "expected_next": "done",
+      "expected_exit_code": 3
+    },
+    {
+      "label": "after_not_executed_under_limits_is_replacement_required",
+      "action_basis": "after_not_executed",
+      "current_rev_not_executed": true,
+      "total_attempts": 1,
+      "revisions_used": 1,
+      "max_attempts_per_work": 4,
+      "max_revisions_per_work": 3,
+      "expected_disposition": "replacement_required",
+      "expected_health_bucket": "replacement_required",
+      "expected_next": "operator_required",
+      "expected_exit_code": 3
+    },
+    {
+      "label": "after_not_executed_at_revision_limit_is_blocked_capacity",
+      "action_basis": "after_not_executed",
+      "current_rev_not_executed": true,
+      "total_attempts": 2,
+      "revisions_used": 2,
+      "max_attempts_per_work": 4,
+      "max_revisions_per_work": 2,
+      "expected_disposition": "blocked_capacity",
+      "expected_health_bucket": "blocked_works",
+      "expected_next": "operator_required",
+      "expected_exit_code": 3
+    },
+    {
+      "label": "after_local_abort_at_attempt_limit_is_blocked_capacity",
+      "action_basis": "after_local_abort",
+      "total_attempts": 2,
+      "revisions_used": 1,
+      "current_rev_local_aborts": 2,
+      "max_attempts_per_work": 2,
+      "max_revisions_per_work": 3,
+      "max_local_aborts_per_revision": 3,
+      "expected_disposition": "blocked_capacity",
+      "expected_health_bucket": "blocked_works",
+      "expected_next": "operator_required",
+      "expected_exit_code": 3
+    },
+    {
+      "label": "after_local_abort_at_abort_limit_is_local_abort_limit",
+      "action_basis": "after_local_abort",
+      "total_attempts": 3,
+      "revisions_used": 1,
+      "current_rev_local_aborts": 3,
+      "max_attempts_per_work": 8,
+      "max_revisions_per_work": 3,
+      "max_local_aborts_per_revision": 3,
+      "expected_disposition": "local_abort_limit",
+      "expected_health_bucket": "blocked_works",
+      "expected_next": "operator_required",
+      "expected_exit_code": 3
+    },
+    {
+      "label": "after_local_abort_under_limits_is_eligible_retryable",
+      "action_basis": "after_local_abort",
+      "total_attempts": 1,
+      "revisions_used": 1,
+      "current_rev_local_aborts": 1,
+      "max_attempts_per_work": 8,
+      "max_revisions_per_work": 3,
+      "max_local_aborts_per_revision": 3,
+      "expected_disposition": "eligible",
+      "expected_health_bucket": "retryable_works",
+      "expected_next": "retry_same_request",
+      "expected_exit_code": 0
+    }
+  ],
+  "closeout_eligibility_cases": [
+    { "label": "close_after_confirmed_not_executed_replacement_required", "current_rev_not_executed": true, "all_current_rev_aborted_local": false, "has_pending_approval": false, "has_live_sender": false, "has_disputed_or_unknown_or_positive": false, "eligible": true },
+    { "label": "close_after_confirmed_not_executed_blocked_capacity", "current_rev_not_executed": true, "all_current_rev_aborted_local": false, "at_capacity_limit": true, "has_pending_approval": false, "has_live_sender": false, "has_disputed_or_unknown_or_positive": false, "eligible": true },
+    { "label": "close_after_exclusively_aborted_local_local_abort_limit", "current_rev_not_executed": false, "all_current_rev_aborted_local": true, "has_pending_approval": false, "has_live_sender": false, "has_disputed_or_unknown_or_positive": false, "eligible": true },
+    { "label": "reject_close_while_outcome_unknown", "current_rev_not_executed": false, "all_current_rev_aborted_local": false, "has_pending_approval": false, "has_live_sender": false, "has_disputed_or_unknown_or_positive": true, "eligible": false },
+    { "label": "reject_close_while_pending_approval_exists", "current_rev_not_executed": false, "all_current_rev_aborted_local": true, "has_pending_approval": true, "has_live_sender": false, "has_disputed_or_unknown_or_positive": false, "eligible": false },
+    { "label": "reject_close_while_live_sender_active", "current_rev_not_executed": true, "all_current_rev_aborted_local": false, "has_pending_approval": false, "has_live_sender": true, "has_disputed_or_unknown_or_positive": false, "eligible": false }
+  ],
+  "phase2_regression_vectors": [
+    {
+      "id": "P2-0",
+      "name": "replacement_required_visible_in_health_and_needs_action",
+      "setup": "work transitions outcome_unknown -> not_executed without replacement",
+      "expected": {
+        "health": "needs_operator",
+        "actions_replacement_required": 1,
+        "list_unresolved_count": 0,
+        "list_needs_action_count": 1
+      }
+    },
+    {
+      "id": "P2-1",
+      "name": "validated_402_refusal_terminal_without_unresolved_burn",
+      "setup": "route configures refusal statuses=[402] with exact 3 assertions; upstream returns 402 matching decline",
+      "expected": {
+        "exit_code": 3,
+        "error_code": "upstream_refused",
+        "next": "done",
+        "disposition": "http_refusal_validated",
+        "replayed_first": false,
+        "replayed_second": true,
+        "unresolved_attempts_delta": 0,
+        "allowance_debited": true,
+        "replace_permitted": false
+      }
+    },
+    {
+      "id": "P2-2a",
+      "name": "caller_withdraw_permanent_tombstone_and_anti_aba",
+      "setup": "above-threshold call creates pending apr-1; caller runs withdraw with exact apr-1; resubmission even below threshold fails permanently; repeated identical withdraw returns exit 0 done",
+      "expected": {
+        "withdraw_exit_code": 0,
+        "repeat_withdraw_exit_code": 0,
+        "resubmit_exit_code": 3,
+        "resubmit_error_code": "approval_withdrawn",
+        "resubmit_next": "done",
+        "wire_hits": 0
+      }
+    },
+    {
+      "id": "P2-2c",
+      "name": "denial_after_aborted_local_single_occupied_key",
+      "setup": "work hits aborted_local; retry creates pending approval; operator denies it",
+      "expected": {
+        "occupied_keys_delta_on_deny": 0,
+        "tombstone_blocks_future_dispatch": true,
+        "existing_attempts_preserved": true
+      }
+    },
+    {
+      "id": "P2-2d",
+      "name": "140_denials_no_approval_lane_dos_and_no_evicted_replay",
+      "setup": "deny 140 distinct keys in a row with short ttl; resubmit den-0 below threshold",
+      "expected": {
+        "all_140_denials_succeed": true,
+        "approvals_retained_after_denials": 0,
+        "resubmit_den0_exit_code": 3,
+        "resubmit_den0_error_code": "approval_denied",
+        "wire_hits": 0
+      }
+    },
+    {
+      "id": "P2-2e",
+      "name": "max_work_keys_enforced_at_enqueue_and_reservations_honor_ordinary_calls",
+      "setup": "max_work_keys=2; enqueue P1 and P2; ordinary call for K3 must fail max_work_keys_reached before admission",
+      "expected": {
+        "k3_exit_code": 2,
+        "k3_error_code": "max_work_keys_reached",
+        "k3_next": "operator_required",
+        "p1_and_p2_approve_convert_reservations": true
+      }
+    },
+    {
+      "id": "P2-2f",
+      "name": "rotation_strict_invalidation_surfaced_on_inspect_and_continuation_avoids_self_deferral",
+      "setup": "verify_on_change with min_spacing_ms=500; rotate cred A -> cred B same principal while approval pending; triggering read waits one legal slot instead of returning min_spacing; inspect surfaces invalidated + credential_drift",
+      "expected": {
+        "triggering_read_exit_code": 0,
+        "inspect_approval_state": "invalidated",
+        "inspect_invalidation_reason": "credential_drift",
+        "local_replay_during_drift_wire_hits": 0
+      }
+    },
+    {
+      "id": "P2-3",
+      "name": "cumulative_replacement_debit_and_blocked_capacity_closeout",
+      "setup": "max_revisions_per_work=2; rev0 and rev1 both not_executed -> blocked_capacity; standalone resolve --close transitions to not_executed_closed",
+      "expected": {
+        "sum_debit_cumulative": true,
+        "pre_close_disposition": "blocked_capacity",
+        "close_exit_code": 0,
+        "post_close_disposition": "not_executed_closed",
+        "post_close_health": "ok"
+      }
+    },
+    {
+      "id": "P2-4",
+      "name": "positive_lookup_http_200_only_contradiction_discovery_and_215_work_cursor_paging",
+      "setup": "lookup returns 201 -> stays unknown; lookup returns 200 matching prior aborted_local -> disputed; 215 unresolved works paged with limit=200 + cursor returns all 215 with zero duplicates or omissions",
+      "expected": {
+        "lookup_201_stays_unknown": true,
+        "lookup_aborted_local_match_disputed": true,
+        "page1_count": 200,
+        "page1_has_more": true,
+        "page2_count": 15,
+        "page2_has_more": false,
+        "page2_next_cursor": null
+      }
+    }
+  ],
+  "eight_projection_refinement_stages": [
+    "persisted_rows",
+    "pure_summary",
+    "fast_replay",
+    "agent_inspect",
+    "admin_inspect",
+    "filtered_list",
+    "health_counts",
+    "restart_recovery"
+  ]
+}

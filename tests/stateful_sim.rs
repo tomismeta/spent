@@ -88,7 +88,7 @@ impl BlindWireOracle {
                     Some((acc_id, rec_id)) => (
                         200,
                         format!(
-                            r#"{{"attempt_ref":"{token}","acceptance_id":"{acc_id}","receipt":{rec_id}}}"#
+                            r#"{{"attempt_ref":"{token}","execution_id":"{acc_id}","receipt":{rec_id}}}"#
                         ),
                     ),
                     None => (404, r#"{"error":"not_found"}"#.to_owned()),
@@ -340,7 +340,7 @@ receipt_pointer = "/id"
 path = "/lookup/{{attempt_ref}}"
 correlation_header = "X-Spent-Attempt-Ref"
 match_attempt_ref_pointer = "/attempt_ref"
-acceptance_id_pointer = "/acceptance_id"
+execution_id_pointer = "/execution_id"
 receipt_pointer = "/receipt"
 max_lookups = 4
 
@@ -505,7 +505,14 @@ receipt_pointer = "/id"
                         "{step}:blind_lookup({wk},{aref},exit={})",
                         r.exit_code
                     ));
-                    if r.exit_code == 0 && r.status == "accepted" {
+                    if r.exit_code == 0
+                        && r.data
+                            .as_ref()
+                            .and_then(|d| d.get("attempt"))
+                            .and_then(|a| a.get("state"))
+                            .and_then(Value::as_str)
+                            == Some("execution_confirmed")
+                    {
                         settled_positive_keys.insert(wk, true);
                         unknown_keys.insert(wk, false);
                     }
@@ -542,6 +549,7 @@ receipt_pointer = "/id"
                             AdminRequest::ResolveNotExecuted {
                                 attempt_ref: aref.clone(),
                                 reason: "sim-race".into(),
+                                close: false,
                                 confirm: true,
                             },
                         );
@@ -549,7 +557,7 @@ receipt_pointer = "/id"
                             race.exit_code, 3,
                             "racing resolve must refuse! seed={seed} trace={trace:?}"
                         );
-                        assert_eq!(race.status, "reconciliation_in_progress");
+                        assert_eq!(race.error_code(), Some("reconciliation_in_progress"));
                         let _ = tx_rel.send(());
                         true
                     } else {
@@ -562,7 +570,15 @@ receipt_pointer = "/id"
                         "{step}:concurrent_lookup_race({target_wk},{aref},raced={raced},exit={})",
                         lk_res.exit_code
                     ));
-                    if lk_res.exit_code == 0 && lk_res.status == "accepted" {
+                    if lk_res.exit_code == 0
+                        && lk_res
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("attempt"))
+                            .and_then(|a| a.get("state"))
+                            .and_then(Value::as_str)
+                            == Some("execution_confirmed")
+                    {
                         settled_positive_keys.insert(target_wk, true);
                         unknown_keys.insert(target_wk, false);
                     }
@@ -574,10 +590,10 @@ receipt_pointer = "/id"
                 if let Some(aref) = latest_attempt_for_key.get(wk).cloned() {
                     let r = daemon.handle_admin_request(
                         euid(),
-                        AdminRequest::ResolveAccepted {
+                        AdminRequest::ResolveExecuted {
                             attempt_ref: aref.clone(),
                             reason: "sim-op-acc".into(),
-                            acceptance_id: None,
+                            execution_id: None,
                             confirm: true,
                         },
                     );
@@ -585,7 +601,14 @@ receipt_pointer = "/id"
                         "{step}:op_accepted({wk},{aref},exit={})",
                         r.exit_code
                     ));
-                    if r.exit_code == 0 && r.status == "accepted" {
+                    if r.exit_code == 0
+                        && r.data
+                            .as_ref()
+                            .and_then(|d| d.get("attempt"))
+                            .and_then(|a| a.get("state"))
+                            .and_then(Value::as_str)
+                            == Some("execution_confirmed")
+                    {
                         settled_positive_keys.insert(wk, true);
                         unknown_keys.insert(wk, false);
                     }
@@ -598,6 +621,7 @@ receipt_pointer = "/id"
                         AdminRequest::ResolveNotExecuted {
                             attempt_ref: aref.clone(),
                             reason: "sim-op-ne".into(),
+                            close: false,
                             confirm: true,
                         },
                     );
@@ -684,7 +708,7 @@ receipt_pointer = "/id"
         },
     );
     assert_eq!(drained_rej.exit_code, 2);
-    assert_eq!(drained_rej.status, "shutting_down");
+    assert_eq!(drained_rej.error_code(), Some("shutting_down"));
     assert_eq!(oracle.total_physical_writes(), writes_before_drain);
     oracle.assert_at_most_once_per_revision(seed, &trace);
     drop(d_drain);
@@ -790,7 +814,10 @@ receipt_pointer = "/id"
             },
         );
         assert_eq!(r2.exit_code, 0);
-        assert_eq!(r2.replayed, Some(true));
+        assert_eq!(
+            r2.data.as_ref().unwrap()["replayed"],
+            serde_json::json!(true)
+        );
     }
     drop(d1);
     let d2 = TargetDaemon::open(canon, Some(&anchor)).unwrap();
@@ -808,7 +835,10 @@ receipt_pointer = "/id"
             },
         );
         assert_eq!(r3.exit_code, 0);
-        assert_eq!(r3.replayed, Some(true));
+        assert_eq!(
+            r3.data.as_ref().unwrap()["replayed"],
+            serde_json::json!(true)
+        );
     }
     assert_eq!(oracle.total_physical_writes(), 2);
     oracle.assert_at_most_once_per_revision(0, &[]);
@@ -908,7 +938,11 @@ ttl_secs = 600
                 "https://api.example.com",
                 "unbound",
                 &pd,
-                Some(("amount", "currency", "usd")),
+                Some(spent::storage::SumDomainSpec::BodyField {
+                    field: "amount",
+                    unit_field: "currency",
+                    unit_value: "usd",
+                }),
                 Some(&anchor),
             )
             .unwrap(),
@@ -961,8 +995,12 @@ ttl_secs = 600
                         },
                     );
                     oracle.clear_pending_actions();
-                    trace.push(format!("{step}:call({wk},amt={amt},st={})", resp.status));
-                    if resp.status == "approval_pending"
+                    trace.push(format!(
+                        "{step}:call({wk},amt={amt},ec={},err={:?})",
+                        resp.exit_code,
+                        resp.error_code()
+                    ));
+                    if resp.error_code() == Some("approval_pending")
                         && let Some(aref) = resp
                             .data
                             .as_ref()
@@ -1007,7 +1045,7 @@ ttl_secs = 600
                         },
                     );
                     assert_eq!(bad_tpl.exit_code, 1);
-                    assert_eq!(bad_tpl.status, "work_key_mismatch");
+                    assert_eq!(bad_tpl.error_code(), Some("work_key_mismatch"));
                 }
                 3 | 4 => {
                     if let Some(aref) = pending_refs.first().cloned() {
@@ -1017,10 +1055,15 @@ ttl_secs = 600
                             AdminRequest::Approve {
                                 approval_ref: aref.clone(),
                                 confirm: true,
+                                wait_secs: 0,
                             },
                         );
-                        trace.push(format!("{step}:approve({aref},st={})", resp.status));
-                        if resp.status == "in_flight" {
+                        trace.push(format!(
+                            "{step}:approve({aref},ec={},err={:?})",
+                            resp.exit_code,
+                            resp.error_code()
+                        ));
+                        if resp.error_code() == Some("in_flight") {
                             assert!(
                                 consumed_approvals.insert(aref.clone()),
                                 "approval {aref} consumed twice! seed={seed_idx} trace={trace:?}"
@@ -1046,12 +1089,14 @@ ttl_secs = 600
                             }
                             pending_refs.retain(|p| p != &aref);
                         } else if matches!(
-                            resp.status.as_str(),
-                            "approval_consumed"
-                                | "approval_denied"
-                                | "approval_invalidated"
-                                | "approval_expired"
-                                | "approval_not_found"
+                            resp.error_code(),
+                            Some(
+                                "approval_consumed"
+                                    | "approval_denied"
+                                    | "approval_invalidated"
+                                    | "approval_expired"
+                                    | "approval_not_found"
+                            )
                         ) {
                             pending_refs.retain(|p| p != &aref);
                         }
@@ -1067,7 +1112,11 @@ ttl_secs = 600
                                 reason: format!("sim-deny-{step}"),
                             },
                         );
-                        trace.push(format!("{step}:deny({aref},st={})", resp.status));
+                        trace.push(format!(
+                            "{step}:deny({aref},ec={},err={:?})",
+                            resp.exit_code,
+                            resp.error_code()
+                        ));
                     }
                 }
                 6 => {
@@ -1086,6 +1135,7 @@ ttl_secs = 600
                             AdminRequest::ResolveNotExecuted {
                                 attempt_ref: u_att.clone(),
                                 reason: "sim-nonexec".into(),
+                                close: false,
                                 confirm: true,
                             },
                         );
@@ -1104,7 +1154,11 @@ ttl_secs = 600
                                 },
                             );
                             oracle.clear_pending_actions();
-                            trace.push(format!("{step}:gated_replace({u_wk},st={})", rep.status));
+                            trace.push(format!(
+                                "{step}:gated_replace({u_wk},ec={},err={:?})",
+                                rep.exit_code,
+                                rep.error_code()
+                            ));
                         }
                     }
                 }
@@ -1115,6 +1169,7 @@ ttl_secs = 600
                             route: None,
                             since_unix: None,
                             limit: Some(50),
+                            cursor: None,
                             scope: AdminListScope::PendingApprovals,
                         },
                     );

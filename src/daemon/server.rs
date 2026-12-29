@@ -9,7 +9,7 @@ use crate::ipc::{
 };
 use crate::os::{
     egid, euid, fchmod_fd, fchown_gid, harden_process, lchown_gid, mkdirat_mode,
-    openat_dir_nofollow, peer_credentials, unlink_in_dir, wait_readable_fd,
+    openat_dir_nofollow, peer_credentials, poll_readable_or_wake, unlink_in_dir,
 };
 use crate::route::{ConfigError, TargetConfig};
 use crate::storage::{LifecycleState, default_anchor_dir_path};
@@ -23,7 +23,7 @@ use std::os::fd::AsFd;
 use std::os::linux::net::SocketAddrExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixDatagram};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -372,8 +372,92 @@ fn reject_connection(mut stream: UnixStream, code: AdmissionCode) {
 }
 
 fn file_is_private_to_uid(path: &Path, owner_uid: u32) -> Option<bool> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    Some(meta.is_file() && meta.uid() == owner_uid && (meta.mode() & 0o7077) == 0)
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Some(
+            meta.is_file()
+                && meta.uid() == owner_uid
+                && matches!(meta.mode() & 0o7777, 0o600 | 0o400),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(false),
+    }
+}
+
+fn check_sensitive_files_private(
+    canonical_root: &Path,
+    uid: u32,
+    credential_file: Option<&str>,
+    notes: &mut Vec<String>,
+) -> bool {
+    let mut sensitive_private = true;
+    for rel in [
+        "target.toml",
+        "effects.sqlite3",
+        "effects.sqlite3-wal",
+        "effects.sqlite3-shm",
+        "effects.sqlite3-journal",
+    ] {
+        if let Some(ok) = file_is_private_to_uid(&canonical_root.join(rel), uid)
+            && !ok
+        {
+            sensitive_private = false;
+            notes.push(format!(
+                "{rel} is not strictly private to controller uid {uid} (expected 0600/0400)"
+            ));
+        }
+    }
+    if let Some(cf) = credential_file
+        && let Some(ok) = file_is_private_to_uid(&canonical_root.join(cf), uid)
+        && !ok
+    {
+        sensitive_private = false;
+        notes.push(format!(
+            "credential file '{cf}' is not strictly private to controller uid {uid}"
+        ));
+    }
+    sensitive_private
+}
+
+fn check_three_account_subdir(
+    dir_path: &Path,
+    sock_name: &str,
+    owner_uid: u32,
+    notes: &mut Vec<String>,
+) -> Option<(u32, bool)> {
+    let meta = match fs::symlink_metadata(dir_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            notes.push(format!("cannot stat {}: {e}", dir_path.display()));
+            return None;
+        }
+    };
+    if !meta.file_type().is_dir() || meta.uid() != owner_uid || (meta.mode() & 0o7777) != 0o710 {
+        return None;
+    }
+    let dir_gid = meta.gid();
+    let mut sock_ok = true;
+    let sock_path = dir_path.join(sock_name);
+    match fs::symlink_metadata(&sock_path) {
+        Ok(sm) => {
+            if !sm.file_type().is_socket()
+                || sm.uid() != owner_uid
+                || sm.gid() != dir_gid
+                || (sm.mode() & 0o7777) != 0o660
+            {
+                sock_ok = false;
+                notes.push(format!(
+                    "{sock_name} does not match expected three-account socket custody (uid {owner_uid}, gid {dir_gid}, mode 0660)"
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            sock_ok = false;
+            notes.push(format!("cannot stat {sock_name}: {e}"));
+        }
+    }
+    Some((dir_gid, sock_ok))
 }
 
 pub fn inspect_custody_mode(
@@ -384,7 +468,7 @@ pub fn inspect_custody_mode(
     let mut notes = Vec::new();
     let uid = euid();
     let gid = egid();
-    let Ok(root_meta) = fs::metadata(canonical_root) else {
+    let Ok(root_meta) = fs::symlink_metadata(canonical_root) else {
         return CustodyReport {
             mode: CustodyMode::SingleUid,
             isolation_mode: "single_uid",
@@ -398,7 +482,7 @@ pub fn inspect_custody_mode(
             notes: vec!["cannot stat canonical root".into()],
         };
     };
-    let mode = root_meta.mode() & 0o777;
+    let mode = root_meta.mode() & 0o7777;
 
     if root_meta.uid() != uid {
         notes.push(format!(
@@ -406,34 +490,93 @@ pub fn inspect_custody_mode(
             root_meta.uid()
         ));
     }
+
+    if root_meta.uid() == uid && mode == 0o711 {
+        let admin_dir = check_three_account_subdir(
+            &canonical_root.join("admin"),
+            "admin.sock",
+            uid,
+            &mut notes,
+        );
+        let agent_dir = check_three_account_subdir(
+            &canonical_root.join("agent"),
+            "agent.sock",
+            uid,
+            &mut notes,
+        );
+        if let (Some((operator_gid, admin_sock_ok)), Some((agent_gid, agent_sock_ok))) =
+            (admin_dir, agent_dir)
+            && operator_gid != agent_gid
+        {
+            let sensitive_private =
+                check_sensitive_files_private(canonical_root, uid, credential_file, &mut notes)
+                    && admin_sock_ok
+                    && agent_sock_ok;
+            let (cred_custody, cred_status) = if sensitive_private {
+                (true, "isolated")
+            } else {
+                (false, "unverified")
+            };
+            let (op_sep, op_status) = match operator_uid {
+                Some(op) if op != 0 && op != uid => {
+                    notes.push(format!(
+                        "three-account mode active (root 0711, admin/ 0710 gid {operator_gid}, agent/ 0710 gid {agent_gid}, operator uid {op})"
+                    ));
+                    (
+                        sensitive_private,
+                        if sensitive_private {
+                            "isolated"
+                        } else {
+                            "unverified"
+                        },
+                    )
+                }
+                _ => {
+                    notes.push(format!(
+                        "three-account directory layout active (root 0711, admin/ gid {operator_gid}, agent/ gid {agent_gid}); configure non-zero distinct target.operator_uid for operator delegation"
+                    ));
+                    (
+                        sensitive_private,
+                        if sensitive_private {
+                            "isolated"
+                        } else {
+                            "unverified"
+                        },
+                    )
+                }
+            };
+            return CustodyReport {
+                mode: CustodyMode::ThreeAccount {
+                    operator_gid,
+                    agent_gid,
+                },
+                isolation_mode: "three_account",
+                duplicate_fence: true,
+                credential_custody: cred_custody,
+                credential_custody_status: cred_status,
+                operator_separation: op_sep,
+                operator_separation_status: op_status,
+                controller_uid: uid,
+                operator_uid,
+                notes,
+            };
+        }
+        notes.push(
+            "root mode 0711 requires controller-owned 0710 admin/ and agent/ subdirectories with disjoint groups for three-account custody"
+                .into(),
+        );
+    }
+
     if (mode & 0o007) != 0 {
         notes.push(format!(
-            "root is world-accessible ({mode:o}); tighten to 0710 or 0700"
+            "root is world-accessible ({mode:o}); tighten to 0711 (three-account), 0710, or 0700"
         ));
     }
 
     let is_two_uid = root_meta.uid() == uid && mode == 0o710 && root_meta.gid() != gid;
     if is_two_uid {
-        let mut sensitive_private = true;
-        for rel in ["target.toml", "effects.sqlite3"] {
-            if let Some(ok) = file_is_private_to_uid(&canonical_root.join(rel), uid)
-                && !ok
-            {
-                sensitive_private = false;
-                notes.push(format!(
-                    "{rel} is not strictly private to controller uid {uid} (expected 0600/0400)"
-                ));
-            }
-        }
-        if let Some(cf) = credential_file
-            && let Some(ok) = file_is_private_to_uid(&canonical_root.join(cf), uid)
-            && !ok
-        {
-            sensitive_private = false;
-            notes.push(format!(
-                "credential file '{cf}' is not strictly private to controller uid {uid}"
-            ));
-        }
+        let sensitive_private =
+            check_sensitive_files_private(canonical_root, uid, credential_file, &mut notes);
 
         let (cred_custody, cred_status) = if sensitive_private {
             (true, "isolated")
@@ -518,11 +661,11 @@ pub fn verify_approval_custody(
         config.target.operator_uid,
         config.target.auth.credential_file.as_deref(),
     );
-    if !matches!(custody.mode, CustodyMode::TwoUid { .. }) || !custody.credential_custody {
+    if !custody.mode.is_isolated_multi_account() || !custody.credential_custody {
         return Err(ConfigError::new(
             "target",
             "approval_requires_distinct_agent_uid",
-            "routes declaring [approval] require two-UID custody (controller-owned 0710 root with distinct agent group and 0600/0400 config, database, and credential files)",
+            "routes declaring [approval] require multi-account custody (three-account 0711 root with disjoint 0710 admin/ and agent/, or two-UID 0710 root, plus 0600/0400 config, database, and credential files)",
         ));
     }
     let anchor_dir = match anchor_base {
@@ -530,22 +673,50 @@ pub fn verify_approval_custody(
         None => default_anchor_dir_path()
             .map_err(|e| ConfigError::new("target", "approval_requires_distinct_agent_uid", e))?,
     };
-    if let Ok(meta) = fs::symlink_metadata(&anchor_dir)
-        && (!meta.is_dir() || meta.uid() != euid() || (meta.mode() & 0o077) != 0)
-    {
-        return Err(ConfigError::new(
-            "target",
-            "approval_requires_distinct_agent_uid",
-            format!(
-                "witness anchor directory {} must be controller-owned mode 0700",
-                anchor_dir.display()
-            ),
-        ));
+    match fs::symlink_metadata(&anchor_dir) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.uid() != euid() || (meta.mode() & 0o7777) != 0o700 {
+                return Err(ConfigError::new(
+                    "target",
+                    "approval_requires_distinct_agent_uid",
+                    format!(
+                        "witness anchor directory {} must be controller-owned mode 0700",
+                        anchor_dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(ConfigError::new(
+                "target",
+                "approval_requires_distinct_agent_uid",
+                format!(
+                    "cannot stat witness anchor directory {}: {e}",
+                    anchor_dir.display()
+                ),
+            ));
+        }
     }
     Ok(())
 }
 
 impl TargetDaemon {
+    pub(super) fn verify_live_multi_account_custody(&self) -> Result<(), &'static str> {
+        let custody = inspect_custody_mode(
+            &self.canonical.path,
+            self.config.target.operator_uid,
+            self.config.target.auth.credential_file.as_deref(),
+        );
+        if !self.custody.is_isolated_multi_account()
+            || custody.mode != self.custody
+            || !custody.credential_custody
+        {
+            return Err("multi-account custody validation failed");
+        }
+        Ok(())
+    }
+
     pub(super) fn peer_is_authorized_admin(&self, peer_uid: u32) -> bool {
         peer_uid == self.controller_uid || self.config.target.operator_uid == Some(peer_uid)
     }
@@ -556,7 +727,9 @@ impl TargetDaemon {
         }
         match self.custody {
             CustodyMode::SingleUid => false,
-            CustodyMode::TwoUid { agent_gid } => peer_gid == agent_gid,
+            CustodyMode::TwoUid { agent_gid } | CustodyMode::ThreeAccount { agent_gid, .. } => {
+                peer_gid == agent_gid
+            }
         }
     }
 
@@ -570,21 +743,48 @@ impl TargetDaemon {
     ) -> Result<(), String> {
         harden_process().map_err(|e| format!("process hardening failed: {e}"))?;
 
-        let (agent_dir_mode, agent_sock_mode, two_uid_gid) = match self.custody {
-            CustodyMode::TwoUid { agent_gid } => (0o750, 0o660, Some(agent_gid)),
-            CustodyMode::SingleUid => (0o700, 0o600, None),
-        };
         let delegated_operator = self
             .config
             .target
             .operator_uid
             .is_some_and(|op| op != self.controller_uid);
-        let (admin_dir_mode, admin_sock_mode) = if delegated_operator {
-            (0o710, 0o660)
-        } else {
-            (0o700, 0o600)
-        };
         let ops_gid = egid();
+        let (
+            agent_dir_mode,
+            agent_sock_mode,
+            agent_gid,
+            admin_dir_mode,
+            admin_sock_mode,
+            admin_gid,
+        ) = match self.custody {
+            CustodyMode::ThreeAccount {
+                operator_gid,
+                agent_gid,
+            } => (
+                0o710,
+                0o660,
+                Some(agent_gid),
+                0o710,
+                0o660,
+                Some(operator_gid),
+            ),
+            CustodyMode::TwoUid { agent_gid } => (
+                0o750,
+                0o660,
+                Some(agent_gid),
+                if delegated_operator { 0o710 } else { 0o700 },
+                if delegated_operator { 0o660 } else { 0o600 },
+                delegated_operator.then_some(ops_gid),
+            ),
+            CustodyMode::SingleUid => (
+                0o700,
+                0o600,
+                None,
+                if delegated_operator { 0o710 } else { 0o700 },
+                if delegated_operator { 0o660 } else { 0o600 },
+                delegated_operator.then_some(ops_gid),
+            ),
+        };
 
         let (agent_dir_fd, admin_dir_fd) = {
             let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -611,12 +811,8 @@ impl TargetDaemon {
                     }
                     Ok(fd)
                 };
-            let agent_fd = ensure_subdir("agent", agent_dir_mode, two_uid_gid)?;
-            let admin_fd = ensure_subdir(
-                "admin",
-                admin_dir_mode,
-                delegated_operator.then_some(ops_gid),
-            )?;
+            let agent_fd = ensure_subdir("agent", agent_dir_mode, agent_gid)?;
+            let admin_fd = ensure_subdir("admin", admin_dir_mode, admin_gid)?;
             (agent_fd, admin_fd)
         };
 
@@ -628,7 +824,7 @@ impl TargetDaemon {
         let admin_listener = UnixListener::bind(&self.canonical.admin_socket)
             .map_err(|e| format!("bind admin.sock: {e}"))?;
 
-        if let Some(gid) = two_uid_gid {
+        if let Some(gid) = agent_gid {
             let sm = fs::symlink_metadata(&self.canonical.agent_socket)
                 .map_err(|e| format!("stat agent.sock: {e}"))?;
             if sm.gid() != gid {
@@ -636,12 +832,12 @@ impl TargetDaemon {
                     .map_err(|e| format!("chgrp agent.sock to gid {gid}: {e}"))?;
             }
         }
-        if delegated_operator {
+        if let Some(gid) = admin_gid {
             let sm = fs::symlink_metadata(&self.canonical.admin_socket)
                 .map_err(|e| format!("stat admin.sock: {e}"))?;
-            if sm.gid() != ops_gid {
-                lchown_gid(&self.canonical.admin_socket, ops_gid)
-                    .map_err(|e| format!("chgrp admin.sock to gid {ops_gid}: {e}"))?;
+            if sm.gid() != gid {
+                lchown_gid(&self.canonical.admin_socket, gid)
+                    .map_err(|e| format!("chgrp admin.sock to gid {gid}: {e}"))?;
             }
         }
         fs::set_permissions(
@@ -828,7 +1024,7 @@ impl TargetDaemon {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    wait_readable_fd(listener.as_fd(), 100);
+                    poll_readable_or_wake(listener.as_fd(), self.shutdown_wake.read_fd());
                 }
                 Err(_) => {
                     thread::sleep(Duration::from_millis(50));
@@ -926,26 +1122,57 @@ impl TargetDaemon {
                 &params_json,
                 wait_secs,
             ),
+            AgentRequest::Withdraw {
+                work_key,
+                approval_ref,
+            } => self.op_withdraw(peer_uid, &work_key, &approval_ref),
             AgentRequest::InspectWork { work_key } => self.op_inspect(peer_uid, &work_key),
             AgentRequest::List {
                 route,
                 since_unix,
                 limit,
+                cursor,
                 scope,
             } => self.op_list(
                 peer_uid,
+                false,
                 route.as_deref(),
                 since_unix,
                 limit.unwrap_or(50),
+                cursor.as_deref(),
                 scope == AgentListScope::UnresolvedWorks,
             ),
         }
     }
 
     pub fn handle_admin_request(self: &Arc<Self>, peer_uid: u32, req: AdminRequest) -> IpcResponse {
+        let mutates_authority = matches!(
+            req,
+            AdminRequest::Approve { .. }
+                | AdminRequest::Deny { .. }
+                | AdminRequest::Pause { .. }
+                | AdminRequest::Resume
+                | AdminRequest::ResolveLookup { .. }
+                | AdminRequest::ResolveExecuted { .. }
+                | AdminRequest::ResolveNotExecuted { .. }
+                | AdminRequest::ResolveClose { .. }
+                | AdminRequest::ResolveReplace { .. }
+        );
+        if mutates_authority
+            && self.custody.is_isolated_multi_account()
+            && self.verify_live_multi_account_custody().is_err()
+        {
+            return IpcResponse::refused(
+                "unauthorized",
+                "authority-changing command rejected: live multi-account VFS custody validation failed",
+                None,
+            );
+        }
         match req {
             AdminRequest::Health => self.op_health(),
-            AdminRequest::InspectWork { work_key } => self.op_admin_inspect(&work_key),
+            AdminRequest::InspectWork { work_key, cursor } => {
+                self.op_admin_inspect(peer_uid, &work_key, cursor.as_deref())
+            }
             AdminRequest::InspectApproval { approval_ref } => {
                 self.op_admin_inspect_approval(&approval_ref)
             }
@@ -953,28 +1180,38 @@ impl TargetDaemon {
                 route,
                 since_unix,
                 limit,
+                cursor,
                 scope,
-            } => {
-                if scope == AdminListScope::PendingApprovals {
-                    self.op_admin_list_pending_approvals(
-                        route.as_deref(),
-                        since_unix,
-                        limit.unwrap_or(50),
-                    )
-                } else {
-                    self.op_list(
-                        peer_uid,
-                        route.as_deref(),
-                        since_unix,
-                        limit.unwrap_or(50),
-                        scope == AdminListScope::UnresolvedWorks,
-                    )
-                }
-            }
+            } => match scope {
+                AdminListScope::PendingApprovals => self.op_admin_list_pending_approvals(
+                    peer_uid,
+                    route.as_deref(),
+                    since_unix,
+                    limit.unwrap_or(50),
+                    cursor.as_deref(),
+                ),
+                AdminListScope::NeedsAction => self.op_admin_list_needs_action(
+                    peer_uid,
+                    route.as_deref(),
+                    since_unix,
+                    limit.unwrap_or(50),
+                    cursor.as_deref(),
+                ),
+                AdminListScope::Works | AdminListScope::UnresolvedWorks => self.op_list(
+                    peer_uid,
+                    true,
+                    route.as_deref(),
+                    since_unix,
+                    limit.unwrap_or(50),
+                    cursor.as_deref(),
+                    scope == AdminListScope::UnresolvedWorks,
+                ),
+            },
             AdminRequest::Approve {
                 approval_ref,
                 confirm,
-            } => self.op_approve(peer_uid, &approval_ref, confirm),
+                wait_secs,
+            } => self.op_approve(peer_uid, &approval_ref, confirm, wait_secs),
             AdminRequest::Deny {
                 approval_ref,
                 reason,
@@ -1002,16 +1239,13 @@ impl TargetDaemon {
                 {
                     return *resp;
                 }
-                inner.binding_verified_this_boot = false;
-                inner.binding_epoch = inner.binding_epoch.wrapping_add(1);
+                inner.advance_binding_epoch();
                 let res = match self.set_lifecycle_committed(
                     &mut inner,
                     LifecycleState::Paused,
                     Some(why),
                 ) {
-                    Ok(()) => {
-                        IpcResponse::ok("paused", json!({ "lifecycle": "paused", "reason": why }))
-                    }
+                    Ok(()) => IpcResponse::ok(json!({ "lifecycle": "paused", "reason": why })),
                     Err(e) => {
                         self.latch_fault(&mut inner, format!("pause_persist_failed:{e}"));
                         IpcResponse::uncertain("storage_error", e, None)
@@ -1022,23 +1256,29 @@ impl TargetDaemon {
             }
             AdminRequest::Resume => self.op_resume(),
             AdminRequest::ResolveLookup { attempt_ref } => self.op_resolve_lookup(&attempt_ref),
-            AdminRequest::ResolveAccepted {
+            AdminRequest::ResolveExecuted {
                 attempt_ref,
                 reason,
-                acceptance_id,
+                execution_id,
                 confirm,
-            } => self.op_resolve_accepted(
+            } => self.op_resolve_executed(
                 peer_uid,
                 &attempt_ref,
                 &reason,
-                acceptance_id.as_deref(),
+                execution_id.as_deref(),
                 confirm,
             ),
             AdminRequest::ResolveNotExecuted {
                 attempt_ref,
                 reason,
+                close,
                 confirm,
-            } => self.op_resolve_not_executed(peer_uid, &attempt_ref, &reason, confirm),
+            } => self.op_resolve_not_executed(peer_uid, &attempt_ref, &reason, close, confirm),
+            AdminRequest::ResolveClose {
+                attempt_ref,
+                reason,
+                confirm,
+            } => self.op_resolve_close(peer_uid, &attempt_ref, &reason, confirm),
             AdminRequest::ResolveReplace {
                 attempt_ref,
                 params_json,
@@ -1120,6 +1360,182 @@ mod pool_tests {
 
         pool.close();
         assert!(pool.dispatch(None, 1).is_err());
+    }
+
+    #[test]
+    fn three_account_custody_and_wakeable_idle_drain_under_20ms() {
+        use super::{CustodyMode, TargetDaemon, inspect_custody_mode, verify_approval_custody};
+        use crate::ipc::{AdminRequest, IpcCallKind, MAX_IPC_REQUEST_BYTES, send_ipc_request};
+        use crate::os::{
+            canonicalize_root_and_check_sockets, egid, euid, lchown_gid, random_uuid_v4,
+        };
+        use crate::route::TargetConfig;
+        use crate::storage::AuthorityStore;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        let id = random_uuid_v4().unwrap();
+        let base = PathBuf::from(format!("/tmp/spent-custody-{}", &id[..8]));
+        let root = base.join("r");
+        let anchor = base.join("a");
+        fs::create_dir_all(root.join("admin")).unwrap();
+        fs::create_dir_all(root.join("agent")).unwrap();
+        fs::create_dir_all(&anchor).unwrap();
+        fs::set_permissions(&anchor, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cfg_str = format!(
+            "[target]\norigin = \"https://api.example.com\"\noperator_uid = {}\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/pay\"\nbody_allowed = [\"amount\"]\nbody_required = [\"amount\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.pay.approval]\nttl_secs = 300\n",
+            euid().saturating_add(1)
+        );
+        fs::write(root.join("target.toml"), &cfg_str).unwrap();
+        fs::set_permissions(root.join("target.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg = TargetConfig::parse_str(&cfg_str).unwrap();
+        let pd = cfg.policy_digest().unwrap();
+        let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+        let store = AuthorityStore::init(
+            &canon.path,
+            &cfg.target.origin,
+            "none",
+            &pd,
+            None,
+            Some(&anchor),
+        )
+        .unwrap();
+        drop(store);
+
+        let cur_gid = egid();
+        let alt_gid = std::process::Command::new("id")
+            .arg("-G")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| {
+                s.split_whitespace()
+                    .filter_map(|t| t.parse::<u32>().ok())
+                    .find(|&g| g != cur_gid)
+            });
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o711)).unwrap();
+        fs::set_permissions(root.join("admin"), fs::Permissions::from_mode(0o710)).unwrap();
+        fs::set_permissions(root.join("agent"), fs::Permissions::from_mode(0o710)).unwrap();
+
+        let same_gid_rep = inspect_custody_mode(&canon.path, cfg.target.operator_uid, None);
+        assert_eq!(same_gid_rep.mode, CustodyMode::SingleUid);
+
+        if let Some(agent_gid) = alt_gid {
+            lchown_gid(&root.join("admin"), cur_gid).unwrap();
+            lchown_gid(&root.join("agent"), agent_gid).unwrap();
+            let rep3 = inspect_custody_mode(&canon.path, cfg.target.operator_uid, None);
+            assert_eq!(
+                rep3.mode,
+                CustodyMode::ThreeAccount {
+                    operator_gid: cur_gid,
+                    agent_gid,
+                }
+            );
+            assert_eq!(rep3.isolation_mode, "three_account");
+            assert!(rep3.credential_custody);
+            assert!(rep3.operator_separation);
+            verify_approval_custody(&canon.path, &cfg, Some(&anchor)).unwrap();
+
+            fs::write(root.join("effects.sqlite3-wal"), b"").unwrap();
+            fs::set_permissions(
+                root.join("effects.sqlite3-wal"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            let bad_wal = inspect_custody_mode(&canon.path, cfg.target.operator_uid, None);
+            assert!(!bad_wal.credential_custody);
+            assert!(verify_approval_custody(&canon.path, &cfg, Some(&anchor)).is_err());
+
+            fs::set_permissions(
+                root.join("effects.sqlite3-wal"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            assert!(verify_approval_custody(&canon.path, &cfg, Some(&anchor)).is_ok());
+
+            let d_live = TargetDaemon::open(canon.clone(), Some(&anchor)).unwrap();
+            assert_eq!(
+                d_live.custody,
+                CustodyMode::ThreeAccount {
+                    operator_gid: cur_gid,
+                    agent_gid,
+                }
+            );
+            fs::set_permissions(root.join("target.toml"), fs::Permissions::from_mode(0o644))
+                .unwrap();
+            let drifted = d_live.handle_admin_request(
+                euid(),
+                AdminRequest::Pause {
+                    reason: Some("test".into()),
+                },
+            );
+            assert_eq!(drifted.exit_code, 3);
+            assert_eq!(drifted.error_code(), Some("unauthorized"));
+            fs::set_permissions(root.join("target.toml"), fs::Permissions::from_mode(0o600))
+                .unwrap();
+            drop(d_live);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+
+        let mut drain_ms = Vec::new();
+        for run_idx in 0..5usize {
+            let rid = random_uuid_v4().unwrap();
+            let sbase = PathBuf::from(format!("/tmp/spent-wake-{run_idx}-{}", &rid[..8]));
+            let sroot = sbase.join("r");
+            let sanchor = sbase.join("a");
+            fs::create_dir_all(&sroot).unwrap();
+            fs::set_permissions(&sroot, fs::Permissions::from_mode(0o700)).unwrap();
+            let scfg = "[target]\norigin = \"https://api.example.com\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n";
+            fs::write(sroot.join("target.toml"), scfg).unwrap();
+            let spd = TargetConfig::parse_str(scfg)
+                .unwrap()
+                .policy_digest()
+                .unwrap();
+            let scanon = canonicalize_root_and_check_sockets(&sroot).unwrap();
+            let st = AuthorityStore::init(
+                &scanon.path,
+                "https://api.example.com",
+                "none",
+                &spd,
+                None,
+                Some(&sanchor),
+            )
+            .unwrap();
+            drop(st);
+            let daemon = TargetDaemon::open(scanon.clone(), Some(&sanchor)).unwrap();
+            let serve_d = Arc::clone(&daemon);
+            let handle = thread::spawn(move || serve_d.serve());
+            let ready_deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < ready_deadline {
+                if send_ipc_request(
+                    &scanon.admin_socket,
+                    &AdminRequest::Health,
+                    MAX_IPC_REQUEST_BYTES,
+                    Duration::from_millis(500),
+                    IpcCallKind::ReadOnly,
+                )
+                .is_ok()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let t0 = Instant::now();
+            daemon.request_shutdown();
+            handle.join().unwrap().unwrap();
+            drain_ms.push(t0.elapsed().as_millis() as u64);
+            let _ = fs::remove_dir_all(&sbase);
+        }
+        drain_ms.sort_unstable();
+        let median_ms = drain_ms[drain_ms.len() / 2];
+        assert!(
+            median_ms <= 20,
+            "idle shutdown drain median {median_ms}ms exceeded 20ms: {drain_ms:?}"
+        );
     }
 }
 

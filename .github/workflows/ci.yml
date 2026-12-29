@@ -91,11 +91,11 @@ jobs:
           cargo kani setup --use-local-bundle /tmp/kani.tar.gz
           rm -f /tmp/kani.tar.gz
 
-      - name: Verify exact 25 Kani harnesses
+      - name: Verify exact 30 Kani harnesses
         run: |
           set -o pipefail
           cargo kani --manifest-path formal/kani/Cargo.toml --jobs 4 --output-format terse | tee /tmp/kani.log
-          grep -Fq "Complete - 25 successfully verified harnesses, 0 failures, 25 total." /tmp/kani.log
+          grep -Fq "Complete - 30 successfully verified harnesses, 0 failures, 30 total." /tmp/kani.log
           if grep -Fq "UNSATISFIABLE" /tmp/kani.log; then
             echo "ERROR: unsatisfiable kani::cover! property detected" >&2
             exit 1
@@ -164,7 +164,7 @@ jobs:
       - name: Verify crate package contents and standalone build
         run: |
           list="$(cargo package --locked --list)"
-          for must_have in CHANGELOG.md README.md SECURITY.md LICENSE examples/github.toml examples/stripe.toml tests/stateful_sim.rs; do
+          for must_have in CHANGELOG.md README.md SECURITY.md LICENSE examples/github.toml examples/stripe.toml tests/stateful_sim.rs tests/contract_golden.rs tests/fixtures/contract_v1.json tests/fixtures/strict_json_and_selectors.json tests/fixtures/lifecycle_and_phase2.json; do
             grep -Fxq "$must_have" <<<"$list"
           done
           for must_omit in .local/ .github/ formal/; do

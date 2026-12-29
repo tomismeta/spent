@@ -1,0 +1,274 @@
+{
+  "fixture_version": 1,
+  "contract_version": 1,
+  "version_boundaries": {
+    "public_json_contract_version": 1,
+    "rust": {
+      "sqlite_application_id": "SPNT",
+      "sqlite_user_version": 3,
+      "witness_header": "SPENT-WITNESS-3\n",
+      "ipc_preface_magic": "SPNT",
+      "ipc_protocol_version": 4
+    },
+    "blood": {
+      "sqlite_application_id": "WFEX",
+      "sqlite_user_version": 3,
+      "witness_header": "WF-WITNESS-3\n",
+      "ipc_preface_magic": "WFNT",
+      "ipc_protocol_version": 4
+    }
+  },
+  "vocabularies": {
+    "attempt_states": [
+      "admitted",
+      "aborted_local",
+      "outcome_unknown",
+      "http_success_validated",
+      "http_refusal_validated",
+      "execution_confirmed",
+      "not_executed",
+      "disputed"
+    ],
+    "work_dispositions": [
+      "eligible",
+      "in_flight",
+      "outcome_unknown",
+      "http_success_validated",
+      "http_refusal_validated",
+      "execution_confirmed",
+      "replacement_required",
+      "blocked_capacity",
+      "local_abort_limit",
+      "not_executed_closed",
+      "disputed"
+    ],
+    "approval_states": [
+      "pending",
+      "expired",
+      "invalidated",
+      "denied",
+      "withdrawn",
+      "consumed"
+    ],
+    "stored_approval_states": [
+      "pending",
+      "expired",
+      "invalidated"
+    ],
+    "tombstone_states": [
+      "withdrawn",
+      "denied"
+    ],
+    "execution_sources": [
+      "operator_attestation",
+      "route_lookup"
+    ],
+    "next_actions": [
+      "done",
+      "inspect",
+      "retry_same_request",
+      "fix_input",
+      "operator_required"
+    ],
+    "health_states_precedence": [
+      "needs_operator",
+      "waiting",
+      "ok"
+    ],
+    "action_basis_states": [
+      "settled",
+      "unresolved",
+      "admitted",
+      "after_local_abort",
+      "after_not_executed"
+    ],
+    "health_action_buckets": [
+      "pending_approvals",
+      "unresolved_works",
+      "replacement_required",
+      "blocked_works",
+      "in_flight",
+      "retryable_works"
+    ],
+    "authority_blockers": [
+      "unbound",
+      "paused",
+      "binding_unverified",
+      "clock_discontinuity",
+      "storage_fault",
+      "continuity_failed",
+      "custody_violation",
+      "insufficient_free_disk_reserve",
+      "max_work_keys_reached",
+      "max_unresolved_attempts_reached",
+      "admission_limit_exceeded",
+      "sum_limit_exceeded",
+      "approval_capacity_exceeded",
+      "circuit_breaker_open"
+    ]
+  },
+  "envelope_rules": {
+    "required_top_keys": [
+      "contract_version",
+      "exit_code",
+      "next"
+    ],
+    "optional_top_keys": [
+      "error",
+      "retry_after",
+      "data"
+    ],
+    "forbidden_top_keys": [
+      "ok",
+      "status",
+      "replayed"
+    ],
+    "oversize_fallback_required_fields": [
+      "contract_version",
+      "exit_code",
+      "next",
+      "error.code",
+      "work_key",
+      "approval_ref",
+      "attempt_ref",
+      "revision",
+      "disposition",
+      "replayed",
+      "next_cursor"
+    ]
+  },
+  "config_limit_bounds": {
+    "max_unresolved_attempts": { "min": 1, "max": 100000, "default": 5 },
+    "max_attempts_per_work": { "min": 1, "max": 1000, "default": 8 },
+    "max_revisions_per_work": { "min": 1, "max": 100, "default": 3 },
+    "max_local_aborts_per_revision": { "min": 1, "max": 100, "default": 3 },
+    "max_work_keys": { "min": 1, "default": 100000 },
+    "max_connections": { "min": 1, "max": 1024, "default": 32 },
+    "admin_max_connections": 8,
+    "min_spacing_ms": { "min": 0, "max": 60000, "default": 0 },
+    "request_timeout_ms": { "min": 1, "max": 120000, "default": 30000 },
+    "max_frame_bytes": { "min": 4096, "max": 1048576, "default": 262144 },
+    "max_ipc_reply_bytes": 1572864,
+    "max_http_body_bytes": 1048576,
+    "max_http_response_head_bytes": 32768,
+    "max_pending_approvals": 64,
+    "max_retained_approvals": 128,
+    "max_approval_row_bytes": 262144,
+    "max_approval_frozen_bytes": 8388608,
+    "max_reason_bytes": 512,
+    "max_execution_id_bytes": 512,
+    "max_work_key_bytes": 256,
+    "max_json_depth": 32,
+    "list_limit": { "min": 1, "max": 200, "default": 50 },
+    "lookup_max_lookups": { "min": 1, "max": 10, "default": 3 }
+  },
+  "machine_outcomes_44": [
+    { "id": 1, "condition": "successful_write_or_confirmed_execution", "exit_code": 0, "error_codes": [], "next": ["done"], "retry_after_expected": false },
+    { "id": 2, "condition": "successful_denial_withdrawal_or_close", "exit_code": 0, "error_codes": [], "next": ["done"], "retry_after_expected": false },
+    { "id": 3, "condition": "repeated_identical_withdrawal", "exit_code": 0, "error_codes": [], "next": ["done"], "retry_after_expected": false },
+    { "id": 4, "condition": "invalid_cli_grammar", "exit_code": 1, "error_codes": ["invalid_arguments"], "next": ["fix_input"], "retry_after_expected": false },
+    { "id": 5, "condition": "invalid_local_input", "exit_code": 1, "error_codes": ["invalid_input"], "next": ["fix_input"], "retry_after_expected": false },
+    { "id": 6, "condition": "invalid_cursor", "exit_code": 1, "error_codes": ["invalid_cursor"], "next": ["fix_input"], "retry_after_expected": false },
+    { "id": 7, "condition": "approval_pending", "exit_code": 2, "error_codes": ["approval_pending"], "next": ["inspect"], "retry_after_expected": false },
+    { "id": 8, "condition": "in_flight_operation", "exit_code": 2, "error_codes": ["in_flight"], "next": ["inspect"], "retry_after_expected": false },
+    { "id": 9, "condition": "local_abort", "exit_code": 2, "error_codes": ["aborted_local"], "next": ["inspect"], "retry_after_expected": false },
+    { "id": 10, "condition": "paused_or_unbound", "exit_code": 2, "error_codes": ["paused", "unbound"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 11, "condition": "durable_capacity_exhausted", "exit_code": 2, "error_codes": ["max_work_keys_reached"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 12, "condition": "unresolved_capacity_exhausted", "exit_code": 2, "error_codes": ["max_unresolved_attempts_reached"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 13, "condition": "disk_reserve_insufficient", "exit_code": 2, "error_codes": ["insufficient_free_disk_reserve"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 14, "condition": "temporary_pacing", "exit_code": 2, "error_codes": ["min_spacing"], "next": ["retry_same_request"], "retry_after_expected": true },
+    { "id": 15, "condition": "server_restriction", "exit_code": 2, "error_codes": ["traffic_restricted"], "next": ["retry_same_request"], "retry_after_expected": true },
+    { "id": 16, "condition": "binding_verification_in_progress", "exit_code": 2, "error_codes": ["binding_unverified"], "next": ["retry_same_request"], "retry_after_expected": true },
+    { "id": 17, "condition": "binding_verification_requires_operator", "exit_code": 2, "error_codes": ["binding_unverified"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 18, "condition": "breaker_open", "exit_code": 2, "error_codes": ["circuit_breaker_open"], "next": ["retry_same_request", "operator_required"], "retry_after_expected": true },
+    { "id": 19, "condition": "daemon_unavailable_before_submission", "exit_code": 2, "error_codes": ["daemon_unavailable"], "next": ["retry_same_request"], "retry_after_expected": true },
+    { "id": 20, "condition": "agent_connection_saturation", "exit_code": 2, "error_codes": ["connection_limit"], "next": ["retry_same_request"], "retry_after_expected": true },
+    { "id": 21, "condition": "denied_key", "exit_code": 3, "error_codes": ["approval_denied"], "next": ["done"], "retry_after_expected": false },
+    { "id": 22, "condition": "withdrawn_key", "exit_code": 3, "error_codes": ["approval_withdrawn"], "next": ["done"], "retry_after_expected": false },
+    { "id": 23, "condition": "consumed_approval", "exit_code": 3, "error_codes": ["approval_consumed"], "next": ["inspect"], "retry_after_expected": false },
+    { "id": 24, "condition": "expired_or_invalidated_approval", "exit_code": 3, "error_codes": ["approval_expired", "approval_invalidated"], "next": ["inspect"], "retry_after_expected": false },
+    { "id": 25, "condition": "unknown_stale_approval", "exit_code": 3, "error_codes": ["approval_not_found"], "next": ["fix_input"], "retry_after_expected": false },
+    { "id": 26, "condition": "withdrawal_of_previously_admitted_work", "exit_code": 3, "error_codes": ["withdraw_refused"], "next": ["inspect"], "retry_after_expected": false },
+    { "id": 27, "condition": "approval_buffer_full", "exit_code": 3, "error_codes": ["approval_capacity_exceeded"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 28, "condition": "allowance_exhausted", "exit_code": 3, "error_codes": ["admission_limit_exceeded", "sum_limit_exceeded"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 29, "condition": "business_refusal", "exit_code": 3, "error_codes": ["upstream_refused"], "next": ["done"], "retry_after_expected": false },
+    { "id": 30, "condition": "closed_work", "exit_code": 3, "error_codes": ["work_closed"], "next": ["done"], "retry_after_expected": false },
+    { "id": 31, "condition": "invalid_closeout", "exit_code": 3, "error_codes": ["close_refused"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 32, "condition": "invalid_replacement", "exit_code": 3, "error_codes": ["replace_refused"], "next": ["operator_required", "done"], "retry_after_expected": false },
+    { "id": 33, "condition": "reconciliation_needed", "exit_code": 3, "error_codes": ["replacement_required", "blocked_capacity", "local_abort_limit"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 34, "condition": "lookup_budget_exhausted", "exit_code": 3, "error_codes": ["lookup_limit_reached"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 35, "condition": "clock_discontinuity", "exit_code": 3, "error_codes": ["clock_discontinuity"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 36, "condition": "invalid_identity_verification", "exit_code": 3, "error_codes": ["binding_verification_failed"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 37, "condition": "os_access_denied", "exit_code": 3, "error_codes": ["permission_denied"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 38, "condition": "permanent_socket_or_path_custody_failure", "exit_code": 3, "error_codes": ["invalid_authority_path"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 39, "condition": "wire_protocol_mismatch_before_submission", "exit_code": 3, "error_codes": ["protocol_mismatch"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 40, "condition": "unknown_outcome", "exit_code": 4, "error_codes": ["outcome_unknown"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 41, "condition": "contradictory_evidence", "exit_code": 4, "error_codes": ["disputed"], "next": ["operator_required"], "retry_after_expected": false },
+    { "id": 42, "condition": "possibly_submitted_write_or_withdrawal", "exit_code": 4, "error_codes": ["uncertain_after_submission"], "next": ["inspect"], "retry_after_expected": false },
+    { "id": 43, "condition": "lost_operator_state_change_reply", "exit_code": 4, "error_codes": ["admin_reply_lost"], "next": ["inspect"], "retry_after_expected": false },
+    { "id": 44, "condition": "storage_or_continuity_uncertainty", "exit_code": 4, "error_codes": ["storage_fault", "continuity_failed"], "next": ["operator_required"], "retry_after_expected": false }
+  ],
+  "replayed_truth_table": [
+    { "invocation": "newly_admitted_mutation_ordinary", "replayed": false },
+    { "invocation": "newly_admitted_mutation_approved", "replayed": false },
+    { "invocation": "newly_admitted_mutation_replacement", "replayed": false },
+    { "invocation": "attached_caller_awaiting_existing_sender", "replayed": true },
+    { "invocation": "existing_settlement_replay", "replayed": true },
+    { "invocation": "existing_unknown_replay", "replayed": true },
+    { "invocation": "existing_validated_refusal_replay", "replayed": true },
+    { "invocation": "pending_approval_or_review_decision", "replayed": null },
+    { "invocation": "pre_admission_refusal", "replayed": null },
+    { "invocation": "lost_submission_reply", "replayed": null },
+    { "invocation": "read_inspect_list_health", "replayed": null }
+  ],
+  "cli_grammar_cases": {
+    "accepted": [
+      ["withdraw", "order-1", "--approval-ref", "apr-00000000-0000-4000-8000-000000000001"],
+      ["approve", "apr-00000000-0000-4000-8000-000000000001", "--confirm"],
+      ["approve", "apr-00000000-0000-4000-8000-000000000001", "--confirm", "--wait", "10"],
+      ["deny", "apr-00000000-0000-4000-8000-000000000001", "--reason", "operator declined"],
+      ["resolve", "att-00000000-0000-4000-8000-000000000001", "--lookup"],
+      ["resolve", "att-00000000-0000-4000-8000-000000000001", "--executed", "--reason", "confirmed externally", "--confirm"],
+      ["resolve", "att-00000000-0000-4000-8000-000000000001", "--executed", "--execution-id", "ext_123", "--reason", "confirmed externally", "--confirm"],
+      ["resolve", "att-00000000-0000-4000-8000-000000000001", "--not-executed", "--reason", "verified absent", "--confirm"],
+      ["resolve", "att-00000000-0000-4000-8000-000000000001", "--not-executed", "--close", "--reason", "verified absent and cancelled", "--confirm"],
+      ["resolve", "att-00000000-0000-4000-8000-000000000001", "--close", "--reason", "abandoned after local abort", "--confirm"],
+      ["resolve", "att-00000000-0000-4000-8000-000000000001", "--replace", "--json", "{\"amount\":100}", "--confirm"],
+      ["resolve", "att-00000000-0000-4000-8000-000000000001", "--replace", "--stdin", "--confirm", "--wait", "15"],
+      ["list", "--admin", "--needs-action", "--limit", "50", "--cursor", "cur_example"],
+      ["list", "--pending-approvals", "--limit", "20"],
+      ["list", "--unresolved", "--route", "pay", "--since", "1700000000", "--cursor", "cur_example"],
+      ["inspect", "--admin", "--cursor", "cur_example", "--", "order-1"],
+      ["inspect", "--approval-ref", "apr-00000000-0000-4000-8000-000000000001"]
+    ],
+    "rejected": [
+      { "argv": ["withdraw", "order-1"], "reason": "missing_mandatory_approval_ref" },
+      { "argv": ["resolve", "att-1", "--accepted", "--reason", "legacy", "--confirm"], "reason": "removed_accepted_alias" },
+      { "argv": ["resolve", "att-1", "--executed", "--acceptance-id", "id1", "--reason", "legacy", "--confirm"], "reason": "removed_acceptance_id_flag" },
+      { "argv": ["resolve", "att-1", "--abandon", "--reason", "x", "--confirm"], "reason": "forbidden_abandon_flag" },
+      { "argv": ["resolve", "att-1", "--close-not-executed", "--reason", "x", "--confirm"], "reason": "forbidden_close_not_executed_flag" },
+      { "argv": ["resolve", "att-1", "--executed", "--close", "--reason", "x", "--confirm"], "reason": "close_incompatible_with_executed" },
+      { "argv": ["resolve", "att-1", "--replace", "--close", "--json", "{}", "--confirm"], "reason": "close_incompatible_with_replace" },
+      { "argv": ["resolve", "att-1", "--lookup", "--close"], "reason": "close_incompatible_with_lookup" },
+      { "argv": ["list", "--needs-action"], "reason": "needs_action_requires_admin" },
+      { "argv": ["list", "--admin", "--actionable"], "reason": "forbidden_actionable_flag" },
+      { "argv": ["list", "--admin", "--unresolved", "--needs-action"], "reason": "mutually_exclusive_list_scopes" },
+      { "argv": ["list", "--admin", "--pending-approvals", "--needs-action"], "reason": "mutually_exclusive_list_scopes" },
+      { "argv": ["inspect", "--admin", "--verbose", "order-1"], "reason": "forbidden_verbose_flag" },
+      { "argv": ["inspect", "--cursor", "cur_1", "order-1"], "reason": "inspect_cursor_requires_admin" }
+    ]
+  },
+  "traffic_classification_table": [
+    { "observation": "complete_2xx", "breaker": "success", "mutation_effect": "evaluate_success_contract" },
+    { "observation": "complete_402", "breaker": "neutral", "mutation_effect": "evaluate_refusal_contract" },
+    { "observation": "identity_probe_401", "breaker": "neutral", "mutation_effect": "reject_candidate_pause_preserve_pending" },
+    { "observation": "ordinary_401_or_permission_403", "breaker": "neutral", "mutation_effect": "outcome_unknown_no_retry" },
+    { "observation": "429_or_rate_limit_403", "breaker": "neutral", "mutation_effect": "persist_max_restriction_outcome_unknown" },
+    { "observation": "502_503_504", "breaker": "service_unavailable", "mutation_effect": "honor_retry_after_outcome_unknown" },
+    { "observation": "other_complete_http_status", "breaker": "neutral", "mutation_effect": "outcome_unknown" },
+    { "observation": "post_dispatch_transport_interruption", "breaker": "outage", "mutation_effect": "outcome_unknown" },
+    { "observation": "interrupted_response_with_rate_limit_headers", "breaker": "outage", "mutation_effect": "preserve_restriction_never_validate_body" },
+    { "observation": "oversized_or_unsupported_encoding", "breaker": "neutral_release_probe", "mutation_effect": "outcome_unknown" },
+    { "observation": "proven_local_pre_dispatch_failure", "breaker": "no_dispatch_event", "mutation_effect": "aborted_local_if_admitted" }
+  ]
+}

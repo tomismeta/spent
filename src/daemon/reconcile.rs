@@ -4,25 +4,26 @@ use crate::binding::{
     CredentialFileStamp, LoadedCredential, binding_scope_for_target, compute_authority_binding,
     credential_generation, extract_principal, load_credential,
 };
-use crate::daemon::outbound::OutboundGate;
-use crate::daemon::{BindingProbe, CustodyMode, TargetDaemon, inspect_custody_mode};
-use crate::ipc::{IpcResponse, MAX_WAIT_SECS, NextAction, UNCERTAIN_DIRECTIVE};
+use crate::daemon::outbound::{ContinuationSlotGuard, OutboundGate};
+use crate::daemon::{BindingProbe, TargetDaemon};
+use crate::ipc::{
+    DEFAULT_IPC_TIMEOUT_SECS, IpcResponse, MAX_WAIT_SECS, NextAction, UNCERTAIN_DIRECTIVE,
+};
 use crate::json_strict::{canonical_json, decode_strict, fingerprint_u64, json_pointer};
-use crate::os::now_unix_secs;
+use crate::os::{now_unix_secs, write_stderr_event_nonblocking};
 use crate::policy_core::{
     ActivationCheckInput, ActivationDecision, VerificationPurposeCore,
     authorize_approval_decision_core, detect_backward_clock_step_core, drain_allows_new_admission,
     evaluate_binding_activation,
 };
-use crate::route::{AuthScheme, RotationMode, RouteKind};
+use crate::route::{AuthScheme, RotationMode, RouteKind, canonicalize_params_and_digest};
 use crate::storage::{
-    AdmissionDecision, AttemptRecord, AttemptView, AuthorityStore, GuardedBindingUpdate,
-    LifecycleState, ReplacementAdmissionRequest, ReplacementError, normalize_acceptance_id_json,
-    normalize_acceptance_id_str, operator_attestation_id,
+    AdmissionDecision, AttemptRecord, AttemptView, CloseWorkError, CloseWorkOutcome, EvidenceInput,
+    GuardedBindingUpdate, LifecycleState, MAX_APPROVAL_REASON_BYTES, ReplacementAdmissionRequest,
+    ReplacementError, normalize_execution_id_json, normalize_execution_id_str,
 };
 use crate::traffic::{ActivityCategory, Breaker, BreakerState};
 use crate::transport::{HttpRequestSpec, TransportResult};
-use crate::work::AcceptanceSource;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use ureq::http::header::{ACCEPT, HeaderValue};
@@ -31,6 +32,22 @@ pub(super) struct BindingReady {
     pub(super) binding_fp: String,
     pub(super) credential: Option<Arc<LoadedCredential>>,
     pub(super) epoch: u64,
+    pub(super) probed: bool,
+}
+
+fn validate_operator_reason(reason: &str, flag: &str) -> Result<(), Box<IpcResponse>> {
+    if reason.trim().is_empty()
+        || reason.len() > MAX_APPROVAL_REASON_BYTES
+        || reason.bytes().any(|b| b <= 0x1F || b == 0x7F)
+    {
+        return Err(Box::new(IpcResponse::local_error(
+            "invalid_arguments",
+            format!(
+                "resolve {flag} --reason must be 1..={MAX_APPROVAL_REASON_BYTES} non-blank UTF-8 bytes without ASCII control characters"
+            ),
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -110,7 +127,6 @@ impl TargetDaemon {
     fn acquire_work_reconcile_lock(
         self: &Arc<Self>,
         attempt_ref: &str,
-        fail_storage_as_uncertain: bool,
     ) -> Result<(WorkReconcileGuard, AttemptRecord), Box<IpcResponse>> {
         let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !drain_allows_new_admission(self.is_draining()) {
@@ -123,17 +139,11 @@ impl TargetDaemon {
             )));
         }
         if let Some(ref fault) = inner.storage_fault {
-            return Err(Box::new(if fail_storage_as_uncertain {
-                IpcResponse::uncertain("storage_fault", fault.clone(), None)
-            } else {
-                IpcResponse::refused(
-                    "storage_fault",
-                    format!(
-                        "refusing resolve while storage fault is latched ({fault}); restart daemon first"
-                    ),
-                    None,
-                )
-            }));
+            return Err(Box::new(IpcResponse::uncertain(
+                "storage_fault",
+                fault.clone(),
+                None,
+            )));
         }
         let att = match inner.store.load_attempt_by_ref(attempt_ref) {
             Ok(Some(a)) => a,
@@ -273,8 +283,7 @@ impl TargetDaemon {
         let latest_cred = match load_credential(inner.store.root_dir(), &self.config) {
             Ok(c) => c,
             Err(e) => {
-                inner.binding_verified_this_boot = false;
-                inner.binding_epoch = inner.binding_epoch.wrapping_add(1);
+                inner.advance_binding_epoch();
                 if let Err(pe) = self.set_lifecycle_committed(
                     &mut inner,
                     LifecycleState::Paused,
@@ -313,6 +322,7 @@ impl TargetDaemon {
                     binding_fp,
                     credential: inner.credential.clone(),
                     epoch: inner.binding_epoch,
+                    probed: false,
                 }));
             }
             if credential_changed
@@ -320,8 +330,7 @@ impl TargetDaemon {
                     || auth.principal_id.is_none()
                     || auth.binding_fp.is_none())
             {
-                inner.binding_verified_this_boot = false;
-                inner.binding_epoch = inner.binding_epoch.wrapping_add(1);
+                inner.advance_binding_epoch();
                 if let Err(pe) = self.set_lifecycle_committed(
                     &mut inner,
                     LifecycleState::Paused,
@@ -463,9 +472,32 @@ impl TargetDaemon {
                         r.status
                     )));
                 }
-                TransportResult::LocalAbort(fault)
-                | TransportResult::Uncertain(fault)
-                | TransportResult::PartialResponse { fault, .. } => {
+                TransportResult::PartialResponse {
+                    status,
+                    traffic_headers,
+                    fault,
+                } => {
+                    let now_u = now_unix_secs();
+                    let traffic_obs = crate::traffic::classify_http_response(
+                        self.config.target.traffic,
+                        status,
+                        &traffic_headers,
+                        &[],
+                        now_u,
+                    );
+                    if let Some(restr) = traffic_obs.restriction {
+                        let retry_after = restr.not_before_unix.saturating_sub(now_u).max(1) as u64;
+                        return Err(BindingError::TrafficRestricted {
+                            retry_after,
+                            reason: restr.reason,
+                        });
+                    }
+                    return Err(BindingError::VerificationFailed(format!(
+                        "identity endpoint failed: {}",
+                        fault.as_str()
+                    )));
+                }
+                TransportResult::LocalAbort(fault) | TransportResult::Uncertain(fault) => {
                     return Err(BindingError::VerificationFailed(format!(
                         "identity endpoint failed: {}",
                         fault.as_str()
@@ -552,8 +584,7 @@ impl TargetDaemon {
                             }
                         }
                         Err(e) => {
-                            inner.binding_verified_this_boot = false;
-                            inner.binding_epoch = inner.binding_epoch.wrapping_add(1);
+                            inner.advance_binding_epoch();
                             if let Err(pe) = self.set_lifecycle_committed(
                                 &mut inner,
                                 LifecycleState::Paused,
@@ -569,8 +600,7 @@ impl TargetDaemon {
                             return Err(BindingError::CredentialUnreadable(e));
                         }
                     }
-                    inner.binding_verified_this_boot = false;
-                    inner.binding_epoch = inner.binding_epoch.wrapping_add(1);
+                    inner.advance_binding_epoch();
                     if let Err(pe) = self.set_lifecycle_committed(
                         &mut inner,
                         LifecycleState::Paused,
@@ -599,8 +629,7 @@ impl TargetDaemon {
             Ok(c) => c,
             Err(e) => {
                 if still_current {
-                    inner.binding_verified_this_boot = false;
-                    inner.binding_epoch = inner.binding_epoch.wrapping_add(1);
+                    inner.advance_binding_epoch();
                     if let Err(pe) = self.set_lifecycle_committed(
                         &mut inner,
                         LifecycleState::Paused,
@@ -688,7 +717,13 @@ impl TargetDaemon {
                         &snapshot.credential_fp,
                         &snapshot.candidate_gen,
                     ) {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            inner.credential_rotations_since_start =
+                                inner.credential_rotations_since_start.saturating_add(1);
+                            write_stderr_event_nonblocking(&format!(
+                                "spent event=credential_rotated principal={principal_id}\n"
+                            ));
+                        }
                         Ok(false) => {
                             self.attempt_condvar.notify_all();
                             return Err(BindingError::Deferred(OutboundGate::BindingUnverified {
@@ -812,10 +847,12 @@ impl TargetDaemon {
 
         inner.credential = candidate;
         inner.binding_verified_this_boot = true;
+        inner.last_binding_verified_unix = Some(now_unix_secs());
         let _ = self.pinned_binding_fp.set(binding_fp.clone());
-        inner.binding_epoch = inner.binding_epoch.wrapping_add(1);
+        inner.bump_binding_epoch_and_release_probe();
         let epoch = inner.binding_epoch;
-        if self.config.target.identity_path.is_some() {
+        let probed = self.config.target.identity_path.is_some();
+        if probed {
             inner.activity.record_usable(ActivityCategory::Identity);
         }
         let active_cred = inner.credential.clone();
@@ -824,19 +861,22 @@ impl TargetDaemon {
             binding_fp,
             credential: active_cred,
             epoch,
+            probed,
         })
     }
 
     pub(super) fn op_resume(&self) -> IpcResponse {
         match self.ensure_binding_current(VerificationPurposeCore::Resume) {
-            Ok(_) => IpcResponse::ok("running", json!({ "lifecycle": "running" })),
-            Err(BindingError::Deferred(OutboundGate::StorageFault(fault))) => IpcResponse::refused(
-                "storage_fault",
-                format!(
-                    "cannot resume with latched storage fault ({fault}); restart daemon for durable recovery"
-                ),
-                None,
-            ),
+            Ok(_) => IpcResponse::ok(json!({ "lifecycle": "running" })),
+            Err(BindingError::Deferred(OutboundGate::StorageFault(fault))) => {
+                IpcResponse::uncertain(
+                    "storage_fault",
+                    format!(
+                        "cannot resume with latched storage fault ({fault}); restart daemon for durable recovery"
+                    ),
+                    None,
+                )
+            }
             Err(BindingError::StorageFault(e)) => IpcResponse::uncertain("storage_fault", e, None),
             Err(BindingError::StorageError(e)) => IpcResponse::uncertain("storage_error", e, None),
             Err(BindingError::Deferred(OutboundGate::ShuttingDown)) => IpcResponse::deferred(
@@ -904,43 +944,38 @@ impl TargetDaemon {
         }
     }
 
-    pub(super) fn op_resolve_accepted(
+    pub(super) fn op_resolve_executed(
         self: &Arc<Self>,
         operator_uid: u32,
         attempt_ref: &str,
         reason: &str,
-        acceptance_id: Option<&str>,
+        execution_id: Option<&str>,
         confirm: bool,
     ) -> IpcResponse {
-        if !confirm || reason.trim().is_empty() {
+        if !confirm {
             return IpcResponse::local_error(
                 "invalid_arguments",
-                "resolve --accepted requires non-empty --reason and --confirm",
+                "resolve --executed requires non-empty --reason and --confirm",
             );
         }
-        let norm_acc_id = match acceptance_id {
-            Some(raw) => match normalize_acceptance_id_str(raw) {
+        if let Err(resp) = validate_operator_reason(reason, "--executed") {
+            return *resp;
+        }
+        let norm_exec_id = match execution_id {
+            Some(raw) => match normalize_execution_id_str(raw) {
                 Ok(norm) => Some(norm),
                 Err(e) => return IpcResponse::refused("invalid_request", e, None),
             },
             None => None,
         };
-        let stored_acc_id = norm_acc_id
-            .clone()
-            .unwrap_or_else(|| operator_attestation_id(attempt_ref));
-        let (_guard, _att) = match self.acquire_work_reconcile_lock(attempt_ref, false) {
+        let (_guard, att) = match self.acquire_work_reconcile_lock(attempt_ref) {
             Ok(v) => v,
             Err(resp) => return *resp,
         };
-        let ev = AuthorityStore::build_accepted_evidence(
-            norm_acc_id.as_deref(),
-            None,
-            AcceptanceSource::OperatorAttestation,
-        );
         let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut plain = vec![reason];
-        if let Some(acc) = acceptance_id {
-            plain.push(acc);
+        if let Some(eid) = execution_id {
+            plain.push(eid);
         }
         let echo_cred = match self.resolve_echo_credential(&inner) {
             Ok(c) => c,
@@ -955,18 +990,24 @@ impl TargetDaemon {
         if let Err(resp) = Self::reject_if_input_echoes_secret(echo_cred.as_deref(), &plain, None) {
             return *resp;
         }
+        let prev_bucket = inner.store.work_action_bucket_by_id(
+            &att.work_id,
+            &self.config.target.limits,
+            &inner.failed_evidence_attempts,
+        );
         match inner.store.record_evidence(
             attempt_ref,
-            ev,
-            Some(&stored_acc_id),
-            None,
-            "operator_resolve_accepted",
+            EvidenceInput::ExecutionConfirmedOperator {
+                execution_id: norm_exec_id.as_deref(),
+            },
+            "operator_resolve_executed",
             "operator_attestation",
             Some(operator_uid),
             Some(reason),
             "{}",
         ) {
             Ok(updated) => {
+                self.sync_work_action_bucket_by_id(&mut inner, &att.work_id, prev_bucket);
                 let view = match AttemptView::try_from_admin_record(
                     &updated,
                     &inner.failed_evidence_attempts,
@@ -981,7 +1022,7 @@ impl TargetDaemon {
                         Some(json!({ "attempt": view })),
                     )
                 } else {
-                    IpcResponse::ok(updated.state.clone(), json!({ "attempt": view }))
+                    IpcResponse::ok(json!({ "attempt": view }))
                 }
             }
             Err(e) => {
@@ -989,6 +1030,7 @@ impl TargetDaemon {
                 inner
                     .failed_evidence_attempts
                     .insert(attempt_ref.to_owned());
+                self.sync_work_action_bucket_by_id(&mut inner, &att.work_id, prev_bucket);
                 IpcResponse::uncertain("storage_error", e, None)
             }
         }
@@ -999,20 +1041,23 @@ impl TargetDaemon {
         operator_uid: u32,
         attempt_ref: &str,
         reason: &str,
+        close: bool,
         confirm: bool,
     ) -> IpcResponse {
-        if !confirm || reason.trim().is_empty() {
+        if !confirm {
             return IpcResponse::local_error(
                 "invalid_arguments",
                 "resolve --not-executed requires non-empty --reason and --confirm",
             );
         }
-        let (_guard, _att) = match self.acquire_work_reconcile_lock(attempt_ref, false) {
+        if let Err(resp) = validate_operator_reason(reason, "--not-executed") {
+            return *resp;
+        }
+        let (_guard, att) = match self.acquire_work_reconcile_lock(attempt_ref) {
             Ok(v) => v,
             Err(resp) => return *resp,
         };
         let nonexec_id = format!("operator-nonexec:{attempt_ref}");
-        let ev = AuthorityStore::build_not_executed_evidence(&nonexec_id);
         let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let echo_cred = match self.resolve_echo_credential(&inner) {
             Ok(c) => c,
@@ -1029,11 +1074,49 @@ impl TargetDaemon {
         {
             return *resp;
         }
+        let prev_bucket = inner.store.work_action_bucket_by_id(
+            &att.work_id,
+            &self.config.target.limits,
+            &inner.failed_evidence_attempts,
+        );
+        if close {
+            let effective_now = match self.observe_effective_now(&mut inner) {
+                Ok(t) => t,
+                Err(e) => return IpcResponse::uncertain("authority_error", e, None),
+            };
+            let auth = match inner.store.load_authority() {
+                Ok(a) => a,
+                Err(e) => return IpcResponse::uncertain("storage_error", e, None),
+            };
+            if let Some(disc) = Self::active_clock_discontinuity(&auth, &inner) {
+                return IpcResponse::refused("clock_discontinuity", disc, None);
+            }
+            let active_senders_for_work = inner.has_active_sender_for_work(&att.work_id);
+            let failed_set = inner.failed_evidence_attempts.clone();
+            let close_res = inner.store.close_work_by_attempt(
+                attempt_ref,
+                true,
+                Some(&nonexec_id),
+                operator_uid,
+                reason,
+                effective_now,
+                &self.config.target.limits,
+                active_senders_for_work,
+                false,
+                &failed_set,
+            );
+            return self.finish_close_work_outcome(
+                &mut inner,
+                &att.work_id,
+                prev_bucket,
+                close_res,
+            );
+        }
         match inner.store.record_evidence(
             attempt_ref,
-            ev,
-            Some(&nonexec_id),
-            None,
+            EvidenceInput::NotExecuted {
+                nonexec_id: &nonexec_id,
+            },
             "operator_resolve_not_executed",
             "operator_attestation",
             Some(operator_uid),
@@ -1041,6 +1124,7 @@ impl TargetDaemon {
             "{}",
         ) {
             Ok(updated) => {
+                self.sync_work_action_bucket_by_id(&mut inner, &att.work_id, prev_bucket);
                 let view = match AttemptView::try_from_admin_record(
                     &updated,
                     &inner.failed_evidence_attempts,
@@ -1055,13 +1139,10 @@ impl TargetDaemon {
                         Some(json!({ "attempt": view })),
                     )
                 } else {
-                    IpcResponse::ok(
-                        updated.state.clone(),
-                        json!({
-                            "attempt": view,
-                            "note": "Non-execution recorded. No write sent. Use `spent resolve --help` to authorize a replacement revision."
-                        }),
-                    )
+                    IpcResponse::ok(json!({
+                        "attempt": view,
+                        "note": "Non-execution recorded. No write sent. Use `spent resolve --help` to authorize a replacement revision or close the work."
+                    }))
                 }
             }
             Err(e) => {
@@ -1072,13 +1153,136 @@ impl TargetDaemon {
                 inner
                     .failed_evidence_attempts
                     .insert(attempt_ref.to_owned());
+                self.sync_work_action_bucket_by_id(&mut inner, &att.work_id, prev_bucket);
                 IpcResponse::uncertain("storage_error", e, None)
             }
         }
     }
 
+    pub(super) fn op_resolve_close(
+        self: &Arc<Self>,
+        operator_uid: u32,
+        attempt_ref: &str,
+        reason: &str,
+        confirm: bool,
+    ) -> IpcResponse {
+        if !confirm {
+            return IpcResponse::local_error(
+                "invalid_arguments",
+                "resolve --close requires non-empty --reason and --confirm",
+            );
+        }
+        if let Err(resp) = validate_operator_reason(reason, "--close") {
+            return *resp;
+        }
+        let (_guard, att) = match self.acquire_work_reconcile_lock(attempt_ref) {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let echo_cred = match self.resolve_echo_credential(&inner) {
+            Ok(c) => c,
+            Err(e) => {
+                return IpcResponse::refused(
+                    "credential_unreadable",
+                    format!("cannot verify credential echo policy for closeout: {e}"),
+                    None,
+                );
+            }
+        };
+        if let Err(resp) =
+            Self::reject_if_input_echoes_secret(echo_cred.as_deref(), &[reason], None)
+        {
+            return *resp;
+        }
+        let effective_now = match self.observe_effective_now(&mut inner) {
+            Ok(t) => t,
+            Err(e) => return IpcResponse::uncertain("authority_error", e, None),
+        };
+        let auth = match inner.store.load_authority() {
+            Ok(a) => a,
+            Err(e) => return IpcResponse::uncertain("storage_error", e, None),
+        };
+        if let Some(disc) = Self::active_clock_discontinuity(&auth, &inner) {
+            return IpcResponse::refused("clock_discontinuity", disc, None);
+        }
+        let prev_bucket = inner.store.work_action_bucket_by_id(
+            &att.work_id,
+            &self.config.target.limits,
+            &inner.failed_evidence_attempts,
+        );
+        let active_senders_for_work = inner.has_active_sender_for_work(&att.work_id);
+        let failed_set = inner.failed_evidence_attempts.clone();
+        let close_res = inner.store.close_work_by_attempt(
+            attempt_ref,
+            false,
+            None,
+            operator_uid,
+            reason,
+            effective_now,
+            &self.config.target.limits,
+            active_senders_for_work,
+            false,
+            &failed_set,
+        );
+        self.finish_close_work_outcome(&mut inner, &att.work_id, prev_bucket, close_res)
+    }
+
+    fn finish_close_work_outcome(
+        &self,
+        inner: &mut crate::daemon::DaemonInner,
+        work_id: &str,
+        prev_bucket: Result<Option<crate::work::HealthActionBucket>, String>,
+        res: Result<CloseWorkOutcome, CloseWorkError>,
+    ) -> IpcResponse {
+        match res {
+            Ok(CloseWorkOutcome::Closed {
+                work_key,
+                attempt_ref,
+                revision,
+                seal_seq,
+            }) => {
+                self.sync_work_action_bucket_by_id(inner, work_id, prev_bucket);
+                IpcResponse::ok(json!({
+                    "work_key": work_key,
+                    "attempt_ref": attempt_ref,
+                    "revision": revision,
+                    "disposition": "not_executed_closed",
+                    "seal_seq": seal_seq,
+                }))
+            }
+            Ok(CloseWorkOutcome::AlreadyClosed {
+                work_key,
+                attempt_ref,
+                revision,
+            }) => IpcResponse::ok(json!({
+                "work_key": work_key,
+                "attempt_ref": attempt_ref,
+                "revision": revision,
+                "disposition": "not_executed_closed",
+            })),
+            Ok(CloseWorkOutcome::NotFound) => {
+                IpcResponse::refused("not_found", "attempt not found", None)
+            }
+            Ok(CloseWorkOutcome::Refused(msg)) => IpcResponse::refused("close_refused", msg, None),
+            Ok(CloseWorkOutcome::ClockDiscontinuity(disc)) => {
+                IpcResponse::refused("clock_discontinuity", disc, None)
+            }
+            Err(CloseWorkError::StorageFault(e)) => {
+                self.latch_fault(inner, format!("resolve_close_storage_fault:{e}"));
+                IpcResponse::uncertain("storage_fault", e, None)
+            }
+            Err(CloseWorkError::PostCommitUncertain(e)) => {
+                self.latch_fault(inner, format!("resolve_close_post_commit:{e}"));
+                let _ = self.recompute_work_action_counts(inner);
+                IpcResponse::uncertain("authority_error", e, None)
+            }
+        }
+    }
+
     pub(super) fn op_resolve_lookup(self: &Arc<Self>, attempt_ref: &str) -> IpcResponse {
-        let (_guard, att) = match self.acquire_work_reconcile_lock(attempt_ref, true) {
+        let call_start_mono = self.mono_ms();
+        let (_guard, att) = match self.acquire_work_reconcile_lock(attempt_ref) {
             Ok(v) => v,
             Err(resp) => return *resp,
         };
@@ -1093,8 +1297,10 @@ impl TargetDaemon {
                 None,
             );
         };
-        let cred = match self.ensure_binding_current(VerificationPurposeCore::Boot) {
-            Ok(ready) => ready.credential,
+        let (cred, expected_epoch, probed) = match self
+            .ensure_binding_current(VerificationPurposeCore::Boot)
+        {
+            Ok(ready) => (ready.credential, ready.epoch, ready.probed),
             Err(BindingError::Deferred(OutboundGate::Paused)) => {
                 let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let auth = match self.ensure_origin_matches_pinned(&mut inner) {
@@ -1108,7 +1314,9 @@ impl TargetDaemon {
                     }
                 };
                 match load_credential(inner.store.root_dir(), &self.config) {
-                    Ok(latest) if credential_generation(&latest) == auth.credential_fp => latest,
+                    Ok(latest) if credential_generation(&latest) == auth.credential_fp => {
+                        (latest, inner.binding_epoch, false)
+                    }
                     Ok(_) => {
                         return IpcResponse::deferred(
                             "paused",
@@ -1247,16 +1455,51 @@ impl TargetDaemon {
             IpcResponse::uncertain(latest.state, msg, Some(json!({ "attempt": view })))
         };
 
+        let continuation_slot = if probed && self.config.target.limits.min_spacing_ms > 0 {
+            let budget_ms = self
+                .config
+                .target
+                .limits
+                .request_timeout_ms
+                .min(DEFAULT_IPC_TIMEOUT_SECS.saturating_mul(1_000));
+            match self.wait_for_continuation_slot(true, call_start_mono.saturating_add(budget_ms)) {
+                Ok(slot) => slot,
+                Err((secs, reason)) => {
+                    return Self::response_for_continuation_err(secs, reason, None);
+                }
+            }
+        } else {
+            None
+        };
+
         let resp = match self.execute_traffic_managed_request_inner(
             ActivityCategory::Lookup,
             true,
             &req,
             Some((attempt_ref, lookup.max_lookups)),
-            None,
+            Some(expected_epoch),
+            continuation_slot,
         ) {
-            Ok(TransportResult::Response(r)) if (200..300).contains(&r.status) => r,
+            Ok(TransportResult::Response(r)) if r.status == 200 => r,
             Err(msg) if msg.starts_with("origin_mismatch:") => {
                 return IpcResponse::refused("origin_mismatch", msg, None);
+            }
+            Err(msg) if msg == "outbound_gate:shutting_down" => {
+                return IpcResponse::deferred(
+                    "shutting_down",
+                    NextAction::RetrySameRequest,
+                    Some(1),
+                    "Daemon is shutting down; retry lookup after restart.",
+                    None,
+                );
+            }
+            Err(msg) if msg.starts_with("outbound_gate:binding_unverified:") => {
+                return IpcResponse::pending(
+                    "binding_unverified",
+                    1,
+                    "Binding changed before lookup; retry shortly.",
+                    None,
+                );
             }
             Err(msg) if msg.starts_with("storage_fault:") => {
                 return IpcResponse::uncertain("storage_fault", msg, None);
@@ -1280,8 +1523,9 @@ impl TargetDaemon {
                     .get(1)
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(5);
+                let reason = parts.get(2).copied().unwrap_or("traffic_restricted");
                 return IpcResponse::pending(
-                    "traffic_restricted",
+                    reason,
                     secs,
                     "Lookup deferred by traffic policy.",
                     None,
@@ -1310,14 +1554,14 @@ impl TargetDaemon {
             );
         }
 
-        let Some(acc_val) = json_pointer(&val, &lookup.acceptance_id_pointer) else {
+        let Some(acc_val) = json_pointer(&val, &lookup.execution_id_pointer) else {
             return inconclusive_lookup(
-                "lookup matched attempt_ref but lacked acceptance_id".into(),
+                "lookup matched attempt_ref but lacked execution_id".into(),
             );
         };
-        let Ok(acc_id) = normalize_acceptance_id_json(acc_val) else {
+        let Ok(exec_id) = normalize_execution_id_json(acc_val) else {
             return inconclusive_lookup(
-                "lookup acceptance_id must be a non-null string or number".into(),
+                "lookup execution_id must be a non-null string or number".into(),
             );
         };
         let (receipt_fp, receipt_json) = if let Some(ptr) = lookup.receipt_pointer.as_deref() {
@@ -1333,18 +1577,20 @@ impl TargetDaemon {
             (None, None)
         };
 
-        let ev = AuthorityStore::build_accepted_evidence(
-            Some(&acc_id),
-            receipt_fp,
-            AcceptanceSource::RouteLookup,
-        );
         let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
         inner.activity.record_usable(ActivityCategory::Lookup);
+        let prev_bucket = inner.store.work_action_bucket_by_id(
+            &att.work_id,
+            &self.config.target.limits,
+            &inner.failed_evidence_attempts,
+        );
         match inner.store.record_evidence(
             attempt_ref,
-            ev,
-            Some(&acc_id),
-            receipt_json.as_deref(),
+            EvidenceInput::ExecutionConfirmedLookup {
+                execution_id: &exec_id,
+                receipt_fp,
+                receipt_json: receipt_json.as_deref(),
+            },
             "route_positive_lookup",
             "upstream_lookup",
             None,
@@ -1352,6 +1598,7 @@ impl TargetDaemon {
             "{}",
         ) {
             Ok(updated) => {
+                self.sync_work_action_bucket_by_id(&mut inner, &att.work_id, prev_bucket);
                 let view = match AttemptView::try_from_admin_record(
                     &updated,
                     &inner.failed_evidence_attempts,
@@ -1366,17 +1613,16 @@ impl TargetDaemon {
                         Some(json!({ "attempt": view })),
                     )
                 } else {
-                    IpcResponse::ok(updated.state.clone(), json!({ "attempt": view }))
+                    IpcResponse::ok(json!({ "attempt": view }))
                 }
             }
             Err(e) => {
                 let msg = format!("lookup_evidence_persist_failed:{e}");
-                inner.storage_fault = Some(msg.clone());
+                self.latch_fault(&mut inner, msg);
                 inner
                     .failed_evidence_attempts
                     .insert(attempt_ref.to_owned());
-                let _ =
-                    self.set_lifecycle_committed(&mut inner, LifecycleState::Paused, Some(&msg));
+                self.sync_work_action_bucket_by_id(&mut inner, &att.work_id, prev_bucket);
                 IpcResponse::uncertain("storage_error", e, None)
             }
         }
@@ -1403,7 +1649,8 @@ impl TargetDaemon {
                 None,
             );
         }
-        let (_guard, prior) = match self.acquire_work_reconcile_lock(prior_attempt_ref, true) {
+        let call_start_mono = self.mono_ms();
+        let (_guard, prior) = match self.acquire_work_reconcile_lock(prior_attempt_ref) {
             Ok(v) => v,
             Err(resp) => return *resp,
         };
@@ -1432,19 +1679,13 @@ impl TargetDaemon {
                     Err(e) => return IpcResponse::uncertain("storage_error", e, None),
                 }
             };
-            let custody = inspect_custody_mode(
-                &self.canonical.path,
-                self.config.target.operator_uid,
-                self.config.target.auth.credential_file.as_deref(),
-            );
-            let two_uid = matches!(self.custody, CustodyMode::TwoUid { .. })
-                && matches!(custody.mode, CustodyMode::TwoUid { .. });
+            let custody_ok = self.verify_live_multi_account_custody().is_ok();
             if !authorize_approval_decision_core(
                 self.config.target.operator_uid,
                 operator_uid,
                 prior_caller_uid,
-                two_uid,
-                custody.credential_custody,
+                custody_ok,
+                custody_ok,
             ) {
                 return IpcResponse::refused(
                     "replacement_requires_operator",
@@ -1459,6 +1700,8 @@ impl TargetDaemon {
         } else {
             None
         };
+        let call_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(wait_secs.min(MAX_WAIT_SECS));
         let ready = match self.prepare_mutation_admission_context() {
             Ok(v) => v,
             Err(resp) => return *resp,
@@ -1466,15 +1709,49 @@ impl TargetDaemon {
         let binding_fp = ready.binding_fp;
         let cred_opt = ready.credential;
         let expected_epoch = ready.epoch;
+        let mut continuation_slot = if ready.probed && self.config.target.limits.min_spacing_ms > 0
+        {
+            match self.wait_for_continuation_slot(
+                false,
+                self.mutation_continuation_deadline_ms(call_start_mono, wait_secs),
+            ) {
+                Ok(slot) => slot,
+                Err((secs, reason)) => {
+                    return Self::response_for_continuation_err(
+                        secs,
+                        reason,
+                        Some(&prior.work_key),
+                    );
+                }
+            }
+        } else {
+            None
+        };
         if let Err(resp) =
             Self::reject_if_input_echoes_secret(cred_opt.as_deref(), &[], Some(params_json))
         {
             return *resp;
         }
 
-        let resolved = match route.resolve_request_typed(params_json.as_bytes()) {
-            Ok(r) => r,
-            Err(e) => return Self::response_for_resolve_error(e),
+        let resolved = match canonicalize_params_and_digest(params_json.as_bytes()) {
+            Ok((parsed, canon, pdig)) => match self.runtime_cache.routes.get(&prior.route) {
+                Some(compiled) => {
+                    let precompiled = compiled.precompiled_selectors();
+                    match route.resolve_parsed_request(parsed, canon, pdig, &precompiled) {
+                        Ok(r) => r,
+                        Err(e) => return Self::response_for_resolve_error(e),
+                    }
+                }
+                None => match route.resolve_request_typed(params_json.as_bytes()) {
+                    Ok(r) => r,
+                    Err(e) => return Self::response_for_resolve_error(e),
+                },
+            },
+            Err(e) => {
+                return Self::response_for_resolve_error(
+                    crate::route::ResolveError::InvalidRequest(e),
+                );
+            }
         };
         if let Err(e) = route.validate_work_key(&prior.route, &prior.work_key, &resolved) {
             return Self::response_for_resolve_error(e);
@@ -1494,7 +1771,7 @@ impl TargetDaemon {
             Err(e) => return IpcResponse::refused("invalid_request", e, None),
         };
 
-        let (admission, admitted_cred) = {
+        let (admission, admitted_cred, admitted_slot_ms) = {
             let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let (_effective_now, auth) =
                 match self.check_admission_preconditions(&mut inner, || {
@@ -1510,6 +1787,9 @@ impl TargetDaemon {
                 || auth.binding_fp.as_deref() != Some(binding_fp.as_str())
                 || credential_generation(&inner.credential) != auth.credential_fp
             {
+                if let Some(slot) = continuation_slot.take() {
+                    slot.consume_under_lock(&mut inner);
+                }
                 return IpcResponse::pending(
                     "binding_unverified",
                     1,
@@ -1519,20 +1799,31 @@ impl TargetDaemon {
             }
             inner.activity.record_logical(ActivityCategory::Mutation);
             let now_mono = self.mono_ms();
+            let ticket = continuation_slot
+                .as_ref()
+                .map(ContinuationSlotGuard::ticket);
             let traffic_deferral = inner
                 .traffic
-                .check_dispatch_deferral(false, now_unix_secs(), now_mono)
+                .check_dispatch_deferral_with_ticket(false, now_unix_secs(), now_mono, ticket)
                 .or_else(|| {
                     (!inner.binding_verified_this_boot).then(|| (1, "binding_unverified".into()))
                 });
             let active_senders_at_limit =
                 inner.active_senders.len() >= self.config.target.limits.max_connections;
+            let mut other_reconciling = inner.active_reconciliations.clone();
+            other_reconciling.remove(&prior.work_id);
+            let prev_bucket = inner.store.work_action_bucket_by_id(
+                &prior.work_id,
+                &self.config.target.limits,
+                &inner.failed_evidence_attempts,
+            );
             match inner
                 .store
                 .admit_operator_replacement(ReplacementAdmissionRequest {
                     prior_attempt_ref,
                     operator_uid,
                     configured_operator_uid: self.config.target.operator_uid,
+                    confirmed: confirm,
                     binding_fp: &binding_fp,
                     policy_digest: &self.runtime_cache.policy_digest,
                     allowance: self.allowance_limits(),
@@ -1543,32 +1834,57 @@ impl TargetDaemon {
                     limits: &self.config.target.limits,
                     traffic_deferral,
                     active_senders_at_limit,
+                    reconciling_works: &other_reconciling,
                 }) {
                 Ok(dec) => {
-                    let captured_cred = if let AdmissionDecision::Admitted {
+                    if let Some(slot) = continuation_slot.take() {
+                        slot.consume_under_lock(&mut inner);
+                    }
+                    let (captured_cred, slot_ms) = if let AdmissionDecision::Admitted {
                         ref permit,
                         ref work_id,
                     } = dec
                     {
+                        let slot_ms = self.mono_ms();
+                        inner.traffic.last_dispatch_mono_ms = Some(
+                            inner
+                                .traffic
+                                .last_dispatch_mono_ms
+                                .map_or(slot_ms, |prev| prev.max(slot_ms)),
+                        );
+                        self.sync_work_action_bucket_by_id(&mut inner, work_id, prev_bucket);
                         inner
                             .active_senders
                             .insert(permit.attempt().attempt_ref.clone(), work_id.clone());
-                        inner.credential.clone()
+                        (inner.credential.clone(), slot_ms)
                     } else {
                         if matches!(dec, AdmissionDecision::TargetGated { .. }) {
                             inner.activity.record_deferred(ActivityCategory::Mutation);
                         }
-                        None
+                        (None, 0)
                     };
-                    (dec, captured_cred)
+                    (dec, captured_cred, slot_ms)
                 }
                 Err(ReplacementError::Refused(e)) => {
+                    if let Some(slot) = continuation_slot.take() {
+                        slot.consume_under_lock(&mut inner);
+                    }
                     return IpcResponse::refused("replace_refused", e, None);
+                }
+                Err(ReplacementError::StorageFault(e)) => {
+                    if let Some(slot) = continuation_slot.take() {
+                        slot.consume_under_lock(&mut inner);
+                    }
+                    self.latch_fault(&mut inner, format!("replacement_storage_fault:{e}"));
+                    return IpcResponse::uncertain("storage_fault", e, None);
                 }
                 Err(ReplacementError::PostCommitUncertain {
                     attempt_ref,
                     message,
                 }) => {
+                    if let Some(slot) = continuation_slot.take() {
+                        slot.consume_under_lock(&mut inner);
+                    }
                     if let Some(aref) = attempt_ref {
                         inner.failed_evidence_attempts.insert(aref);
                     }
@@ -1576,6 +1892,7 @@ impl TargetDaemon {
                         &mut inner,
                         format!("replacement_post_commit_uncertain:{message}"),
                     );
+                    let _ = self.recompute_work_action_counts(&mut inner);
                     return IpcResponse::uncertain(
                         "replacement_post_commit_uncertain",
                         message,
@@ -1607,17 +1924,22 @@ impl TargetDaemon {
                     expected_epoch,
                     expected_cred_gen,
                     approved_by_uid.is_some(),
+                    admitted_slot_ms,
                 );
                 if wait_secs > 0 {
-                    self.wait_for_attempt_settlement(&wkey, &att_ref, wait_secs)
+                    self.wait_for_attempt_settlement_until(&wkey, &att_ref, call_deadline, false)
                 } else {
                     IpcResponse::pending(
                         "in_flight",
                         1,
                         "Replacement admitted; use `spent inspect` to check settlement.",
-                        Some(
-                            json!({ "work_key": wkey, "attempt_ref": att_ref, "revision": revision }),
-                        ),
+                        Some(json!({
+                            "work_key": wkey,
+                            "attempt_ref": att_ref,
+                            "revision": revision,
+                            "disposition": "in_flight",
+                            "replayed": false,
+                        })),
                     )
                 }
             }
@@ -1641,19 +1963,33 @@ impl TargetDaemon {
             AdmissionDecision::BlockedDisposition {
                 disposition,
                 latest_attempt,
-            } => IpcResponse::refused(
-                "replace_refused",
-                format!(
-                    "replacement not permitted while work disposition is '{}'",
-                    disposition.as_str()
-                ),
-                Some(json!({
-                    "work_key": prior.work_key,
-                    "disposition": disposition.as_str(),
-                    "attempt_ref": latest_attempt.as_ref().map(|a| a.attempt_ref.clone()),
-                    "revision": latest_attempt.as_ref().map(|a| a.revision),
-                })),
-            ),
+            } => {
+                let next = if matches!(
+                    disposition,
+                    crate::work::WorkDisposition::ExecutionConfirmed
+                        | crate::work::WorkDisposition::HttpSuccessValidated
+                        | crate::work::WorkDisposition::HttpRefusalValidated
+                        | crate::work::WorkDisposition::NotExecutedClosed
+                ) {
+                    NextAction::Done
+                } else {
+                    NextAction::OperatorRequired
+                };
+                IpcResponse::refused_with_next(
+                    "replace_refused",
+                    next,
+                    format!(
+                        "replacement not permitted while work disposition is '{}'",
+                        disposition.as_str()
+                    ),
+                    Some(json!({
+                        "work_key": prior.work_key,
+                        "disposition": disposition.as_str(),
+                        "attempt_ref": latest_attempt.as_ref().map(|a| a.attempt_ref.clone()),
+                        "revision": latest_attempt.as_ref().map(|a| a.revision),
+                    })),
+                )
+            }
             _ => IpcResponse::uncertain("unexpected_admission_state", UNCERTAIN_DIRECTIVE, None),
         }
     }

@@ -2,6 +2,52 @@
 
 All notable changes to `spent` are documented in this file.
 
+## [v0.4.0] - 2026-12-28
+
+Complete write authority for agents with validated HTTP `402` business refusals, permanent approval tombstones and caller withdrawal (`withdraw`), explicit non-executed work closeout (`resolve --close`), closed nested JSON object selectors (RFC 6901), implicit-unit sum allowances, unified operator action queues (`list --admin --needs-action`), cursor pagination, and a clean-break `contract_version: 1` JSON envelope — with zero new dependencies.
+
+### Action Required
+- **Clean-break machine contracts (zero silent migration):** `v0.4.0` uses SQLite `PRAGMA application_id = SPNT` + `PRAGMA user_version = 3` (8 `STRICT` tables including `work_tombstones` and persisted `works.(action_basis, attempt_count, local_abort_count)`), `SPENT-WITNESS-3` external checkpoints binding a unified append-only `(seal_seq, seal_commitment)` chain across tombstones and work closeouts, IPC protocol v4 (`SPNT\x04`), and a `contract_version: 1` JSON envelope (`{contract_version, exit_code, next, error?, retry_after?, data?}` — removing top-level `ok`, `status`, `replayed`, and `directive`; moving `replayed` to `data.replayed`; replacing flat string `error` with `{"code", "message"}`). Existing `v0.3.x` authorities fail closed without modifying durable state; follow the `v0.3.x` cutover steps in [README.md](https://github.com/tomismeta/spent/blob/v0.4.0/README.md#upgrading-from-v03x).
+- **CLI, config & JSON contract deltas from `v0.3.x`:**
+  - `resolve --accepted` / `--acceptance-id` are renamed to `--executed` / `--execution-id` (old flags rejected with exit `1`); `[routes.<name>.lookup].acceptance_id_pointer` is renamed to `execution_id_pointer`.
+  - Work and attempt states use explicit vocabulary: `dispatched_unverified` → `http_success_validated`, `accepted` → `execution_confirmed` (with `execution_source`: `route_lookup` or `operator_attestation`), `unknown` → `outcome_unknown`, plus new `http_refusal_validated` and `not_executed_closed`.
+  - `spent inspect <work_key>` on an unknown key now exits `3` (`error.code = "not_found"`, `next = "fix_input"`) rather than exiting `0` with `{work: null, approval: null}`.
+  - All `spent list` modes (`--pending-approvals`, `--unresolved`, `--needs-action`, default) emit unified `data.items` (replacing `data.works` and `data.approvals`).
+  - Kernel `EACCES` socket/root denials now exit `3` (`error.code = "permission_denied"`, `next = "operator_required"`) instead of exit `2` (`daemon_unavailable`).
+  - `spent deny <ref>` requires non-blank `--reason TEXT`, and `spent approve` / `spent resolve` (`--executed`, `--not-executed`, `--close`, `--replace`) require `--confirm` (exit `1`, `invalid_arguments` if omitted).
+- **Rust library callers (`spent::ipc`):** `IpcResponse` now carries `{contract_version, exit_code, next, error: Option<IpcError>, retry_after, data}`; `AgentRequest::Withdraw`, `AdminRequest::{ResolveExecuted, ResolveClose}`, `AdminListScope::NeedsAction`, `Approve.wait_secs`, `ResolveNotExecuted.close`, and `cursor` fields on `List`/`InspectWork` were added.
+
+### For Agents
+- **Validated HTTP `402` business refusals (`[routes.<name>.refusal]`):** Routes declaring `statuses = [402]` and exact typed scalar `assert_json` predicates settle matching declines deterministically as `http_refusal_validated` (`exit 3`, `error.code = "upstream_refused"`, `next = "done"`, `data.http_status = 402`, `data.replayed = false` first / `true` on replay, zero unresolved burn, permanent allowance debit, `--replace` refused with `next = "done"`). Non-matching `402` responses remain `outcome_unknown` (exit `4`).
+- **Caller withdrawal (`spent withdraw <work_key> --approval-ref <ref>`):** Original callers can permanently withdraw their own pending approval with exact anti-ABA `approval_ref`, freeing approval buffer capacity immediately while sealing a permanent `withdrawn` tombstone into the witness chain. Repeated identical withdrawals exit `0` (`next: "done"`); resubmitting the key exits `3` (`approval_withdrawn`, `next: "done"`); withdrawing already-admitted work exits `3` (`withdraw_refused`, `next: "inspect"`).
+- **Closed nested JSON selectors (RFC 6901) & structured params:** `body_allowed`, `body_required`, `body_bounds`, `work_key_template`, `[allowance.sum]`, and `[routes.<name>.approval].above` now accept precompiled RFC 6901 JSON pointers (e.g. `"/payment/amount"`) on JSON routes with strict closed nested object ownership (undeclared sibling keys inside owned objects rejected). Query/body names support structured syntax (brackets/dots/colons) and path placeholders allow hyphens.
+- **Implicit-unit sum allowances & native `approve --wait`:** `[allowance.sum]` supports operator-asserted `implicit_unit = "usd_cents"` (omitting `unit_field`/`unit_value`, reported as `unit_mode = "implicit"` in `health`) alongside body-field units for homogeneous APIs without an explicit currency field. `spent call` and `spent approve --confirm --wait SECS` settle natively in the daemon without client polling loops.
+- **Unified traffic continuation, post-TLS gate & exact lookup:** Triggering requests after a `verify_on_change` probe wait one bounded legal pacing slot instead of spurious `min_spacing` self-deferral; a post-TLS pre-wire gate rechecks pause, lifecycle, credential, binding, clock, traffic, and live custody before HTTP byte 0; delayed echoes of rotated-out credentials are redacted; positive lookup requires exact HTTP `200` and discovers contradictions across historical attempts.
+
+### For Operators
+- **Unified operator queue & cursor pagination:** `spent health` reports O(1) maintained `data.actions` counts (`pending_approvals`, `unresolved_works`, `replacement_required`, `blocked_works`, `in_flight`, `retryable_works`) and `data.actions.authority` blockers alongside `credential_rotations_since_start` and `last_binding_verified_unix`. `spent list --admin --needs-action [--limit N] [--cursor TOKEN]` returns a unified paginated queue across actionable works (including `latest_attempt_ref` for immediate `resolve`) and standalone pending approvals plus `data.authority`. All `list` modes support opaque authority/filter/viewer-bound `--cursor` paging (`{items, next_cursor, has_more}`), and `spent inspect --admin <work_key> [--cursor TOKEN]` pages evidence in 100-row pages with `peer_uid`-bound cursors.
+- **Three-account VFS custody, fd-free WAL/SHM hardening & wakeable accept loops:** Supports three-account (`0711` root with disjoint `0710` `admin/` & `agent/` subdirs, `0660` sockets) and two-UID (`0710`) custody with fail-closed non-`NotFound` stat checks, exact `0600`/`0400`/`0700`/socket validation, live custody drift revalidation, read-only pre-open sidecar validation + fd-free `fchmodat` WAL/SHM tightening, and wakeable dual accept loops (`~1.2 ms` median idle `SIGTERM` drain).
+- **Explicit work closeout (`spent resolve --not-executed --close` / `--close`):** Operators can atomically confirm non-execution and permanently close a work, or close an already `not_executed` or exclusively `aborted_local` work via standalone `--close`, transitioning it to `not_executed_closed` (replays exit `3`, `work_closed`, `next: "done"`) and sealing the closeout into the witness chain.
+- **Permanent denials without approval-lane DoS:** `spent deny` writes a permanent tombstone in `work_tombstones` and frees `approvals` buffer space immediately, eliminating retained-approval saturation while preventing evicted denial replay.
+- **Static credential header warnings & config bounds:** `spent check` emits non-fatal warnings when static headers contain likely credential names; `[target.limits]` enforces explicit upper bounds on all knobs.
+
+### Security & Verification
+- **Minimal footprint:** Zero new Cargo dependencies (`aws-lc-rs` hybrid post-quantum TLS key exchange + SHA-256; `#![forbid(unsafe_code)]` everywhere outside `src/os.rs`, zero explanatory comments in `src/`).
+- **Verified release gates:** Executable golden contract fixtures (`tests/contract_golden.rs`, `tests/fixtures/*.json`), 30/30 Kani bounded-verification harnesses (`formal/kani/`), 8-projection refinement checks, real-process crash corpus (`tests/crash_corpus.rs`), seeded stateful simulator (`tests/stateful_sim.rs`), security/hardening/fixture suites (`tests/security_hardening.rs`, `tests/local_fixture.rs`), and CI-validated `examples/stripe.toml` and `examples/github.toml`.
+
+### Install
+- Source (Rust 1.96+): `cargo install spent --locked`
+- Prebuilt archives attached below: `x86_64-unknown-linux-musl` (static), `aarch64-unknown-linux-musl` (static), and `aarch64-apple-darwin`.
+
+### Verify
+- All release archives and SPDX SBOM: `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS` on macOS)
+- Build provenance (run once per artifact):
+  - `gh attestation verify spent-v0.4.0-x86_64-unknown-linux-musl.tar.gz -R tomismeta/spent`
+  - `gh attestation verify spent-v0.4.0-aarch64-unknown-linux-musl.tar.gz -R tomismeta/spent`
+  - `gh attestation verify spent-v0.4.0-aarch64-apple-darwin.tar.gz -R tomismeta/spent`
+
+[README](https://github.com/tomismeta/spent/blob/v0.4.0/README.md) · [SECURITY](https://github.com/tomismeta/spent/blob/v0.4.0/SECURITY.md) · [Changelog](https://github.com/tomismeta/spent/blob/v0.4.0/CHANGELOG.md)
+
 ## [v0.3.0] - 2026-12-26
 
 At-most-once HTTP write dispatch for agents with optional field bounds (`body_bounds`), validation-only `work_key_template`, finite non-renewing `[allowance]`, and OS-authenticated two-UID operator `approval` — with clean-break storage, witness, and IPC v3 contracts and zero new dependencies.

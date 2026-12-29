@@ -1,0 +1,347 @@
+{
+  "fixture_version": 1,
+  "origin": "https://api.example.test",
+  "strict_json_cases": [
+    { "label": "valid_depth_32_nested_arrays", "raw_input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]", "expect_ok": true, "error_kind": null },
+    { "label": "invalid_depth_33_nested_arrays", "raw_input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]", "expect_ok": false, "error_kind": "depth_exceeded" },
+    { "label": "valid_depth_32_nested_objects", "raw_input": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}", "expect_ok": true, "error_kind": null },
+    { "label": "invalid_depth_33_nested_objects", "raw_input": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}", "expect_ok": false, "error_kind": "depth_exceeded" },
+    { "label": "duplicate_top_level_key", "raw_input": "{\"amount\":10,\"amount\":99999}", "expect_ok": false, "error_kind": "duplicate_key" },
+    { "label": "duplicate_nested_key", "raw_input": "{\"amount\":{\"value\":10,\"value\":99999}}", "expect_ok": false, "error_kind": "duplicate_key" },
+    { "label": "duplicate_escaped_unicode_key", "raw_input": "{\"a\":1,\"\\u0061\":2}", "expect_ok": false, "error_kind": "duplicate_key" },
+    { "label": "trailing_tokens_rejected", "raw_input": "{\"a\":1} {\"b\":2}", "expect_ok": false, "error_kind": "trailing_bytes" },
+    { "label": "trailing_garbage_rejected", "raw_input": "{\"a\":1}x", "expect_ok": false, "error_kind": "trailing_bytes" },
+    { "label": "integer_max_i64_ok", "raw_input": "{\"v\":9223372036854775807}", "expect_ok": true, "error_kind": null },
+    { "label": "integer_min_i64_ok", "raw_input": "{\"v\":-9223372036854775808}", "expect_ok": true, "error_kind": null },
+    { "label": "integer_u64_overflow_rejected", "raw_input": "{\"v\":18446744073709551616}", "expect_ok": false, "error_kind": "integer_out_of_range" },
+    { "label": "integer_i64_underflow_rejected", "raw_input": "{\"v\":-9223372036854775809}", "expect_ok": false, "error_kind": "integer_out_of_range" },
+    { "label": "canonical_key_sort", "raw_input": "{\"z\":1,\"a\":{\"d\":true,\"b\":2}}", "expect_ok": true, "canonical": "{\"a\":{\"b\":2,\"d\":true},\"z\":1}", "error_kind": null }
+  ],
+  "strict_i64_cases": [
+    { "raw_input": "0", "expected": 0 },
+    { "raw_input": "42", "expected": 42 },
+    { "raw_input": "9223372036854775807", "expected": 9223372036854775807 },
+    { "raw_input": "-9223372036854775808", "expected": -9223372036854775808 },
+    { "raw_input": "-0", "expected": null },
+    { "raw_input": "1.0", "expected": null },
+    { "raw_input": "-0.0", "expected": null },
+    { "raw_input": "1e2", "expected": null },
+    { "raw_input": "9223372036854775808", "expected": null },
+    { "raw_input": "\"42\"", "expected": null },
+    { "raw_input": "true", "expected": null },
+    { "raw_input": "null", "expected": null }
+  ],
+  "pointer_compile_cases": [
+    { "pointer": "/amount/value", "expect_ok": true, "tokens": ["amount", "value"] },
+    { "pointer": "/a~1b/c~0d", "expect_ok": true, "tokens": ["a/b", "c~d"] },
+    { "pointer": "/~1slash_key", "expect_ok": true, "tokens": ["/slash_key"] },
+    { "pointer": "/~01", "expect_ok": true, "tokens": ["~1"] },
+    { "pointer": "", "expect_ok": false, "reason": "empty_pointer" },
+    { "pointer": "amount/value", "expect_ok": false, "reason": "missing_leading_slash" },
+    { "pointer": "/bad~", "expect_ok": false, "reason": "trailing_tilde" },
+    { "pointer": "/bad~2escape", "expect_ok": false, "reason": "invalid_tilde_escape" },
+    { "pointer": "/items/*", "expect_ok": true, "tokens": ["items", "*"], "note": "literal_asterisk_key_never_wildcard" }
+  ],
+  "closed_nested_object_cases": [
+    {
+      "label": "valid_closed_nested_amount",
+      "body_allowed": ["amount", "description"],
+      "body_required": ["amount"],
+      "body_bounds": {
+        "/amount/value": { "min_int": 1, "max_int": 10000 },
+        "/amount/currency": { "enum": ["USD"] },
+        "description": { "max_bytes": 200 }
+      },
+      "raw_input": "{\"amount\":{\"value\":150,\"currency\":\"USD\"},\"description\":\"order\"}",
+      "expect_ok": true
+    },
+    {
+      "label": "reject_sibling_injection_in_owned_object",
+      "body_allowed": ["amount", "description"],
+      "body_required": ["amount"],
+      "body_bounds": {
+        "/amount/value": { "min_int": 1, "max_int": 10000 },
+        "/amount/currency": { "enum": ["USD"] }
+      },
+      "raw_input": "{\"amount\":{\"value\":150,\"currency\":\"USD\",\"override_amount\":90000}}",
+      "expect_ok": false,
+      "error_kind": "undeclared_nested_field"
+    },
+    {
+      "label": "reject_scalar_for_owned_object",
+      "body_allowed": ["amount"],
+      "body_required": ["amount"],
+      "body_bounds": {
+        "/amount/value": { "min_int": 1, "max_int": 10000 }
+      },
+      "raw_input": "{\"amount\":150}",
+      "expect_ok": false,
+      "error_kind": "expected_object"
+    },
+    {
+      "label": "reject_array_in_owned_object",
+      "body_allowed": ["amount"],
+      "body_required": ["amount"],
+      "body_bounds": {
+        "/amount/value": { "min_int": 1, "max_int": 10000 }
+      },
+      "raw_input": "{\"amount\":[150]}",
+      "expect_ok": false,
+      "error_kind": "expected_object"
+    },
+    {
+      "label": "reject_missing_required_spending_leaf",
+      "body_allowed": ["amount"],
+      "body_required": ["amount"],
+      "body_bounds": {
+        "/amount/value": { "min_int": 1, "max_int": 10000 },
+        "/amount/currency": { "enum": ["USD"] }
+      },
+      "sum_field": "/amount/value",
+      "raw_input": "{\"amount\":{\"currency\":\"USD\"}}",
+      "expect_ok": false,
+      "error_kind": "missing_required_leaf"
+    },
+    {
+      "label": "reject_parent_leaf_selector_collision_at_check",
+      "config_check_only": true,
+      "body_allowed": ["amount"],
+      "body_bounds": {
+        "/amount": { "min_int": 1, "max_int": 100 },
+        "/amount/value": { "min_int": 1, "max_int": 100 }
+      },
+      "expect_ok": false,
+      "error_kind": "selector_collision"
+    },
+    {
+      "label": "reject_duplicate_canonical_flat_and_pointer_selector_at_check",
+      "config_check_only": true,
+      "body_allowed": ["amount"],
+      "body_bounds": {
+        "amount": { "min_int": 1, "max_int": 100 },
+        "/amount": { "min_int": 1, "max_int": 100 }
+      },
+      "expect_ok": false,
+      "error_kind": "duplicate_canonical_selector"
+    },
+    {
+      "label": "reject_nested_selector_on_form_urlencoded_at_check",
+      "config_check_only": true,
+      "body_encoding": "form_urlencoded",
+      "body_allowed": ["amount"],
+      "body_bounds": {
+        "/amount/value": { "min_int": 1, "max_int": 100 }
+      },
+      "expect_ok": false,
+      "error_kind": "nested_selector_forbidden_on_form"
+    },
+    {
+      "label": "reject_static_body_root_overlap_with_nested_selector_at_check",
+      "config_check_only": true,
+      "body_allowed": ["amount"],
+      "static_body": { "amount": { "currency": "USD" } },
+      "body_bounds": {
+        "/amount/value": { "min_int": 1, "max_int": 100 }
+      },
+      "expect_ok": false,
+      "error_kind": "static_body_overlap"
+    }
+  ],
+  "structured_param_cases": {
+    "query_and_form_names": [
+      { "name": "limit", "expect_ok": true, "kind": "flat" },
+      { "name": "created[gte]", "expect_ok": true, "kind": "bracketed" },
+      { "name": "metadata[order_id]", "expect_ok": true, "kind": "bracketed" },
+      { "name": "filter[a][b]", "expect_ok": true, "kind": "nested_bracketed" },
+      { "name": "page.size", "expect_ok": true, "kind": "dotted" },
+      { "name": "expand[]", "expect_ok": true, "kind": "trailing_array_literal" },
+      { "name": "items[][id]", "expect_ok": false, "reason": "non_trailing_empty_brackets" },
+      { "name": "a..b", "expect_ok": false, "reason": "empty_dotted_segment" },
+      { "name": ".leading", "expect_ok": false, "reason": "leading_dot" },
+      { "name": "trailing.", "expect_ok": false, "reason": "trailing_dot" },
+      { "name": "unbalanced[key", "expect_ok": false, "reason": "unbalanced_bracket" },
+      { "name": "bad space", "expect_ok": false, "reason": "whitespace" },
+      { "name": "a[b].c", "expect_ok": false, "reason": "mixed_bracket_then_dot" }
+    ],
+    "path_placeholders": [
+      { "name": "order_id", "expect_ok": true },
+      { "name": "flight-orderId", "expect_ok": true },
+      { "name": "-leading", "expect_ok": false },
+      { "name": "trailing-", "expect_ok": false },
+      { "name": "double--hyphen", "expect_ok": false },
+      { "name": "has.dot", "expect_ok": false },
+      { "name": "has[bracket]", "expect_ok": false }
+    ],
+    "collision_rejections": [
+      { "params": ["created", "created[gte]"], "reason": "scalar_container_collision" },
+      { "params": ["page", "page.size"], "reason": "scalar_container_collision" },
+      { "params": ["expand", "expand[]"], "reason": "scalar_container_collision" },
+      { "query_auth": "api_key", "param": "api_key[v]", "reason": "query_auth_alias_collision" }
+    ]
+  },
+  "allowance_unit_cases": [
+    {
+      "label": "body_asserted_unit_valid",
+      "mode": "body_field",
+      "field": "/amount/value",
+      "unit_field": "/amount/currency",
+      "unit_value": "USD",
+      "raw_input": "{\"amount\":{\"value\":500,\"currency\":\"USD\"}}",
+      "expect_debit": 500
+    },
+    {
+      "label": "implicit_unit_valid",
+      "mode": "implicit",
+      "field": "/amount",
+      "implicit_unit": "usd",
+      "raw_input": "{\"amount\":500}",
+      "expect_debit": 500
+    },
+    {
+      "label": "reject_both_implicit_and_unit_field",
+      "config_check_only": true,
+      "field": "amount",
+      "unit_field": "currency",
+      "unit_value": "usd",
+      "implicit_unit": "usd",
+      "expect_ok": false
+    },
+    {
+      "label": "reject_missing_both_unit_modes",
+      "config_check_only": true,
+      "field": "amount",
+      "expect_ok": false
+    },
+    {
+      "label": "reject_negative_debit",
+      "mode": "implicit",
+      "field": "/amount",
+      "implicit_unit": "usd",
+      "raw_input": "{\"amount\":-1}",
+      "expect_ok": false
+    }
+  ],
+  "work_key_template_cases": [
+    {
+      "label": "multi_param_min_length_within_256_accepted_at_check",
+      "template": "op:{a}:{b}:{c}",
+      "max_bytes_sum": 390,
+      "min_bytes_sum": 9,
+      "check_ok": true,
+      "runtime_short_key": "op:x:y:z",
+      "runtime_short_ok": true,
+      "runtime_256_ok": true,
+      "runtime_257_ok": false
+    },
+    {
+      "label": "min_rendered_length_exceeds_256_rejected_at_check",
+      "template": "prefix_255_chars_plus_placeholders",
+      "min_bytes_sum": 257,
+      "check_ok": false
+    }
+  ],
+  "refusal_402_cases": {
+    "route_refusal_config": {
+      "statuses": [402],
+      "assert_json": {
+        "/error/type": "card_error",
+        "/error/payment_intent/status": "requires_payment_method",
+        "/error/payment_intent/amount_received": 0
+      }
+    },
+    "forbidden_config_statuses": [200, 201, 400, 401, 403, 404, 408, 409, 422, 429, 500, 502, 503],
+    "responses": [
+      {
+        "label": "generic_decline_402_matches",
+        "http_status": 402,
+        "complete": true,
+        "raw_body": "{\"error\":{\"type\":\"card_error\",\"code\":\"card_declined\",\"decline_code\":\"generic_decline\",\"payment_intent\":{\"id\":\"pi_ex_1\",\"status\":\"requires_payment_method\",\"amount_received\":0}}}",
+        "expected_state": "http_refusal_validated",
+        "expected_exit_code": 3,
+        "expected_error_code": "upstream_refused",
+        "expected_next": "done"
+      },
+      {
+        "label": "insufficient_funds_402_matches",
+        "http_status": 402,
+        "complete": true,
+        "raw_body": "{\"error\":{\"type\":\"card_error\",\"code\":\"card_declined\",\"decline_code\":\"insufficient_funds\",\"payment_intent\":{\"id\":\"pi_ex_2\",\"status\":\"requires_payment_method\",\"amount_received\":0}}}",
+        "expected_state": "http_refusal_validated",
+        "expected_exit_code": 3,
+        "expected_error_code": "upstream_refused",
+        "expected_next": "done"
+      },
+      {
+        "label": "expired_card_402_matches_without_pinning_code",
+        "http_status": 402,
+        "complete": true,
+        "raw_body": "{\"error\":{\"type\":\"card_error\",\"code\":\"expired_card\",\"decline_code\":\"expired_card\",\"payment_intent\":{\"id\":\"pi_ex_3\",\"status\":\"requires_payment_method\",\"amount_received\":0}}}",
+        "expected_state": "http_refusal_validated",
+        "expected_exit_code": 3,
+        "expected_error_code": "upstream_refused",
+        "expected_next": "done"
+      },
+      {
+        "label": "partial_402_stays_unknown",
+        "http_status": 402,
+        "complete": false,
+        "raw_body": "{\"error\":{\"type\":\"card_error\",\"payment_intent\":{\"status\":\"requires_payment_method\",\"amount_received\":0",
+        "expected_state": "outcome_unknown",
+        "expected_exit_code": 4,
+        "expected_error_code": "outcome_unknown",
+        "expected_next": "operator_required"
+      },
+      {
+        "label": "402_nonzero_amount_received_stays_unknown",
+        "http_status": 402,
+        "complete": true,
+        "raw_body": "{\"error\":{\"type\":\"card_error\",\"payment_intent\":{\"status\":\"requires_payment_method\",\"amount_received\":150}}}",
+        "expected_state": "outcome_unknown",
+        "expected_exit_code": 4,
+        "expected_error_code": "outcome_unknown",
+        "expected_next": "operator_required"
+      },
+      {
+        "label": "402_duplicate_json_key_stays_unknown",
+        "http_status": 402,
+        "complete": true,
+        "raw_body": "{\"error\":{\"type\":\"card_error\",\"payment_intent\":{\"status\":\"requires_payment_method\",\"amount_received\":150,\"amount_received\":0}}}",
+        "expected_state": "outcome_unknown",
+        "expected_exit_code": 4,
+        "expected_error_code": "outcome_unknown",
+        "expected_next": "operator_required"
+      },
+      {
+        "label": "200_requires_action_failing_success_assertion_stays_unknown",
+        "http_status": 200,
+        "complete": true,
+        "raw_body": "{\"id\":\"pi_ex_4\",\"status\":\"requires_action\"}",
+        "expected_state": "outcome_unknown",
+        "expected_exit_code": 4,
+        "expected_error_code": "outcome_unknown",
+        "expected_next": "operator_required"
+      },
+      {
+        "label": "402_payment_challenge_never_inferred_as_refusal",
+        "http_status": 402,
+        "complete": true,
+        "raw_body": "{\"challenge\":\"pay_0x123\",\"amount\":50}",
+        "expected_state": "outcome_unknown",
+        "expected_exit_code": 4,
+        "expected_error_code": "outcome_unknown",
+        "expected_next": "operator_required"
+      }
+    ]
+  },
+  "credential_header_warning_cases": [
+    { "header": "X-Api-Key", "expect_warning": true },
+    { "header": "x_api_key", "expect_warning": true },
+    { "header": "X-Custom-Token", "expect_warning": true },
+    { "header": "app_access_token", "expect_warning": true },
+    { "header": "X-Webhook-Secret", "expect_warning": true },
+    { "header": "client_secret", "expect_warning": true },
+    { "header": "X-Api-Version", "expect_warning": false },
+    { "header": "Accept", "expect_warning": false },
+    { "header": "X-Idempotency-Key", "expect_warning": false }
+  ]
+}

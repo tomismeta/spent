@@ -3,7 +3,7 @@ origin = "https://api.github.com"
 traffic = "github"
 identity_path = "/user"
 identity_pointer = "/id"
-# Two-UID approval opt-in: set a non-zero approving operator UID and run under 0710 two-UID custody.
+# Multi-account approval opt-in: set a non-zero approving operator UID and run under three-account (0711 root, disjoint 0710 admin/ and agent/) or two-UID (0710 root) custody.
 # operator_uid = <numeric_uid_of_approving_operator>
 
 [target.auth]
@@ -78,7 +78,7 @@ example = '{"number":12,"sha":"0123456789abcdef0123456789abcdef01234567","merge_
 sha = { max_bytes = 40 }
 merge_method = { enum = ["squash", "rebase"] }
 
-# Uncomment with target.operator_uid and two-UID custody (0710 root) to require operator approval:
+# Uncomment with target.operator_uid and multi-account custody (0711 three-account or 0710 two-UID) to require operator approval:
 # [routes.merge_pr.approval]
 # ttl_secs = 900
 
@@ -97,6 +97,6 @@ example = '{"workflow_id":123456,"ref":"main"}'
 [routes.dispatch_workflow.body_bounds]
 ref = { enum = ["main"] }
 
-# Uncomment with target.operator_uid and two-UID custody (0710 root) to require operator approval:
+# Uncomment with target.operator_uid and multi-account custody (0711 three-account or 0710 two-UID) to require operator approval:
 # [routes.dispatch_workflow.approval]
 # ttl_secs = 900

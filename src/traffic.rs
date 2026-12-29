@@ -2,11 +2,13 @@
 
 pub use crate::traffic_core::{
     BASE_OPEN_SECONDS, Breaker, BreakerEvent, BreakerState, DEFAULT_HEADERLESS_429_SECS,
-    Github403Decision, MAX_OPEN_SECONDS, MAX_RESTRICTION_SECS, MAX_STAGGER_SECONDS, TickMs,
-    apply_breaker_event, apply_oversized_response_breaker, claim_probe, clamp_restriction_deadline,
-    classify_429_pure, classify_github_403_pure, effective_restriction_remaining_secs,
-    release_probe,
+    Github403Decision, HttpObservationKindCore, MAX_OPEN_SECONDS, MAX_RESTRICTION_SECS,
+    MAX_STAGGER_SECONDS, TickMs, apply_observation_to_breaker, can_wait_for_continuation_slot,
+    claim_probe, clamp_restriction_deadline, classify_429_pure, classify_github_403_pure,
+    effective_restriction_remaining_secs,
 };
+#[cfg(test)]
+pub use crate::traffic_core::{apply_breaker_event, apply_oversized_response_breaker};
 use aws_lc_rs::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 
@@ -337,6 +339,7 @@ pub struct TrafficGateState {
     pub restriction_until_mono_ms: TickMs,
     pub min_spacing_ms: u64,
     pub last_dispatch_mono_ms: Option<TickMs>,
+    pub continuation_reservation: Option<(u64, TickMs)>,
     pub last_wall_unix: i64,
     pub clock_discontinuity: Option<String>,
 }
@@ -398,6 +401,7 @@ impl TrafficGateState {
             restriction_until_mono_ms,
             min_spacing_ms,
             last_dispatch_mono_ms: None,
+            continuation_reservation: None,
             last_wall_unix: now_unix,
             clock_discontinuity,
         }
@@ -434,6 +438,67 @@ impl TrafficGateState {
         if cand_mono > self.restriction_until_mono_ms {
             self.restriction_until_mono_ms = cand_mono;
         }
+        self.continuation_reservation = None;
+    }
+
+    pub fn check_pre_wire_mutation_gate(
+        &mut self,
+        now_unix: i64,
+        now_mono_ms: TickMs,
+        admitted_slot_ms: TickMs,
+    ) -> Option<(u64, String)> {
+        self.observe_clock(now_unix, now_mono_ms);
+        if now_unix <= 0 {
+            return Some((
+                DEFAULT_HEADERLESS_429_SECS,
+                "clock_discontinuity_invalid_wall_clock".into(),
+            ));
+        }
+        if self.clock_discontinuity.is_some() {
+            return Some((DEFAULT_HEADERLESS_429_SECS, "clock_discontinuity".into()));
+        }
+
+        let floor_rem_secs = effective_restriction_remaining_secs(
+            self.server_not_before_unix,
+            now_unix,
+            self.restriction_until_mono_ms.div_ceil(1_000),
+            now_mono_ms / 1_000,
+        );
+        if floor_rem_secs > 0 {
+            let reason = self
+                .restriction_reason
+                .clone()
+                .unwrap_or_else(|| "server_restriction".into());
+            return Some((floor_rem_secs, reason));
+        }
+
+        match self.breaker.state {
+            BreakerState::Closed | BreakerState::Suspect => {}
+            BreakerState::Open => {
+                let rem = self
+                    .breaker
+                    .until_ms
+                    .saturating_sub(now_mono_ms)
+                    .div_ceil(1_000)
+                    .max(1);
+                return Some((rem, "circuit_breaker_open".into()));
+            }
+            BreakerState::HalfOpen => {
+                return Some((1, "circuit_breaker_half_open_probe_in_flight".into()));
+            }
+        }
+
+        if self.min_spacing_ms > 0
+            && let Some(last) = self.last_dispatch_mono_ms
+            && last > admitted_slot_ms
+        {
+            let next_ok = last.saturating_add(self.min_spacing_ms);
+            if now_mono_ms < next_ok {
+                let rem = next_ok.saturating_sub(now_mono_ms).div_ceil(1_000).max(1);
+                return Some((rem, "min_spacing".into()));
+            }
+        }
+        None
     }
 
     pub fn check_dispatch_deferral(
@@ -441,6 +506,21 @@ impl TrafficGateState {
         is_safe_probe_eligible: bool,
         now_unix: i64,
         now_mono_ms: TickMs,
+    ) -> Option<(u64, String)> {
+        self.check_dispatch_deferral_with_ticket(
+            is_safe_probe_eligible,
+            now_unix,
+            now_mono_ms,
+            None,
+        )
+    }
+
+    pub fn check_dispatch_deferral_with_ticket(
+        &mut self,
+        is_safe_probe_eligible: bool,
+        now_unix: i64,
+        now_mono_ms: TickMs,
+        continuation_ticket: Option<u64>,
     ) -> Option<(u64, String)> {
         self.observe_clock(now_unix, now_mono_ms);
         if now_unix <= 0 {
@@ -482,13 +562,25 @@ impl TrafficGateState {
             }
         }
 
-        if self.min_spacing_ms > 0
-            && let Some(last) = self.last_dispatch_mono_ms
-        {
-            let next_ok = last.saturating_add(self.min_spacing_ms);
-            if now_mono_ms < next_ok {
-                let rem = next_ok.saturating_sub(now_mono_ms).div_ceil(1_000).max(1);
-                return Some((rem, "min_spacing".into()));
+        if self.min_spacing_ms > 0 {
+            if let Some(last) = self.last_dispatch_mono_ms {
+                let next_ok = last.saturating_add(self.min_spacing_ms);
+                if now_mono_ms < next_ok {
+                    let rem = next_ok.saturating_sub(now_mono_ms).div_ceil(1_000).max(1);
+                    return Some((rem, "min_spacing".into()));
+                }
+            }
+            if let Some((res_ticket, slot_ms)) = self.continuation_reservation
+                && continuation_ticket != Some(res_ticket)
+            {
+                let after_reserved = slot_ms.saturating_add(self.min_spacing_ms);
+                if now_mono_ms < after_reserved {
+                    let rem = after_reserved
+                        .saturating_sub(now_mono_ms)
+                        .div_ceil(1_000)
+                        .max(1);
+                    return Some((rem, "min_spacing".into()));
+                }
             }
         }
 
@@ -759,5 +851,43 @@ mod tests {
         let obs = classify_http_response(TrafficProfile::Github, 429, &headers, b"{}", 1000);
         assert_eq!(obs.restriction.unwrap().not_before_unix, 1120);
         assert_eq!(classify_429_pure(true, true, Some(999), None, 1000), 1030);
+    }
+
+    #[test]
+    fn pre_wire_mutation_gate_enforces_spacing_and_clock_discontinuity() {
+        let mut gate =
+            TrafficGateState::from_persisted(Breaker::new(), 0, None, 500, 1_700_000_000, 1_000);
+        gate.last_dispatch_mono_ms = Some(1_050);
+        let (rem, reason) = gate
+            .check_pre_wire_mutation_gate(1_700_000_000, 1_200, 1_000)
+            .unwrap();
+        assert_eq!(reason, "min_spacing");
+        assert!(rem >= 1);
+        assert!(
+            gate.check_pre_wire_mutation_gate(1_700_000_000, 1_550, 1_000)
+                .is_none()
+        );
+
+        gate.clock_discontinuity = Some("wall_clock_backward_60s".into());
+        let (_crem, clk_reason) = gate
+            .check_pre_wire_mutation_gate(1_700_000_000, 2_000, 1_000)
+            .unwrap();
+        assert!(clk_reason.starts_with("clock_discontinuity"));
+    }
+
+    #[test]
+    fn github_403_secondary_retry_after_enforces_now_plus_one_floor() {
+        assert_eq!(
+            classify_github_403_pure(false, None, Some(1000), false, 1000),
+            Github403Decision::SecondaryRateLimit(1001)
+        );
+        assert_eq!(
+            classify_github_403_pure(false, None, Some(900), false, 1000),
+            Github403Decision::SecondaryRateLimit(1001)
+        );
+        assert_eq!(
+            classify_github_403_pure(false, None, Some(1050), false, 1000),
+            Github403Decision::SecondaryRateLimit(1050)
+        );
     }
 }

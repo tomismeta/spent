@@ -1,9 +1,9 @@
 [package]
 name = "spent"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.96"
-description = "At-most-once HTTP write dispatch for agents. Optional field bounds, key checks, finite allowances, and operator approval."
+description = "At-most-once HTTP write dispatch for agents. Optional bounds, allowances, validated refusals, operator approval, withdrawals, and closeout."
 homepage = "https://spent.sh"
 repository = "https://github.com/tomismeta/spent"
 license = "MIT"
@@ -20,6 +20,8 @@ include = [
     "/src/storage/schema.sql",
     "/examples/github.toml",
     "/examples/stripe.toml",
+    "/tests/contract_golden.rs",
+    "/tests/fixtures/*.json",
     "/tests/local_fixture.rs",
     "/tests/crash_corpus.rs",
     "/tests/security_hardening.rs",

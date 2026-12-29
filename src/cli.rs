@@ -23,10 +23,9 @@ use crate::storage::{AuthorityStore, MAX_APPROVAL_REASON_BYTES};
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn emit_json(resp: &IpcResponse) -> u8 {
     println!("{}", serde_json::to_string(resp).unwrap_or_default());
@@ -65,8 +64,9 @@ fn is_value_taking_flag(s: &str) -> bool {
             | "--route"
             | "--since"
             | "--limit"
+            | "--cursor"
             | "--reason"
-            | "--acceptance-id"
+            | "--execution-id"
             | "--approval-ref"
     )
 }
@@ -136,7 +136,8 @@ fn parse_top_level(args: &[String]) -> Result<ParsedInvocation, String> {
         }
         if cmd.is_none() {
             if a.starts_with('-') {
-                return Err(format!("unknown global option '{a}'"));
+                let label = sanitize_option_label(a);
+                return Err(format!("unknown global option '{label}'"));
             }
             cmd = Some(a.to_owned());
             i += 1;
@@ -275,6 +276,7 @@ pub fn run_cli(args: &[String]) -> u8 {
                     )
                 }
                 "call" => cmd_call(&root_path, &args),
+                "withdraw" => cmd_withdraw(&root_path, &args),
                 "inspect" => cmd_inspect(&root_path, &args),
                 "list" => cmd_list(&root_path, &args),
                 _ => unreachable!(),
@@ -285,7 +287,11 @@ pub fn run_cli(args: &[String]) -> u8 {
 
 fn expect_no_args(args: &[String], cmd: &str) -> Result<(), String> {
     if let Some(first) = args.first() {
-        return Err(format!("unexpected argument '{first}' for '{cmd}'"));
+        if first.starts_with('-') {
+            let label = sanitize_option_label(first);
+            return Err(format!("unknown option '{label}' for '{cmd}'"));
+        }
+        return Err(format!("unexpected argument for '{cmd}'"));
     }
     Ok(())
 }
@@ -414,7 +420,7 @@ fn cmd_init(root: &Path) -> u8 {
         &cfg.target.origin,
         "unbound",
         &policy_digest,
-        cfg.sum_domain_tuple(),
+        cfg.sum_domain_spec(),
         None,
     ) {
         Ok(s) => s,
@@ -427,7 +433,6 @@ fn cmd_init(root: &Path) -> u8 {
     drop(store);
 
     emit_json(&IpcResponse::ok_with_next(
-        "unbound",
         NextAction::OperatorRequired,
         json!({
             "ready": false,
@@ -437,6 +442,21 @@ fn cmd_init(root: &Path) -> u8 {
             "note": "Start `spent run`, then run `spent resume` to verify binding and enable admission."
         }),
     ))
+}
+
+fn emit_root_error(err: io::Error) -> u8 {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => emit_json(&IpcResponse::refused(
+            "permission_denied",
+            err.to_string(),
+            None,
+        )),
+        _ => emit_json(&IpcResponse::refused(
+            "invalid_authority_path",
+            err.to_string(),
+            None,
+        )),
+    }
 }
 
 fn cmd_check(root: &Path) -> u8 {
@@ -521,6 +541,7 @@ fn cmd_check(root: &Path) -> u8 {
         .map(|(n, r)| json!({ "route": n, "kind": r.kind, "guarantee": r.guarantee_sentence() }))
         .collect();
 
+    let warnings = cfg.static_header_warnings();
     let mut data = json!({
         "canonical_root": canonical.path.display().to_string(),
         "controller_uid": euid(),
@@ -537,6 +558,7 @@ fn cmd_check(root: &Path) -> u8 {
         },
         "custody": custody,
         "notes": custody.notes,
+        "warnings": warnings,
         "credential": cred_status,
         "routes": routes,
     });
@@ -544,7 +566,7 @@ fn cmd_check(root: &Path) -> u8 {
         data["credential_transport_note"] = json!(note);
     }
     if custody.duplicate_fence {
-        emit_json(&IpcResponse::ok("ok", data))
+        emit_json(&IpcResponse::ok(data))
     } else {
         let mut resp = IpcResponse::local_error(
             "invalid_root",
@@ -666,7 +688,11 @@ fn parse_service_mode(args: &[String]) -> Result<&'static str, String> {
         {
             continue;
         }
-        return Err(format!("unexpected argument '{}' for 'service'", args[i]));
+        if args[i].starts_with('-') {
+            let label = sanitize_option_label(&args[i]);
+            return Err(format!("unknown option '{label}' for 'service'"));
+        }
+        return Err("unexpected argument for 'service'".into());
     }
     match (systemd, systemd_user, launchd) {
         (true, false, false) => Ok("systemd"),
@@ -733,10 +759,15 @@ fn cmd_pause(root: &Path, args: &[String]) -> u8 {
             Err(e) => return emit_local_error("invalid_arguments", e),
             Ok(false) => {}
         }
-        return emit_local_error(
-            "invalid_arguments",
-            format!("unexpected argument '{}' for 'pause'", args[i]),
-        );
+        let msg = if args[i].starts_with('-') {
+            format!(
+                "unknown option '{}' for 'pause'",
+                sanitize_option_label(&args[i])
+            )
+        } else {
+            "unexpected argument for 'pause'".into()
+        };
+        return emit_local_error("invalid_arguments", msg);
     }
     cmd_admin_request(
         root,
@@ -785,10 +816,13 @@ fn parse_call_args_mode(args: &[String], allow_call_only: bool) -> Result<Parsed
         }
         let a = args[i].as_str();
         if !after_double_dash && a.starts_with('-') {
-            return Err(format!("unknown option '{a}'; run `spent {cmd} --help`"));
+            let label = sanitize_option_label(a);
+            return Err(format!(
+                "unknown option '{label}'; run `spent {cmd} --help`"
+            ));
         }
         if route.is_some() {
-            return Err(format!("unexpected positional argument '{a}' for '{cmd}'"));
+            return Err(format!("unexpected positional argument for '{cmd}'"));
         }
         route = Some(a.to_owned());
         i += 1;
@@ -867,16 +901,6 @@ fn emit_preview_resolve_error(err: ResolveError) -> u8 {
     }
 }
 
-fn client_call_error_message(err: &ClientCallError) -> &str {
-    match err {
-        ClientCallError::DaemonUnavailable(m)
-        | ClientCallError::PreSubmission(m)
-        | ClientCallError::ProtocolError(m)
-        | ClientCallError::AdminReplyLost(m)
-        | ClientCallError::PostSubmissionUncertain(m) => m.as_str(),
-    }
-}
-
 fn cmd_preview(root: &Path, args: &[String]) -> u8 {
     let parsed = match parse_call_args_mode(args, false) {
         Ok(p) => p,
@@ -944,7 +968,7 @@ fn cmd_preview(root: &Path, args: &[String]) -> u8 {
             };
             json!({
                 "debit": debit,
-                "unit_value": sum.unit_value,
+                "unit_value": sum.effective_unit_value(),
             })
         } else {
             Value::Null
@@ -1029,7 +1053,87 @@ fn cmd_preview(root: &Path, args: &[String]) -> u8 {
     {
         data["credential_transport_note"] = json!(note);
     }
-    emit_json(&IpcResponse::ok("ok", data))
+    emit_json(&IpcResponse::ok(data))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedWithdrawArgs {
+    work_key: String,
+    approval_ref: String,
+}
+
+fn sanitize_option_label(arg: &str) -> &str {
+    match arg.split_once('=') {
+        Some((flag, _)) => flag,
+        None => arg,
+    }
+}
+
+fn parse_withdraw_args(args: &[String]) -> Result<ParsedWithdrawArgs, String> {
+    let mut work_key: Option<String> = None;
+    let mut approval_ref: Option<String> = None;
+    let mut after_double_dash = false;
+    let mut i = 0;
+    while i < args.len() {
+        if !after_double_dash && args[i] == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && take_flag_value(args, &mut i, "--approval-ref", &mut approval_ref)?
+        {
+            continue;
+        }
+        let a = args[i].as_str();
+        if !after_double_dash && a.starts_with('-') {
+            let label = sanitize_option_label(a);
+            return Err(format!(
+                "unknown option '{label}'; run `spent withdraw --help`"
+            ));
+        }
+        if work_key.is_some() {
+            return Err("unexpected extra positional argument for 'withdraw'".into());
+        }
+        work_key = Some(a.to_owned());
+        i += 1;
+    }
+    let Some(work_key) = work_key else {
+        return Err(
+            "missing <work_key>; usage: spent withdraw <work_key> --approval-ref <approval_ref>"
+                .into(),
+        );
+    };
+    let Some(approval_ref) = approval_ref else {
+        return Err("withdraw requires --approval-ref <approval_ref>".into());
+    };
+    if work_key.trim().is_empty() || work_key.len() > MAX_WORK_KEY_BYTES {
+        return Err("work_key must be 1..=256 non-blank UTF-8 bytes".into());
+    }
+    Ok(ParsedWithdrawArgs {
+        work_key,
+        approval_ref,
+    })
+}
+
+fn cmd_withdraw(root: &Path, args: &[String]) -> u8 {
+    let parsed = match parse_withdraw_args(args) {
+        Ok(p) => p,
+        Err(e) => return emit_local_error("invalid_arguments", e),
+    };
+    let recovery = json!({
+        "work_key": parsed.work_key,
+        "approval_ref": parsed.approval_ref,
+    });
+    cmd_agent_simple_with_recovery(
+        root,
+        AgentRequest::Withdraw {
+            work_key: parsed.work_key,
+            approval_ref: parsed.approval_ref,
+        },
+        IpcCallKind::WriteSubmission,
+        DEFAULT_IPC_TIMEOUT_SECS,
+        Some(recovery),
+    )
 }
 
 fn cmd_call(root: &Path, args: &[String]) -> u8 {
@@ -1047,8 +1151,9 @@ fn cmd_call(root: &Path, args: &[String]) -> u8 {
     } else {
         IpcCallKind::ReadOnly
     };
+    let recovery = parsed.work_key.as_ref().map(|wk| json!({ "work_key": wk }));
     let timeout_secs = parsed.wait_secs.saturating_add(DEFAULT_IPC_TIMEOUT_SECS);
-    cmd_agent_simple(
+    cmd_agent_simple_with_recovery(
         root,
         AgentRequest::Call {
             route: parsed.route,
@@ -1058,18 +1163,26 @@ fn cmd_call(root: &Path, args: &[String]) -> u8 {
         },
         call_kind,
         timeout_secs,
+        recovery,
     )
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedInspectTarget {
-    WorkKey { work_key: String, admin: bool },
-    ApprovalRef { approval_ref: String },
+    WorkKey {
+        work_key: String,
+        admin: bool,
+        cursor: Option<String>,
+    },
+    ApprovalRef {
+        approval_ref: String,
+    },
 }
 
 fn parse_inspect_args(args: &[String]) -> Result<ParsedInspectTarget, String> {
     let mut work_key: Option<String> = None;
     let mut approval_ref: Option<String> = None;
+    let mut cursor: Option<String> = None;
     let mut admin = false;
     let mut after_double_dash = false;
     let mut i = 0;
@@ -1081,33 +1194,46 @@ fn parse_inspect_args(args: &[String]) -> Result<ParsedInspectTarget, String> {
         }
         if !after_double_dash
             && (take_bool_flag(args, &mut i, "--admin", &mut admin)?
-                || take_flag_value(args, &mut i, "--approval-ref", &mut approval_ref)?)
+                || take_flag_value(args, &mut i, "--approval-ref", &mut approval_ref)?
+                || take_flag_value(args, &mut i, "--cursor", &mut cursor)?)
         {
             continue;
         }
         let a = args[i].as_str();
         if !after_double_dash && a.starts_with('-') {
-            return Err(format!("unknown option '{a}'; run `spent inspect --help`"));
+            let label = sanitize_option_label(a);
+            return Err(format!(
+                "unknown option '{label}'; run `spent inspect --help`"
+            ));
         }
         if work_key.is_some() {
-            return Err(format!(
-                "unexpected positional argument '{a}' for 'inspect'"
-            ));
+            return Err("unexpected extra positional argument for 'inspect'".into());
         }
         work_key = Some(a.to_owned());
         i += 1;
     }
     match (work_key, approval_ref) {
-        (Some(wk), None) => Ok(ParsedInspectTarget::WorkKey {
-            work_key: wk,
-            admin,
-        }),
-        (None, Some(aref)) => Ok(ParsedInspectTarget::ApprovalRef { approval_ref: aref }),
+        (Some(wk), None) => {
+            if cursor.is_some() && !admin {
+                return Err("--cursor requires --admin on inspect".into());
+            }
+            Ok(ParsedInspectTarget::WorkKey {
+                work_key: wk,
+                admin,
+                cursor,
+            })
+        }
+        (None, Some(aref)) => {
+            if cursor.is_some() {
+                return Err("--cursor cannot be combined with --approval-ref".into());
+            }
+            Ok(ParsedInspectTarget::ApprovalRef { approval_ref: aref })
+        }
         (Some(_), Some(_)) => {
             Err("specify either <work_key> or --approval-ref, not both".into())
         }
         (None, None) => Err(
-            "usage: spent inspect [--admin] [--] <work_key> | spent inspect [--admin] --approval-ref <ref>"
+            "usage: spent inspect [--admin] [--cursor CURSOR] [--] <work_key> | spent inspect [--admin] --approval-ref <ref>"
                 .into(),
         ),
     }
@@ -1115,11 +1241,15 @@ fn parse_inspect_args(args: &[String]) -> Result<ParsedInspectTarget, String> {
 
 fn cmd_inspect(root: &Path, args: &[String]) -> u8 {
     match parse_inspect_args(args) {
-        Ok(ParsedInspectTarget::WorkKey { work_key, admin }) => {
+        Ok(ParsedInspectTarget::WorkKey {
+            work_key,
+            admin,
+            cursor,
+        }) => {
             if admin {
                 cmd_admin_request(
                     root,
-                    AdminRequest::InspectWork { work_key },
+                    AdminRequest::InspectWork { work_key, cursor },
                     IpcCallKind::ReadOnly,
                     DEFAULT_IPC_TIMEOUT_SECS,
                 )
@@ -1147,8 +1277,10 @@ struct ParsedListArgs {
     route: Option<String>,
     since_unix: Option<i64>,
     limit: Option<usize>,
+    cursor: Option<String>,
     unresolved: bool,
     pending_approvals: bool,
+    needs_action: bool,
     admin: bool,
 }
 
@@ -1156,24 +1288,39 @@ fn parse_list_args(args: &[String]) -> Result<ParsedListArgs, String> {
     let mut route: Option<String> = None;
     let mut since_raw: Option<String> = None;
     let mut limit_raw: Option<String> = None;
+    let mut cursor: Option<String> = None;
     let mut unresolved = false;
     let mut pending_approvals = false;
+    let mut needs_action = false;
     let mut admin = false;
     let mut i = 0;
     while i < args.len() {
         if take_bool_flag(args, &mut i, "--unresolved", &mut unresolved)?
             || take_bool_flag(args, &mut i, "--pending-approvals", &mut pending_approvals)?
+            || take_bool_flag(args, &mut i, "--needs-action", &mut needs_action)?
             || take_bool_flag(args, &mut i, "--admin", &mut admin)?
             || take_flag_value(args, &mut i, "--route", &mut route)?
             || take_flag_value(args, &mut i, "--since", &mut since_raw)?
             || take_flag_value(args, &mut i, "--limit", &mut limit_raw)?
+            || take_flag_value(args, &mut i, "--cursor", &mut cursor)?
         {
             continue;
         }
-        return Err(format!("unexpected argument '{}' for 'list'", args[i]));
+        if args[i].starts_with('-') {
+            let label = sanitize_option_label(&args[i]);
+            return Err(format!("unknown option '{label}' for 'list'"));
+        }
+        return Err("unexpected positional argument for 'list'".into());
     }
-    if unresolved && pending_approvals {
-        return Err("--unresolved and --pending-approvals cannot be combined".into());
+    let scope_count =
+        usize::from(unresolved) + usize::from(pending_approvals) + usize::from(needs_action);
+    if scope_count > 1 {
+        return Err(
+            "--unresolved, --pending-approvals, and --needs-action are mutually exclusive".into(),
+        );
+    }
+    if needs_action && !admin {
+        return Err("--needs-action requires --admin".into());
     }
 
     let since_unix = match since_raw {
@@ -1198,8 +1345,10 @@ fn parse_list_args(args: &[String]) -> Result<ParsedListArgs, String> {
         route,
         since_unix,
         limit,
+        cursor,
         unresolved,
         pending_approvals,
+        needs_action,
         admin,
     })
 }
@@ -1216,6 +1365,7 @@ fn cmd_list(root: &Path, args: &[String]) -> u8 {
                 route: parsed.route,
                 since_unix: parsed.since_unix,
                 limit: parsed.limit,
+                cursor: parsed.cursor,
                 scope: AdminListScope::PendingApprovals,
             },
             IpcCallKind::ReadOnly,
@@ -1223,7 +1373,9 @@ fn cmd_list(root: &Path, args: &[String]) -> u8 {
         );
     }
     if parsed.admin {
-        let scope = if parsed.unresolved {
+        let scope = if parsed.needs_action {
+            AdminListScope::NeedsAction
+        } else if parsed.unresolved {
             AdminListScope::UnresolvedWorks
         } else {
             AdminListScope::Works
@@ -1234,6 +1386,7 @@ fn cmd_list(root: &Path, args: &[String]) -> u8 {
                 route: parsed.route,
                 since_unix: parsed.since_unix,
                 limit: parsed.limit,
+                cursor: parsed.cursor,
                 scope,
             },
             IpcCallKind::ReadOnly,
@@ -1251,6 +1404,7 @@ fn cmd_list(root: &Path, args: &[String]) -> u8 {
                 route: parsed.route,
                 since_unix: parsed.since_unix,
                 limit: parsed.limit,
+                cursor: parsed.cursor,
                 scope,
             },
             IpcCallKind::ReadOnly,
@@ -1285,12 +1439,13 @@ fn parse_approve_args(args: &[String]) -> Result<ParsedApproveArgs, String> {
         }
         let a = args[i].as_str();
         if !after_double_dash && a.starts_with('-') {
-            return Err(format!("unknown option '{a}'; run `spent approve --help`"));
+            let label = sanitize_option_label(a);
+            return Err(format!(
+                "unknown option '{label}'; run `spent approve --help`"
+            ));
         }
         if approval_ref.is_some() {
-            return Err(format!(
-                "unexpected positional argument '{a}' for 'approve'"
-            ));
+            return Err("unexpected positional argument for 'approve'".into());
         }
         approval_ref = Some(a.to_owned());
         i += 1;
@@ -1316,237 +1471,19 @@ fn cmd_approve(root: &Path, args: &[String]) -> u8 {
         Ok(p) => p,
         Err(e) => return emit_local_error("invalid_arguments", e),
     };
-    let canonical = match canonicalize_root_and_check_sockets(root) {
-        Ok(c) => c,
-        Err(e) => return emit_local_error("invalid_root", e.to_string()),
-    };
-    let submit_res = send_ipc_request(
-        &canonical.admin_socket,
-        &AdminRequest::Approve {
-            approval_ref: parsed.approval_ref.clone(),
+    let timeout_secs = parsed.wait_secs.saturating_add(DEFAULT_IPC_TIMEOUT_SECS);
+    let recovery = json!({ "approval_ref": parsed.approval_ref });
+    cmd_admin_request_with_recovery(
+        root,
+        AdminRequest::Approve {
+            approval_ref: parsed.approval_ref,
             confirm: true,
+            wait_secs: parsed.wait_secs,
         },
-        MAX_PROTOCOL_FRAME_BYTES,
-        Duration::from_secs(DEFAULT_IPC_TIMEOUT_SECS),
         IpcCallKind::WriteSubmission,
-    );
-    let initial = match submit_res {
-        Ok(resp) => resp,
-        Err(ClientCallError::DaemonUnavailable(msg)) => {
-            let mut resp = IpcResponse::pending(
-                "daemon_unavailable",
-                2,
-                "Daemon unavailable before admission; approval was not consumed.",
-                None,
-            );
-            resp.error = Some(msg);
-            return emit_json(&resp);
-        }
-        Err(ClientCallError::PreSubmission(msg)) => return emit_local_error("ipc_error", msg),
-        Err(ClientCallError::ProtocolError(msg)) => {
-            return emit_json(&IpcResponse::refused("protocol_mismatch", msg, None));
-        }
-        Err(ClientCallError::AdminReplyLost(msg))
-        | Err(ClientCallError::PostSubmissionUncertain(msg)) => {
-            let mut resp = IpcResponse::uncertain(
-                "uncertain_after_submission",
-                msg,
-                Some(json!({ "approval_ref": parsed.approval_ref })),
-            );
-            resp.next = NextAction::Inspect;
-            return emit_json(&resp);
-        }
-    };
-
-    if initial.exit_code != 2 || initial.status != "in_flight" || parsed.wait_secs == 0 {
-        return emit_json(&initial);
-    }
-
-    let Some(ref data) = initial.data else {
-        return emit_json(&initial);
-    };
-    let Some(work_key) = data.get("work_key").and_then(Value::as_str) else {
-        return emit_json(&initial);
-    };
-    let Some(attempt_ref) = data.get("attempt_ref").and_then(Value::as_str) else {
-        return emit_json(&initial);
-    };
-    let revision = data.get("revision").and_then(Value::as_u64).unwrap_or(0);
-
-    let deadline = Instant::now() + Duration::from_secs(parsed.wait_secs);
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return emit_json(&initial);
-        }
-        let poll_timeout = deadline
-            .saturating_duration_since(now)
-            .min(Duration::from_secs(DEFAULT_IPC_TIMEOUT_SECS))
-            .max(Duration::from_secs(1));
-        let poll = send_ipc_request(
-            &canonical.admin_socket,
-            &AdminRequest::InspectApproval {
-                approval_ref: parsed.approval_ref.clone(),
-            },
-            MAX_PROTOCOL_FRAME_BYTES,
-            poll_timeout,
-            IpcCallKind::ReadOnly,
-        );
-        let poll_resp = match poll {
-            Ok(r) if r.exit_code == 0 => r,
-            Ok(r) => {
-                let mut resp = IpcResponse::uncertain(
-                    "admin_reply_lost",
-                    r.error.unwrap_or_else(|| {
-                        format!(
-                            "unexpected inspect reply '{}' while waiting for approved attempt settlement",
-                            r.status
-                        )
-                    }),
-                    Some(json!({
-                        "approval_ref": parsed.approval_ref,
-                        "work_key": work_key,
-                        "attempt_ref": attempt_ref,
-                        "revision": revision,
-                    })),
-                );
-                resp.next = NextAction::Inspect;
-                resp.directive = Some(
-                    "Approved write was admitted, but status polling failed. Inspect the approval or work; do not resubmit."
-                        .into(),
-                );
-                return emit_json(&resp);
-            }
-            Err(e) => {
-                let mut resp = IpcResponse::uncertain(
-                    "admin_reply_lost",
-                    client_call_error_message(&e),
-                    Some(json!({
-                        "approval_ref": parsed.approval_ref,
-                        "work_key": work_key,
-                        "attempt_ref": attempt_ref,
-                        "revision": revision,
-                    })),
-                );
-                resp.next = NextAction::Inspect;
-                resp.directive = Some(
-                    "Approved write was admitted, but status polling lost contact with the daemon. Inspect the approval or work; do not resubmit."
-                        .into(),
-                );
-                return emit_json(&resp);
-            }
-        };
-
-        if let Some(att) = poll_resp.data.as_ref().and_then(|d| d.get("attempt"))
-            && att.get("attempt_ref").and_then(Value::as_str) == Some(attempt_ref)
-            && let Some(state) = att.get("state").and_then(Value::as_str)
-            && state != "admitted"
-        {
-            let disp = att
-                .get("disposition")
-                .and_then(Value::as_str)
-                .unwrap_or(state);
-            let receipt = att.get("receipt").cloned().unwrap_or(Value::Null);
-            let receipt_omitted = att
-                .get("receipt_omitted")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let acceptance_id = att.get("acceptance_id").cloned().unwrap_or(Value::Null);
-            let settled = match state {
-                "accepted" | "dispatched_unverified" => {
-                    let mut out = json!({
-                        "approval_ref": parsed.approval_ref,
-                        "work_key": work_key,
-                        "attempt_ref": attempt_ref,
-                        "revision": revision,
-                        "disposition": state,
-                        "acceptance_id": acceptance_id,
-                    });
-                    if receipt_omitted {
-                        out["receipt_omitted"] = Value::Bool(true);
-                        out["omission_reason"] = json!("ipc_reply_limit");
-                    } else {
-                        out["receipt"] = receipt;
-                    }
-                    IpcResponse::ok(state, out)
-                }
-                "aborted_local" => match disp {
-                    "local_abort_limit" => IpcResponse::refused(
-                        "local_abort_limit",
-                        format!("attempt {attempt_ref} aborted locally and hit local_abort_limit"),
-                        Some(json!({
-                            "approval_ref": parsed.approval_ref,
-                            "work_key": work_key,
-                            "attempt_ref": attempt_ref,
-                            "revision": revision,
-                            "disposition": "local_abort_limit",
-                        })),
-                    ),
-                    "blocked_capacity" => IpcResponse::refused(
-                        "blocked_capacity",
-                        format!("attempt {attempt_ref} aborted locally and hit blocked_capacity"),
-                        Some(json!({
-                            "approval_ref": parsed.approval_ref,
-                            "work_key": work_key,
-                            "attempt_ref": attempt_ref,
-                            "revision": revision,
-                            "disposition": "blocked_capacity",
-                        })),
-                    ),
-                    _ => IpcResponse::deferred(
-                        "aborted_local",
-                        NextAction::Inspect,
-                        None,
-                        format!(
-                            "Approved attempt aborted locally before dispatch; caller must resubmit reusing work_key '{work_key}' (which requires a new approval)."
-                        ),
-                        Some(json!({
-                            "approval_ref": parsed.approval_ref,
-                            "work_key": work_key,
-                            "attempt_ref": attempt_ref,
-                            "revision": revision,
-                            "disposition": "aborted_local",
-                        })),
-                    ),
-                },
-                "not_executed" => IpcResponse::refused(
-                    "not_executed",
-                    format!("attempt {attempt_ref} confirmed not_executed"),
-                    Some(json!({
-                        "approval_ref": parsed.approval_ref,
-                        "work_key": work_key,
-                        "attempt_ref": attempt_ref,
-                        "revision": revision,
-                        "disposition": "replacement_required",
-                    })),
-                ),
-                other => {
-                    let mut resp = IpcResponse::uncertain(
-                        other,
-                        format!("attempt {attempt_ref} settled as {other}"),
-                        Some(json!({
-                            "approval_ref": parsed.approval_ref,
-                            "work_key": work_key,
-                            "attempt_ref": attempt_ref,
-                            "revision": revision,
-                            "disposition": other,
-                        })),
-                    );
-                    if other == "unknown" {
-                        resp.next = NextAction::Inspect;
-                    }
-                    resp
-                }
-            };
-            return emit_json(&settled);
-        }
-
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return emit_json(&initial);
-        }
-        thread::sleep(rem.min(Duration::from_millis(50)));
-    }
+        timeout_secs,
+        Some(recovery),
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1571,10 +1508,11 @@ fn parse_deny_args(args: &[String]) -> Result<ParsedDenyArgs, String> {
         }
         let a = args[i].as_str();
         if !after_double_dash && a.starts_with('-') {
-            return Err(format!("unknown option '{a}'; run `spent deny --help`"));
+            let label = sanitize_option_label(a);
+            return Err(format!("unknown option '{label}'; run `spent deny --help`"));
         }
         if approval_ref.is_some() {
-            return Err(format!("unexpected positional argument '{a}' for 'deny'"));
+            return Err("unexpected extra positional argument for 'deny'".into());
         }
         approval_ref = Some(a.to_owned());
         i += 1;
@@ -1620,12 +1558,17 @@ fn cmd_deny(root: &Path, args: &[String]) -> u8 {
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedResolveMode {
     Lookup,
-    Accepted {
+    Executed {
         reason: String,
-        acceptance_id: Option<String>,
+        execution_id: Option<String>,
         confirm: bool,
     },
     NotExecuted {
+        reason: String,
+        close: bool,
+        confirm: bool,
+    },
+    Close {
         reason: String,
         confirm: bool,
     },
@@ -1637,16 +1580,29 @@ enum ParsedResolveMode {
     },
 }
 
+fn validate_cli_reason(reason: &str) -> Result<(), String> {
+    if reason.trim().is_empty()
+        || reason.len() > MAX_APPROVAL_REASON_BYTES
+        || reason.bytes().any(|b| b <= 0x1F || b == 0x7F)
+    {
+        return Err(format!(
+            "--reason must be 1..={MAX_APPROVAL_REASON_BYTES} non-blank UTF-8 bytes without ASCII control characters"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_resolve_args(args: &[String]) -> Result<(String, ParsedResolveMode), String> {
     let mut attempt_ref: Option<String> = None;
     let mut lookup = false;
-    let mut accepted = false;
+    let mut executed = false;
     let mut not_executed = false;
+    let mut close = false;
     let mut replace = false;
     let mut confirm = false;
     let mut use_stdin = false;
     let mut reason: Option<String> = None;
-    let mut acceptance_id: Option<String> = None;
+    let mut execution_id: Option<String> = None;
     let mut json_arg: Option<String> = None;
     let mut wait_raw: Option<String> = None;
 
@@ -1660,13 +1616,14 @@ fn parse_resolve_args(args: &[String]) -> Result<(String, ParsedResolveMode), St
         }
         if !after_double_dash
             && (take_bool_flag(args, &mut i, "--lookup", &mut lookup)?
-                || take_bool_flag(args, &mut i, "--accepted", &mut accepted)?
+                || take_bool_flag(args, &mut i, "--executed", &mut executed)?
                 || take_bool_flag(args, &mut i, "--not-executed", &mut not_executed)?
+                || take_bool_flag(args, &mut i, "--close", &mut close)?
                 || take_bool_flag(args, &mut i, "--replace", &mut replace)?
                 || take_bool_flag(args, &mut i, "--confirm", &mut confirm)?
                 || take_bool_flag(args, &mut i, "--stdin", &mut use_stdin)?
                 || take_flag_value(args, &mut i, "--reason", &mut reason)?
-                || take_flag_value(args, &mut i, "--acceptance-id", &mut acceptance_id)?
+                || take_flag_value(args, &mut i, "--execution-id", &mut execution_id)?
                 || take_flag_value(args, &mut i, "--json", &mut json_arg)?
                 || take_flag_value(args, &mut i, "--wait", &mut wait_raw)?)
         {
@@ -1674,12 +1631,13 @@ fn parse_resolve_args(args: &[String]) -> Result<(String, ParsedResolveMode), St
         }
         let a = args[i].as_str();
         if !after_double_dash && a.starts_with('-') {
-            return Err(format!("unknown option '{a}'; run `spent resolve --help`"));
+            let label = sanitize_option_label(a);
+            return Err(format!(
+                "unknown option '{label}'; run `spent resolve --help`"
+            ));
         }
         if attempt_ref.is_some() {
-            return Err(format!(
-                "unexpected positional argument '{a}' for 'resolve'"
-            ));
+            return Err("unexpected positional argument for 'resolve'".into());
         }
         attempt_ref = Some(a.to_owned());
         i += 1;
@@ -1687,25 +1645,35 @@ fn parse_resolve_args(args: &[String]) -> Result<(String, ParsedResolveMode), St
 
     let Some(attempt_ref) = attempt_ref else {
         return Err(
-            "missing <attempt_ref>; usage: spent resolve <attempt_ref> (--lookup | --accepted | --not-executed | --replace) [options]"
+            "missing <attempt_ref>; usage: spent resolve <attempt_ref> (--lookup | --executed | --not-executed [--close] | --close | --replace) [options]"
                 .into(),
         );
     };
-    let mode_count = usize::from(lookup)
-        + usize::from(accepted)
+    let primary_count = usize::from(lookup)
+        + usize::from(executed)
         + usize::from(not_executed)
         + usize::from(replace);
-    if mode_count != 1 {
+    if primary_count > 1 {
         return Err(
-            "specify exactly one of --lookup, --accepted, --not-executed, or --replace".into(),
+            "specify exactly one of --lookup, --executed, --not-executed [--close], --close, or --replace"
+                .into(),
         );
+    }
+    if primary_count == 0 && !close {
+        return Err(
+            "specify exactly one of --lookup, --executed, --not-executed [--close], --close, or --replace"
+                .into(),
+        );
+    }
+    if close && (lookup || executed || replace) {
+        return Err("--close cannot accompany --lookup, --executed, or --replace".into());
     }
 
     if lookup {
         if confirm
             || use_stdin
             || reason.is_some()
-            || acceptance_id.is_some()
+            || execution_id.is_some()
             || json_arg.is_some()
             || wait_raw.is_some()
         {
@@ -1714,35 +1682,37 @@ fn parse_resolve_args(args: &[String]) -> Result<(String, ParsedResolveMode), St
         return Ok((attempt_ref, ParsedResolveMode::Lookup));
     }
 
-    if accepted {
+    if executed {
         if use_stdin || json_arg.is_some() || wait_raw.is_some() {
-            return Err("--accepted does not accept --json, --stdin, or --wait".into());
+            return Err("--executed does not accept --json, --stdin, or --wait".into());
         }
         let Some(reason) = reason else {
-            return Err("--accepted requires --reason \"...\" and --confirm".into());
+            return Err("--executed requires --reason \"...\" and --confirm".into());
         };
+        validate_cli_reason(&reason)?;
         if !confirm {
-            return Err("--accepted requires --confirm".into());
+            return Err("--executed requires --confirm".into());
         }
         return Ok((
             attempt_ref,
-            ParsedResolveMode::Accepted {
+            ParsedResolveMode::Executed {
                 reason,
-                acceptance_id,
+                execution_id,
                 confirm,
             },
         ));
     }
 
     if not_executed {
-        if use_stdin || acceptance_id.is_some() || json_arg.is_some() || wait_raw.is_some() {
+        if use_stdin || execution_id.is_some() || json_arg.is_some() || wait_raw.is_some() {
             return Err(
-                "--not-executed does not accept --acceptance-id, --json, --stdin, or --wait".into(),
+                "--not-executed does not accept --execution-id, --json, --stdin, or --wait".into(),
             );
         }
         let Some(reason) = reason else {
             return Err("--not-executed requires --reason \"...\" and --confirm".into());
         };
+        validate_cli_reason(&reason)?;
         if !confirm {
             return Err(
                 "--not-executed requires --confirm to attest independently verified non-execution"
@@ -1751,12 +1721,32 @@ fn parse_resolve_args(args: &[String]) -> Result<(String, ParsedResolveMode), St
         }
         return Ok((
             attempt_ref,
-            ParsedResolveMode::NotExecuted { reason, confirm },
+            ParsedResolveMode::NotExecuted {
+                reason,
+                close,
+                confirm,
+            },
         ));
     }
 
-    if reason.is_some() || acceptance_id.is_some() {
-        return Err("--replace does not accept --reason or --acceptance-id".into());
+    if close {
+        if use_stdin || execution_id.is_some() || json_arg.is_some() || wait_raw.is_some() {
+            return Err(
+                "--close does not accept --execution-id, --json, --stdin, or --wait".into(),
+            );
+        }
+        let Some(reason) = reason else {
+            return Err("--close requires --reason \"...\" and --confirm".into());
+        };
+        validate_cli_reason(&reason)?;
+        if !confirm {
+            return Err("--close requires --confirm".into());
+        }
+        return Ok((attempt_ref, ParsedResolveMode::Close { reason, confirm }));
+    }
+
+    if reason.is_some() || execution_id.is_some() {
+        return Err("--replace does not accept --reason or --execution-id".into());
     }
     if !confirm {
         return Err("--replace requires --confirm".into());
@@ -1788,24 +1778,39 @@ fn cmd_resolve(root: &Path, args: &[String]) -> u8 {
             IpcCallKind::AdminStateChange,
             DEFAULT_IPC_TIMEOUT_SECS,
         ),
-        ParsedResolveMode::Accepted {
+        ParsedResolveMode::Executed {
             reason,
-            acceptance_id,
+            execution_id,
             confirm,
         } => cmd_admin_request(
             root,
-            AdminRequest::ResolveAccepted {
+            AdminRequest::ResolveExecuted {
                 attempt_ref,
                 reason,
-                acceptance_id,
+                execution_id,
                 confirm,
             },
             IpcCallKind::AdminStateChange,
             DEFAULT_IPC_TIMEOUT_SECS,
         ),
-        ParsedResolveMode::NotExecuted { reason, confirm } => cmd_admin_request(
+        ParsedResolveMode::NotExecuted {
+            reason,
+            close,
+            confirm,
+        } => cmd_admin_request(
             root,
             AdminRequest::ResolveNotExecuted {
+                attempt_ref,
+                reason,
+                close,
+                confirm,
+            },
+            IpcCallKind::AdminStateChange,
+            DEFAULT_IPC_TIMEOUT_SECS,
+        ),
+        ParsedResolveMode::Close { reason, confirm } => cmd_admin_request(
+            root,
+            AdminRequest::ResolveClose {
                 attempt_ref,
                 reason,
                 confirm,
@@ -1829,7 +1834,8 @@ fn cmd_resolve(root: &Path, args: &[String]) -> u8 {
             } else {
                 unreachable!()
             };
-            cmd_admin_request(
+            let recovery_ref = attempt_ref.clone();
+            cmd_admin_request_with_recovery(
                 root,
                 AdminRequest::ResolveReplace {
                     attempt_ref,
@@ -1839,6 +1845,7 @@ fn cmd_resolve(root: &Path, args: &[String]) -> u8 {
                 },
                 IpcCallKind::WriteSubmission,
                 wait_secs.saturating_add(DEFAULT_IPC_TIMEOUT_SECS),
+                Some(json!({ "attempt_ref": recovery_ref })),
             )
         }
     }
@@ -1850,15 +1857,26 @@ fn cmd_agent_simple(
     call_kind: IpcCallKind,
     timeout_secs: u64,
 ) -> u8 {
+    cmd_agent_simple_with_recovery(root, req, call_kind, timeout_secs, None)
+}
+
+fn cmd_agent_simple_with_recovery(
+    root: &Path,
+    req: AgentRequest,
+    call_kind: IpcCallKind,
+    timeout_secs: u64,
+    recovery_data: Option<Value>,
+) -> u8 {
     let canonical = match canonicalize_root_and_check_sockets(root) {
         Ok(c) => c,
-        Err(e) => return emit_local_error("invalid_root", e.to_string()),
+        Err(e) => return emit_root_error(e),
     };
     dispatch_ipc(
         &canonical.agent_socket,
         &req,
         call_kind,
         Duration::from_secs(timeout_secs),
+        recovery_data,
     )
 }
 
@@ -1868,15 +1886,26 @@ fn cmd_admin_request(
     call_kind: IpcCallKind,
     timeout_secs: u64,
 ) -> u8 {
+    cmd_admin_request_with_recovery(root, req, call_kind, timeout_secs, None)
+}
+
+fn cmd_admin_request_with_recovery(
+    root: &Path,
+    req: AdminRequest,
+    call_kind: IpcCallKind,
+    timeout_secs: u64,
+    recovery_data: Option<Value>,
+) -> u8 {
     let canonical = match canonicalize_root_and_check_sockets(root) {
         Ok(c) => c,
-        Err(e) => return emit_local_error("invalid_root", e.to_string()),
+        Err(e) => return emit_root_error(e),
     };
     dispatch_ipc(
         &canonical.admin_socket,
         &req,
         call_kind,
         Duration::from_secs(timeout_secs),
+        recovery_data,
     )
 }
 
@@ -1885,6 +1914,7 @@ fn dispatch_ipc<Req: serde::Serialize>(
     req: &Req,
     call_kind: IpcCallKind,
     read_timeout: Duration,
+    recovery_data: Option<Value>,
 ) -> u8 {
     match send_ipc_request(
         socket_path,
@@ -1895,42 +1925,36 @@ fn dispatch_ipc<Req: serde::Serialize>(
     ) {
         Ok(resp) => emit_json(&resp),
         Err(ClientCallError::DaemonUnavailable(msg)) => {
-            let mut resp = IpcResponse::pending(
-                "daemon_unavailable",
-                2,
-                match call_kind {
-                    IpcCallKind::ReadOnly => {
-                        "Read-only request unavailable; check the target root and daemon, then retry."
-                    }
-                    IpcCallKind::AdminStateChange => {
-                        "Daemon unavailable before submission; no operator command was sent."
-                    }
-                    IpcCallKind::WriteSubmission => {
-                        "Daemon unavailable before admission; nothing sent. Reuse the same work_key."
-                    }
-                },
-                None,
-            );
-            resp.error = Some(msg);
-            emit_json(&resp)
+            let detail = match call_kind {
+                IpcCallKind::ReadOnly => format!("{msg}; check target root and daemon, then retry"),
+                IpcCallKind::AdminStateChange => {
+                    format!("{msg}; no operator command was sent")
+                }
+                IpcCallKind::WriteSubmission => {
+                    format!("{msg}; nothing sent, reuse the same work_key")
+                }
+            };
+            emit_json(&IpcResponse::pending("daemon_unavailable", 2, detail, None))
         }
-        Err(ClientCallError::PreSubmission(msg)) => emit_local_error("ipc_error", msg),
+        Err(ClientCallError::PermissionDenied(msg)) => {
+            emit_json(&IpcResponse::refused("permission_denied", msg, None))
+        }
+        Err(ClientCallError::InvalidAuthorityPath(msg)) => {
+            emit_json(&IpcResponse::refused("invalid_authority_path", msg, None))
+        }
+        Err(ClientCallError::PreSubmission(msg)) => emit_local_error("invalid_input", msg),
         Err(ClientCallError::ProtocolError(msg)) => {
             emit_json(&IpcResponse::refused("protocol_mismatch", msg, None))
         }
-        Err(ClientCallError::AdminReplyLost(msg)) => {
-            let mut resp = IpcResponse::uncertain("admin_reply_lost", msg, None);
-            resp.next = NextAction::Inspect;
-            resp.directive = Some(
-                "Daemon connection lost after submitting operator command; check health or inspect before repeating."
-                    .into(),
-            );
-            emit_json(&resp)
-        }
+        Err(ClientCallError::AdminReplyLost(msg)) => emit_json(&IpcResponse::uncertain(
+            "admin_reply_lost",
+            format!("{msg}; check health or inspect before repeating"),
+            recovery_data,
+        )),
         Err(ClientCallError::PostSubmissionUncertain(msg)) => emit_json(&IpcResponse::uncertain(
             "uncertain_after_submission",
             msg,
-            None,
+            recovery_data,
         )),
     }
 }
@@ -1951,27 +1975,36 @@ Options:\n\
   --wait SECS       Seconds to wait for settlement (0..=120, default 30;\n\
                     0 returns immediately after admission as in_flight)\n",
         ),
+        "withdraw" => Some(
+            "Usage: spent [--root DIR] withdraw <work_key> --approval-ref <approval_ref>\n\n\
+Permanently withdraw a never-admitted pending approval via agent.sock.\n\
+Creates an immutable tombstone preventing future dispatch under the same work_key.\n\
+Options:\n\
+  --approval-ref REF    Exact pending approval_ref to withdraw (mandatory)\n",
+        ),
         "inspect" => Some(
             "Usage:\n\
-  spent [--root DIR] inspect [--admin] [--] <work_key>\n\
+  spent [--root DIR] inspect [--admin] [--cursor CURSOR] [--] <work_key>\n\
   spent [--root DIR] inspect [--admin] --approval-ref <approval_ref>\n\n\
 Inspect work disposition, attempts, and active approval state, or review an approval record.\n\
 Options:\n\
   --admin               Query via admin.sock with evidence log and lookup_remaining budget\n\
-                        (subject to IPC reply size bounds)\n\
+  --cursor CURSOR       Continue paginated evidence log on admin inspect (--admin required)\n\
   --approval-ref REF    Inspect a frozen approval record via admin.sock (--admin optional)\n",
         ),
         "list" => Some(
-            "Usage: spent [--root DIR] list [--admin] [--unresolved | --pending-approvals] [--route NAME] [--since UNIX] [--limit N]\n\n\
+            "Usage: spent [--root DIR] list [--admin] [--unresolved | --pending-approvals | --needs-action] [--route NAME] [--since UNIX] [--limit N] [--cursor CURSOR]\n\n\
 List works newest first (caller-scoped for agents; authority-wide for authorized admins),\n\
-or list pending approvals via admin.sock.\n\
+or list pending approvals or unified operator action items via admin.sock.\n\
 Options:\n\
   --admin               Query via admin.sock\n\
-  --unresolved          Only list works in unknown or disputed state\n\
+  --unresolved          Only list works in outcome_unknown or disputed state\n\
   --pending-approvals   List unexpired pending approvals via admin.sock (--admin optional)\n\
+  --needs-action        List all actionable works and standalone pending approvals (--admin required)\n\
   --route NAME          Filter by route name\n\
   --since UNIX          Filter by timestamp (updated_at_unix for works; created_at_unix for approvals)\n\
-  --limit N             Number of items to return (1..=200, default 50)\n",
+  --limit N             Number of items per page (1..=200, default 50)\n\
+  --cursor CURSOR       Opaque keyset pagination cursor from previous response\n",
         ),
         "approve" => Some(
             "Usage: spent [--root DIR] approve <approval_ref> --confirm [--wait SECS]\n\n\
@@ -1979,12 +2012,12 @@ Approve a pending request via admin.sock and dispatch the verified frozen reques
 Requires two-UID custody and peer UID equal to target.operator_uid (distinct from the caller).\n\
 Options:\n\
   --confirm             Explicitly confirm admission and dispatch of the frozen request\n\
-  --wait SECS           Seconds to poll for settlement (0..=120, default 30;\n\
+  --wait SECS           Seconds to wait for settlement (0..=120, default 30;\n\
                         0 returns immediately after admission as in_flight)\n",
         ),
         "deny" => Some(
             "Usage: spent [--root DIR] deny <approval_ref> --reason TEXT\n\n\
-Deny a pending request via admin.sock without dispatching or consuming allowance.\n\
+Permanently deny a pending request via admin.sock without dispatching or consuming allowance.\n\
 Requires two-UID custody and peer UID equal to target.operator_uid (distinct from the caller).\n\
 Options:\n\
   --reason TEXT         Non-blank denial reason (1..=512 UTF-8 bytes, no control characters;\n\
@@ -2017,8 +2050,8 @@ Emits concise lifecycle events on stderr; SIGTERM and SIGINT drain admitted work
         ),
         "health" => Some(
             "Usage: spent [--root DIR] health\n\n\
-Query live authority continuity and health (ok | waiting | needs_operator) via admin.sock.\n\
-Normal health replies exit 0; inspect `status` and `directive` for health state.\n",
+Query live authority continuity, action counts, capacity, and health (ok | waiting | needs_operator) via admin.sock.\n\
+Normal health replies exit 0; inspect `data.health` and `next`.\n",
         ),
         "pause" => Some(
             "Usage: spent [--root DIR] pause [--reason TEXT]\n\nDurably pause mutation admission via admin.sock.\n",
@@ -2028,14 +2061,16 @@ Normal health replies exit 0; inspect `status` and `directive` for health state.
         ),
         "resolve" => Some(
             "Usage: spent [--root DIR] resolve <attempt_ref> MODE [options]\n\n\
-Reconcile an unresolved attempt via admin.sock.\n\
+Reconcile an attempt via admin.sock.\n\
 Modes (specify exactly one):\n\
   --lookup\n\
-      Attempt bounded positive-only upstream verification.\n\
-  --accepted --reason TEXT [--acceptance-id ID] --confirm\n\
+      Attempt bounded positive-only upstream verification (HTTP 200 only).\n\
+  --executed --reason TEXT [--execution-id ID] --confirm\n\
       Attest that upstream execution occurred.\n\
-  --not-executed --reason TEXT --confirm\n\
-      Attest independently established non-execution.\n\
+  --not-executed [--close] --reason TEXT --confirm\n\
+      Attest independently established non-execution, optionally sealing the work closed.\n\
+  --close --reason TEXT --confirm\n\
+      Permanently seal a confirmed not_executed or exclusively aborted_local work closed.\n\
   --replace (--json JSON | --stdin) --confirm [--wait SECS]\n\
       Authorize and dispatch a new revision after confirmed non-execution.\n\n\
 An HTTP error or inconclusive lookup does not establish non-execution.\n\
@@ -2059,24 +2094,25 @@ ROOT:\n\
 AGENT COMMANDS (via agent.sock):\n\
   capabilities                          List configured routes, limits, and exit codes\n\
   call <route> [--work-key K] [--json J | --stdin] [--wait 0..=120]\n\
-  inspect <work_key> [--admin]          Inspect work disposition, attempts, and active approval\n\
-  list [--admin] [--unresolved] [--route R] [--since UNIX] [--limit 1..=200]\n\n\
+  withdraw <work_key> --approval-ref R  Permanently withdraw a never-admitted pending approval\n\
+  inspect <work_key> [--admin] [--cursor C]  Inspect work disposition, attempts, and approval\n\
+  list [--admin] [--unresolved | --needs-action] [--route R] [--since UNIX] [--limit 1..=200] [--cursor C]\n\n\
 OPERATOR COMMANDS:\n\
   init                                  Initialize unbound target authority\n\
   check                                 Offline preflight for config, socket bounds, and custody\n\
   preview <route> [--work-key K] [--json J | --stdin]  Offline dry-run of resolved request and checks\n\
   run                                   Run foreground target daemon (SIGTERM/SIGINT drain)\n\
-  health                                Report ok | waiting | needs_operator (inspect status)\n\
+  health                                Report ok | waiting | needs_operator and action counts\n\
   pause [--reason R]                    Durably pause mutation admission\n\
   resume                                Verify binding and resume admission\n\
-  list --pending-approvals [--route R] [--since UNIX] [--limit 1..=200]\n\
+  list --pending-approvals [--route R] [--since UNIX] [--limit 1..=200] [--cursor C]\n\
   inspect --approval-ref <ref>          Review a frozen approval record via admin.sock\n\
   approve <approval_ref> --confirm [--wait 0..=120]  Approve and dispatch a pending request\n\
-  deny <approval_ref> --reason TEXT     Deny a pending request without consuming allowance\n\
-  resolve <attempt_ref> --lookup | --accepted | --not-executed | --replace\n\
+  deny <approval_ref> --reason TEXT     Permanently deny a pending request without consuming allowance\n\
+  resolve <attempt_ref> --lookup | --executed | --not-executed [--close] | --close | --replace\n\
   service --systemd | --systemd-user | --launchd  Print native service template (does not install)\n\n\
 OUTPUT:\n\
-  Operational commands emit one compact JSON object on stdout.\n\
+  Operational commands emit one compact JSON object (contract_version: 1) on stdout.\n\
   Follow \"next\" for caller action.\n\n\
 EXIT:\n\
   0 completed    1 local error    2 pending/deferred\n\
@@ -2167,6 +2203,7 @@ mod tests {
             ParsedInspectTarget::WorkKey {
                 work_key: "-ticket".into(),
                 admin: false,
+                cursor: None,
             }
         );
         assert_eq!(
@@ -2174,8 +2211,19 @@ mod tests {
             ParsedInspectTarget::WorkKey {
                 work_key: "-ticket".into(),
                 admin: true,
+                cursor: None,
             }
         );
+        assert_eq!(
+            parse_inspect_args(&s(&["--admin", "--cursor", "cur_1", "--", "order-1"])).unwrap(),
+            ParsedInspectTarget::WorkKey {
+                work_key: "order-1".into(),
+                admin: true,
+                cursor: Some("cur_1".into()),
+            }
+        );
+        assert!(parse_inspect_args(&s(&["--cursor", "cur_1", "order-1"])).is_err());
+        assert!(parse_inspect_args(&s(&["--admin", "--verbose", "order-1"])).is_err());
         assert_eq!(
             parse_inspect_args(&s(&["--approval-ref", "apr-1"])).unwrap(),
             ParsedInspectTarget::ApprovalRef {
@@ -2240,6 +2288,7 @@ mod tests {
             ParsedInspectTarget::WorkKey {
                 work_key: "-h".into(),
                 admin: false,
+                cursor: None,
             }
         );
         assert!(parse_call_args(&s(&["create", "--work-key", "-h"])).is_err());
@@ -2257,6 +2306,98 @@ mod tests {
             parse_resolve_args(&s(&["att-1", "--not-executed", "--reason", "x"])).unwrap_err();
         assert!(bad_ne.contains("--confirm") && bad_ne.contains("independently verified"));
 
+        assert_eq!(
+            parse_withdraw_args(&s(&["order-1", "--approval-ref", "apr-1"])).unwrap(),
+            ParsedWithdrawArgs {
+                work_key: "order-1".into(),
+                approval_ref: "apr-1".into(),
+            }
+        );
+        assert!(parse_withdraw_args(&s(&["order-1"])).is_err());
+
+        assert_eq!(
+            parse_resolve_args(&s(&[
+                "att-1",
+                "--executed",
+                "--execution-id",
+                "ext-1",
+                "--reason",
+                "verified",
+                "--confirm",
+            ]))
+            .unwrap()
+            .1,
+            ParsedResolveMode::Executed {
+                reason: "verified".into(),
+                execution_id: Some("ext-1".into()),
+                confirm: true,
+            }
+        );
+        assert_eq!(
+            parse_resolve_args(&s(&[
+                "att-1",
+                "--not-executed",
+                "--close",
+                "--reason",
+                "absent",
+                "--confirm",
+            ]))
+            .unwrap()
+            .1,
+            ParsedResolveMode::NotExecuted {
+                reason: "absent".into(),
+                close: true,
+                confirm: true,
+            }
+        );
+        assert_eq!(
+            parse_resolve_args(&s(&[
+                "att-1",
+                "--close",
+                "--reason",
+                "abandoned",
+                "--confirm"
+            ]))
+            .unwrap()
+            .1,
+            ParsedResolveMode::Close {
+                reason: "abandoned".into(),
+                confirm: true,
+            }
+        );
+        for bad_res in [
+            &["att-1", "--accepted", "--reason", "legacy", "--confirm"][..],
+            &[
+                "att-1",
+                "--executed",
+                "--acceptance-id",
+                "x",
+                "--reason",
+                "r",
+                "--confirm",
+            ][..],
+            &["att-1", "--abandon", "--reason", "x", "--confirm"][..],
+            &[
+                "att-1",
+                "--close-not-executed",
+                "--reason",
+                "x",
+                "--confirm",
+            ][..],
+            &[
+                "att-1",
+                "--executed",
+                "--close",
+                "--reason",
+                "x",
+                "--confirm",
+            ][..],
+            &["att-1", "--replace", "--close", "--json", "{}", "--confirm"][..],
+            &["att-1", "--lookup", "--close"][..],
+        ] {
+            assert!(parse_resolve_args(&s(bad_res)).is_err(), "{bad_res:?}");
+        }
+
         let list_unres = parse_list_args(&s(&[
             "--unresolved",
             "--route",
@@ -2265,6 +2406,8 @@ mod tests {
             "100",
             "--limit",
             "25",
+            "--cursor",
+            "cur_a",
         ]))
         .unwrap();
         assert_eq!(
@@ -2273,18 +2416,22 @@ mod tests {
                 route: Some("create_issue".into()),
                 since_unix: Some(100),
                 limit: Some(25),
+                cursor: Some("cur_a".into()),
                 unresolved: true,
                 pending_approvals: false,
+                needs_action: false,
                 admin: false,
             }
         );
         let list_admin = parse_list_args(&s(&[
             "--admin",
-            "--unresolved",
+            "--needs-action",
             "--route",
             "create_issue",
             "--limit",
             "10",
+            "--cursor",
+            "cur_b",
         ]))
         .unwrap();
         assert_eq!(
@@ -2293,8 +2440,10 @@ mod tests {
                 route: Some("create_issue".into()),
                 since_unix: None,
                 limit: Some(10),
-                unresolved: true,
+                cursor: Some("cur_b".into()),
+                unresolved: false,
                 pending_approvals: false,
+                needs_action: true,
                 admin: true,
             }
         );
@@ -2305,12 +2454,20 @@ mod tests {
                 route: None,
                 since_unix: None,
                 limit: Some(5),
+                cursor: None,
                 unresolved: false,
                 pending_approvals: true,
+                needs_action: false,
                 admin: false,
             }
         );
+        assert!(parse_list_args(&s(&["--needs-action"])).is_err());
+        assert!(parse_list_args(&s(&["--admin", "--actionable"])).is_err());
         assert!(parse_list_args(&s(&["--unresolved", "--pending-approvals"])).is_err());
+        assert!(parse_list_args(&s(&["--admin", "--unresolved", "--needs-action"])).is_err());
+        assert!(
+            parse_list_args(&s(&["--admin", "--pending-approvals", "--needs-action"])).is_err()
+        );
         assert_eq!(
             parse_approve_args(&s(&["apr-1", "--confirm"])).unwrap(),
             ParsedApproveArgs {
@@ -2374,5 +2531,26 @@ mod tests {
             })
             .is_err()
         );
+
+        let err_call = parse_call_args(&s(&["pay", "--api-key=SUPERSECRET99"])).unwrap_err();
+        assert!(err_call.contains("--api-key"));
+        assert!(!err_call.contains("SUPERSECRET99"));
+        let err_pos = parse_call_args(&s(&["pay", "SUPERSECRET99"])).unwrap_err();
+        assert!(!err_pos.contains("SUPERSECRET99"));
+        let err_approve =
+            parse_approve_args(&s(&["apr-1", "--token=SUPERSECRET99", "--confirm"])).unwrap_err();
+        assert!(!err_approve.contains("SUPERSECRET99"));
+        let err_resolve = parse_resolve_args(&s(&["att-1", "--secret=SUPERSECRET99"])).unwrap_err();
+        assert!(!err_resolve.contains("SUPERSECRET99"));
+        let err_withdraw =
+            parse_withdraw_args(&s(&["wk-1", "--bearer=SUPERSECRET99"])).unwrap_err();
+        assert!(!err_withdraw.contains("SUPERSECRET99"));
+        let err_list = parse_list_args(&s(&["--password=SUPERSECRET99"])).unwrap_err();
+        assert!(!err_list.contains("SUPERSECRET99"));
+        let err_extra = expect_no_args(&s(&["--secret=SUPERSECRET99"]), "health").unwrap_err();
+        assert!(!err_extra.contains("SUPERSECRET99"));
+        let err_global = parse_top_level(&s(&["--api-key=SUPERSECRET99", "health"])).unwrap_err();
+        assert!(err_global.contains("--api-key"));
+        assert!(!err_global.contains("SUPERSECRET99"));
     }
 }

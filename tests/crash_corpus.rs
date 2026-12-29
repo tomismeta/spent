@@ -341,7 +341,7 @@ receipt_pointer = "/id"
 path = "/lookup/{{attempt_ref}}"
 correlation_header = "X-Spent-Attempt-Ref"
 match_attempt_ref_pointer = "/attempt_ref"
-acceptance_id_pointer = "/id"
+execution_id_pointer = "/id"
 receipt_pointer = "/receipt"
 max_lookups = 2
 
@@ -577,7 +577,7 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
     let witness_path = anchor.join(format!("{prefix}.witness"));
     let read_w = |p: &Path| -> Value {
         let raw = std::fs::read(p).unwrap();
-        serde_json::from_slice(&raw[b"SPENT-WITNESS-2\n".len()..]).unwrap()
+        serde_json::from_slice(&raw[b"SPENT-WITNESS-3\n".len()..]).unwrap()
     };
     let before_w = read_w(&witness_path);
     assert_eq!(before_w["admission_seq"], 0);
@@ -595,7 +595,7 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
         },
     );
     assert_eq!(failed_submit.exit_code, 4);
-    assert_eq!(failed_submit.status, "authority_error");
+    assert_eq!(failed_submit.error_code(), Some("authority_error"));
     assert_eq!(mock.physical(), 0);
     assert_eq!(mock.committed(), 0);
 
@@ -609,7 +609,7 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
     assert_eq!(live_insp.exit_code, 0);
     assert_eq!(
         live_insp.data.as_ref().unwrap()["work"]["disposition"],
-        "unknown"
+        "outcome_unknown"
     );
     assert_eq!(live_insp.next, spent::ipc::NextAction::OperatorRequired);
     let live_list = d1.handle_agent_request(
@@ -618,13 +618,14 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
             route: None,
             since_unix: None,
             limit: Some(10),
+            cursor: None,
             scope: spent::ipc::AgentListScope::Works,
         },
     );
     assert_eq!(live_list.exit_code, 0);
     assert_eq!(
-        live_list.data.as_ref().unwrap()["works"][0]["disposition"],
-        "unknown"
+        live_list.data.as_ref().unwrap()["items"][0]["disposition"],
+        "outcome_unknown"
     );
     let live_unres = d1.handle_agent_request(
         euid(),
@@ -632,13 +633,14 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
             route: None,
             since_unix: None,
             limit: Some(10),
+            cursor: None,
             scope: spent::ipc::AgentListScope::UnresolvedWorks,
         },
     );
     assert_eq!(live_unres.exit_code, 0);
     assert_eq!(
-        live_unres.data.as_ref().unwrap()["works"][0]["disposition"],
-        "unknown"
+        live_unres.data.as_ref().unwrap()["items"][0]["disposition"],
+        "outcome_unknown"
     );
     drop(d1);
 
@@ -728,7 +730,11 @@ fn group_02_kill_after_admission_before_wire_and_witness_double_crash() {
         },
     );
     assert_eq!(replay.exit_code, 4);
-    assert_eq!(replay.directive.as_deref(), Some(UNCERTAIN_DIRECTIVE));
+    assert!(
+        replay
+            .error_message()
+            .is_some_and(|m| m.contains(UNCERTAIN_DIRECTIVE))
+    );
     assert_eq!(mock.physical(), 0);
     assert_eq!(mock.committed(), 0);
     drop(d2);
@@ -824,7 +830,11 @@ fn group_03_sigkill_during_request_transmission() {
     )
     .unwrap();
     assert_eq!(replay.exit_code, 4);
-    assert_eq!(replay.directive.as_deref(), Some(UNCERTAIN_DIRECTIVE));
+    assert!(
+        replay
+            .error_message()
+            .is_some_and(|m| m.contains(UNCERTAIN_DIRECTIVE))
+    );
     assert!(mock.physical() <= 1);
     assert_eq!(mock.committed(), 0);
 }
@@ -849,7 +859,10 @@ fn group_04_commit_upstream_drop_before_response() {
         },
     );
     assert_eq!(r1.exit_code, 4);
-    assert_eq!(r1.directive.as_deref(), Some(UNCERTAIN_DIRECTIVE));
+    assert!(
+        r1.error_message()
+            .is_some_and(|m| m.contains(UNCERTAIN_DIRECTIVE))
+    );
     assert_eq!(mock.physical(), 1);
     assert_eq!(mock.committed(), 1);
     drop(d1);
@@ -865,7 +878,10 @@ fn group_04_commit_upstream_drop_before_response() {
         },
     );
     assert_eq!(r2.exit_code, 4);
-    assert_eq!(r2.directive.as_deref(), Some(UNCERTAIN_DIRECTIVE));
+    assert!(
+        r2.error_message()
+            .is_some_and(|m| m.contains(UNCERTAIN_DIRECTIVE))
+    );
     assert_eq!(mock.physical(), 1);
     assert_eq!(mock.committed(), 1);
     drop(d2);
@@ -937,13 +953,17 @@ fn group_05_commit_upstream_sigkill_daemon_before_persist() {
     )
     .unwrap();
     assert_eq!(replay.exit_code, 4);
-    assert_eq!(replay.directive.as_deref(), Some(UNCERTAIN_DIRECTIVE));
+    assert!(
+        replay
+            .error_message()
+            .is_some_and(|m| m.contains(UNCERTAIN_DIRECTIVE))
+    );
     assert_eq!(mock.physical(), 1);
     assert_eq!(mock.committed(), 1);
     println!(
         "group_05: restarted daemon returned exit={} status={} (physical={}, committed={}; zero duplicate write sent)",
         replay.exit_code,
-        replay.status,
+        replay.error_code().unwrap_or(""),
         mock.physical(),
         mock.committed()
     );
@@ -1009,7 +1029,7 @@ fn group_06_disconnect_client_after_durable_persist() {
                 .data
                 .as_ref()
                 .and_then(|d| d["work"]["disposition"].as_str())
-                == Some("dispatched_unverified")
+                == Some("http_success_validated")
         {
             settled = true;
             break;
@@ -1034,7 +1054,10 @@ fn group_06_disconnect_client_after_durable_persist() {
     )
     .unwrap();
     assert_eq!(replay.exit_code, 0);
-    assert_eq!(replay.replayed, Some(true));
+    assert_eq!(
+        replay.data.as_ref().unwrap()["replayed"],
+        serde_json::json!(true)
+    );
     assert_eq!(replay.data.unwrap()["receipt"], 606);
     assert_eq!(mock.physical(), 1);
     assert_eq!(mock.committed(), 1);
@@ -1092,7 +1115,7 @@ fn group_07_race_identical_callers_and_conflicting_payload() {
         },
     );
     assert_eq!(conflict.exit_code, 3);
-    assert_eq!(conflict.status, "work_binding_conflict");
+    assert_eq!(conflict.error_code(), Some("work_binding_conflict"));
     assert_eq!(mock.physical(), 1);
 
     drop(daemon);
@@ -1142,26 +1165,27 @@ fn group_08_race_live_sender_against_operator_resolve() {
 
     let r_acc = daemon.handle_admin_request(
         euid(),
-        AdminRequest::ResolveAccepted {
+        AdminRequest::ResolveExecuted {
             attempt_ref: att_ref.clone(),
             reason: "racing".into(),
-            acceptance_id: None,
+            execution_id: None,
             confirm: true,
         },
     );
     assert_eq!(r_acc.exit_code, 3);
-    assert_eq!(r_acc.status, "live_sender_active");
+    assert_eq!(r_acc.error_code(), Some("live_sender_active"));
 
     let r_nonexec = daemon.handle_admin_request(
         euid(),
         AdminRequest::ResolveNotExecuted {
             attempt_ref: att_ref.clone(),
             reason: "racing".into(),
+            close: false,
             confirm: true,
         },
     );
     assert_eq!(r_nonexec.exit_code, 3);
-    assert_eq!(r_nonexec.status, "live_sender_active");
+    assert_eq!(r_nonexec.error_code(), Some("live_sender_active"));
 
     let r_lookup = daemon.handle_admin_request(
         euid(),
@@ -1170,7 +1194,7 @@ fn group_08_race_live_sender_against_operator_resolve() {
         },
     );
     assert_eq!(r_lookup.exit_code, 3);
-    assert_eq!(r_lookup.status, "live_sender_active");
+    assert_eq!(r_lookup.error_code(), Some("live_sender_active"));
 
     let r_retry = daemon.handle_admin_request(
         euid(),
@@ -1182,7 +1206,7 @@ fn group_08_race_live_sender_against_operator_resolve() {
         },
     );
     assert_eq!(r_retry.exit_code, 3);
-    assert_eq!(r_retry.status, "live_sender_active");
+    assert_eq!(r_retry.error_code(), Some("live_sender_active"));
 
     let _ = tx_release.send(Some((201, r#"{"id":808}"#.into())));
     let res = caller.join().unwrap();
@@ -1237,12 +1261,18 @@ fn group_09_sqlite_persistence_fault_after_upstream_success() {
     let _ = tx_release.send(Some((201, r#"{"id":909}"#.into())));
     let r1 = caller.join().unwrap();
     assert_eq!(r1.exit_code, 4);
-    assert_eq!(r1.directive.as_deref(), Some(UNCERTAIN_DIRECTIVE));
+    assert!(
+        r1.error_message()
+            .is_some_and(|m| m.contains(UNCERTAIN_DIRECTIVE))
+    );
     assert_eq!(mock.physical(), 1);
     assert_eq!(mock.committed(), 1);
 
     let health = daemon.handle_admin_request(euid(), AdminRequest::Health);
-    assert_eq!(health.status, "needs_operator");
+    assert_eq!(
+        health.data.as_ref().unwrap()["health"],
+        serde_json::json!("needs_operator")
+    );
     let hdata = health.data.unwrap();
     assert!(hdata["storage_fault"].as_str().is_some());
 
@@ -1256,7 +1286,7 @@ fn group_09_sqlite_persistence_fault_after_upstream_success() {
         },
     );
     assert_eq!(blocked.exit_code, 4);
-    assert_eq!(blocked.status, "storage_fault");
+    assert_eq!(blocked.error_code(), Some("storage_fault"));
     assert_eq!(mock.physical(), 1);
     drop(daemon);
 
@@ -1286,7 +1316,11 @@ fn group_09_sqlite_persistence_fault_after_upstream_success() {
         },
     );
     assert_eq!(replay.exit_code, 4);
-    assert_eq!(replay.directive.as_deref(), Some(UNCERTAIN_DIRECTIVE));
+    assert!(
+        replay
+            .error_message()
+            .is_some_and(|m| m.contains(UNCERTAIN_DIRECTIVE))
+    );
     assert_eq!(mock.physical(), 1);
     assert_eq!(mock.committed(), 1);
 
@@ -1306,12 +1340,12 @@ fn group_10_root_or_witness_removal_replacement_and_seq_mismatch() {
     assert!(AuthorityStore::open_existing(&root, Some(&anchor)).is_err());
 
     let mut bad_uuid: Value =
-        serde_json::from_slice(&orig_witness[b"SPENT-WITNESS-2\n".len()..]).unwrap();
+        serde_json::from_slice(&orig_witness[b"SPENT-WITNESS-3\n".len()..]).unwrap();
     bad_uuid["authority_uuid"] = Value::String("00000000-0000-4000-8000-000000000000".into());
     std::fs::write(
         &witness_path,
         format!(
-            "SPENT-WITNESS-2\n{}\n",
+            "SPENT-WITNESS-3\n{}\n",
             serde_json::to_string(&bad_uuid).unwrap()
         ),
     )
@@ -1319,12 +1353,12 @@ fn group_10_root_or_witness_removal_replacement_and_seq_mismatch() {
     assert!(AuthorityStore::open_existing(&root, Some(&anchor)).is_err());
 
     let mut ahead: Value =
-        serde_json::from_slice(&orig_witness[b"SPENT-WITNESS-2\n".len()..]).unwrap();
+        serde_json::from_slice(&orig_witness[b"SPENT-WITNESS-3\n".len()..]).unwrap();
     ahead["admission_seq"] = Value::Number(99.into());
     std::fs::write(
         &witness_path,
         format!(
-            "SPENT-WITNESS-2\n{}\n",
+            "SPENT-WITNESS-3\n{}\n",
             serde_json::to_string(&ahead).unwrap()
         ),
     )
@@ -1557,7 +1591,10 @@ fn group_13_valid_204_empty_response_without_receipt() {
         },
     );
     assert_eq!(r1.exit_code, 0);
-    assert_eq!(r1.status, "dispatched_unverified");
+    assert_eq!(
+        r1.data.as_ref().unwrap()["disposition"],
+        serde_json::json!("http_success_validated")
+    );
     assert!(r1.data.unwrap()["receipt"].is_null());
     assert_eq!(mock.physical(), 1);
     assert_eq!(mock.committed(), 1);
@@ -1572,7 +1609,10 @@ fn group_13_valid_204_empty_response_without_receipt() {
         },
     );
     assert_eq!(r2.exit_code, 0);
-    assert_eq!(r2.replayed, Some(true));
+    assert_eq!(
+        r2.data.as_ref().unwrap()["replayed"],
+        serde_json::json!(true)
+    );
     assert_eq!(mock.physical(), 1);
 
     drop(daemon);
@@ -1608,6 +1648,7 @@ fn authorized_replacement_after_proven_non_execution() {
         AdminRequest::ResolveNotExecuted {
             attempt_ref: att1.clone(),
             reason: "verified absent in upstream audit log".into(),
+            close: false,
             confirm: true,
         },
     );
@@ -1907,7 +1948,10 @@ fn group_16_sigint_with_one_attached_sender_drains_cleanly() {
     )
     .unwrap();
     assert_eq!(replay.exit_code, 0);
-    assert_eq!(replay.replayed, Some(true));
+    assert_eq!(
+        replay.data.as_ref().unwrap()["replayed"],
+        serde_json::json!(true)
+    );
     assert_eq!(mock.physical_mutations(), 1);
 }
 
@@ -1995,7 +2039,10 @@ fn group_17_sigterm_with_32_attached_senders_settles_all_zero_orphans() {
         )
         .unwrap();
         assert_eq!(rep.exit_code, 0);
-        assert_eq!(rep.replayed, Some(true));
+        assert_eq!(
+            rep.data.as_ref().unwrap()["replayed"],
+            serde_json::json!(true)
+        );
     }
     assert_eq!(mock.physical_mutations(), 32);
 }
@@ -2030,7 +2077,7 @@ fn group_18_sigint_with_32_detached_wait0_senders_drains_after_clients_disconnec
         )
         .unwrap();
         assert_eq!(r.exit_code, 2);
-        assert_eq!(r.status, "in_flight");
+        assert_eq!(r.error_code(), Some("in_flight"));
     }
 
     let mut held = Vec::with_capacity(32);
@@ -2075,7 +2122,10 @@ fn group_18_sigint_with_32_detached_wait0_senders_drains_after_clients_disconnec
         )
         .unwrap();
         assert_eq!(rep.exit_code, 0);
-        assert_eq!(rep.replayed, Some(true));
+        assert_eq!(
+            rep.data.as_ref().unwrap()["replayed"],
+            serde_json::json!(true)
+        );
     }
     assert_eq!(mock.physical_mutations(), 32);
 }
@@ -2118,6 +2168,7 @@ fn group_19_sigterm_during_pending_preadmission_frames_rejects_without_wire_or_r
         &AdminRequest::ResolveNotExecuted {
             attempt_ref: att0.clone(),
             reason: "verified absent".into(),
+            close: false,
             confirm: true,
         },
         256 * 1024,
@@ -2182,7 +2233,7 @@ fn group_19_sigterm_during_pending_preadmission_frames_rejects_without_wire_or_r
         let raw_reply = spent::ipc::read_frame(s, spent::ipc::MAX_IPC_REPLY_BYTES).unwrap();
         let resp: IpcResponse = serde_json::from_slice(&raw_reply).unwrap();
         assert_eq!(resp.exit_code, 2, "expected exit 2 shutting_down: {resp:?}");
-        assert_eq!(resp.status, "shutting_down");
+        assert_eq!(resp.error_code(), Some("shutting_down"));
     }
     drop(read_sock);
     drop(mut_sock);
@@ -2298,7 +2349,10 @@ fn group_20_sigint_drains_active_read_and_positive_lookup_reconciliation() {
     assert_eq!(read_t.join().unwrap().exit_code, 0);
     let lk_resp = lk_t.join().unwrap();
     assert_eq!(lk_resp.exit_code, 0);
-    assert_eq!(lk_resp.status, "accepted");
+    assert_eq!(
+        lk_resp.data.as_ref().unwrap()["attempt"]["state"],
+        serde_json::json!("execution_confirmed")
+    );
 
     let st = wait_child_exit(child, Duration::from_secs(5));
     assert_eq!(st.code(), Some(0));
@@ -2310,13 +2364,17 @@ fn group_20_sigint_drains_active_read_and_positive_lookup_reconciliation() {
         &canon.admin_socket,
         &AdminRequest::InspectWork {
             work_key: "g20-wk".into(),
+            cursor: None,
         },
         256 * 1024,
         Duration::from_secs(5),
         IpcCallKind::ReadOnly,
     )
     .unwrap();
-    assert_eq!(insp.data.unwrap()["work"]["disposition"], "accepted");
+    assert_eq!(
+        insp.data.unwrap()["work"]["disposition"],
+        "execution_confirmed"
+    );
     let db = Connection::open(root.join("effects.sqlite3")).unwrap();
     let lk_cnt: i64 = db
         .query_row(
@@ -2414,7 +2472,7 @@ fn group_21_sigterm_grace_expiry_bounded_and_repeated_sigint_does_not_extend() {
             )
             .unwrap();
             assert_eq!(r.exit_code, 4);
-            assert_eq!(r.status, "unknown");
+            assert_eq!(r.error_code(), Some("outcome_unknown"));
         }
         let child = guard.child.as_mut().unwrap();
         send_signal_to_child(child, "-TERM");
@@ -2478,7 +2536,10 @@ fn group_22_sigkill_after_32_simultaneous_upstream_commits_zero_duplicates() {
             IpcCallKind::ReadOnly,
         )
         .unwrap();
-        assert_eq!(h.status, "needs_operator");
+        assert_eq!(
+            h.data.as_ref().unwrap()["health"],
+            serde_json::json!("needs_operator")
+        );
         assert_eq!(h.data.unwrap()["unresolved_attempts"], 32);
 
         for i in 0..32 {
@@ -2496,7 +2557,7 @@ fn group_22_sigkill_after_32_simultaneous_upstream_commits_zero_duplicates() {
             )
             .unwrap();
             assert_eq!(r.exit_code, 4);
-            assert_eq!(r.status, "unknown");
+            assert_eq!(r.error_code(), Some("outcome_unknown"));
         }
         let child = guard.child.as_mut().unwrap();
         send_signal_to_child(child, "-TERM");
@@ -2578,7 +2639,7 @@ fn group_23_sigterm_partial_16_settlement_then_sigkill_preserves_split() {
         let db = Connection::open(root.join("effects.sqlite3")).unwrap();
         let settled: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM attempts WHERE state = 'dispatched_unverified'",
+                "SELECT COUNT(*) FROM attempts WHERE state = 'http_success_validated'",
                 [],
                 |r| r.get(0),
             )
@@ -2612,7 +2673,10 @@ fn group_23_sigterm_partial_16_settlement_then_sigkill_preserves_split() {
             )
             .unwrap();
             assert_eq!(r.exit_code, 0, "work {i} must replay settled: {r:?}");
-            assert_eq!(r.replayed, Some(true));
+            assert_eq!(
+                r.data.as_ref().unwrap()["replayed"],
+                serde_json::json!(true)
+            );
         }
         for i in 16..32 {
             let r = send_ipc_request(
@@ -2629,7 +2693,7 @@ fn group_23_sigterm_partial_16_settlement_then_sigkill_preserves_split() {
             )
             .unwrap();
             assert_eq!(r.exit_code, 4, "work {i} must recover unknown: {r:?}");
-            assert_eq!(r.status, "unknown");
+            assert_eq!(r.error_code(), Some("outcome_unknown"));
         }
         let child = guard.child.as_mut().unwrap();
         send_signal_to_child(child, "-TERM");
@@ -2889,7 +2953,10 @@ fn prove_at_most_once_crash_and_recovery_journey() {
         .expect("provider exited hold barrier before SIGKILL release");
     let (killed_rc, v_killed) = caller.join().unwrap();
     assert_eq!(killed_rc, 4);
-    let killed_status = v_killed["status"].as_str().unwrap_or("unknown").to_owned();
+    let killed_status = v_killed["error"]["code"]
+        .as_str()
+        .unwrap_or("outcome_unknown")
+        .to_owned();
     assert_eq!(killed_status, "uncertain_after_submission");
 
     let mut rows: Vec<(&'static str, usize, usize, usize, String)> = Vec::new();
@@ -2917,7 +2984,7 @@ fn prove_at_most_once_crash_and_recovery_journey() {
         ],
     );
     assert_eq!(rc_restart, 4);
-    assert_eq!(v_restart["status"], "unknown");
+    assert_eq!(v_restart["error"]["code"], "outcome_unknown");
     assert_eq!(v_restart["next"], "operator_required");
     let j2 = read_provider_journal(&journal_path);
     assert_eq!(j2.physical_writes, 1);
@@ -2930,14 +2997,14 @@ fn prove_at_most_once_crash_and_recovery_journey() {
         journal_dups(&j2),
         format!(
             "{} (exit {rc_restart})",
-            v_restart["status"].as_str().unwrap()
+            v_restart["error"]["code"].as_str().unwrap()
         ),
     ));
 
     let (rc_unres, v_unres) = run_spent_cli_json(&root, &["list", "--unresolved"]);
     assert_eq!(rc_unres, 0);
-    assert_eq!(v_unres["data"]["works"].as_array().unwrap().len(), 1);
-    assert_eq!(v_unres["data"]["works"][0]["work_key"], "demo-order-42");
+    assert_eq!(v_unres["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v_unres["data"]["items"][0]["work_key"], "demo-order-42");
 
     let (rc_insp, v_insp) = run_spent_cli_json(&root, &["inspect", "demo-order-42", "--admin"]);
     assert_eq!(rc_insp, 0);
@@ -2970,7 +3037,7 @@ fn prove_at_most_once_crash_and_recovery_journey() {
         ],
     );
     assert_eq!(rc_conf, 3);
-    assert_eq!(v_conf["status"], "work_binding_conflict");
+    assert_eq!(v_conf["error"]["code"], "work_binding_conflict");
     let j3 = read_provider_journal(&journal_path);
     assert_eq!(j3.physical_writes, 1);
     assert_eq!(journal_dups(&j3), 0);
@@ -2979,7 +3046,10 @@ fn prove_at_most_once_crash_and_recovery_journey() {
         j3.physical_writes,
         j3.entries.len(),
         journal_dups(&j3),
-        format!("{} (exit {rc_conf})", v_conf["status"].as_str().unwrap()),
+        format!(
+            "{} (exit {rc_conf})",
+            v_conf["error"]["code"].as_str().unwrap()
+        ),
     ));
 
     let (rc_lk1, v_lk1) = run_spent_cli_json(&root, &["resolve", &att_ref, "--lookup"]);
@@ -2994,14 +3064,17 @@ fn prove_at_most_once_crash_and_recovery_journey() {
         j4.physical_writes,
         j4.entries.len(),
         journal_dups(&j4),
-        format!("{} (exit {rc_lk1})", v_lk1["status"].as_str().unwrap()),
+        format!(
+            "{} (exit {rc_lk1})",
+            v_lk1["error"]["code"].as_str().unwrap()
+        ),
     ));
 
     *lookup_mode.lock().unwrap() = LookupBehavior::FromJournal;
     let (rc_lk2, v_lk2) = run_spent_cli_json(&root, &["resolve", &att_ref, "--lookup"]);
     assert_eq!(rc_lk2, 0);
-    assert_eq!(v_lk2["status"], "accepted");
-    assert_eq!(v_lk2["data"]["attempt"]["acceptance_id"], "eff-0001");
+    assert_eq!(v_lk2["data"]["attempt"]["state"], "execution_confirmed");
+    assert_eq!(v_lk2["data"]["attempt"]["execution_id"], "eff-0001");
     assert_eq!(v_lk2["data"]["attempt"]["lookup_count"], 2);
     assert_eq!(v_lk2["data"]["attempt"]["lookup_remaining"], 0);
     let j5 = read_provider_journal(&journal_path);
@@ -3012,12 +3085,15 @@ fn prove_at_most_once_crash_and_recovery_journey() {
         j5.physical_writes,
         j5.entries.len(),
         journal_dups(&j5),
-        format!("{} (exit {rc_lk2})", v_lk2["status"].as_str().unwrap()),
+        format!(
+            "{} (exit {rc_lk2})",
+            v_lk2["data"]["attempt"]["state"].as_str().unwrap()
+        ),
     ));
 
     let (rc_unres2, v_unres2) = run_spent_cli_json(&root, &["list", "--unresolved"]);
     assert_eq!(rc_unres2, 0);
-    assert!(v_unres2["data"]["works"].as_array().unwrap().is_empty());
+    assert!(v_unres2["data"]["items"].as_array().unwrap().is_empty());
 
     let (rc_replay, v_replay) = run_spent_cli_json(
         &root,
@@ -3033,7 +3109,7 @@ fn prove_at_most_once_crash_and_recovery_journey() {
         ],
     );
     assert_eq!(rc_replay, 0);
-    assert_eq!(v_replay["replayed"], true);
+    assert_eq!(v_replay["data"]["replayed"], true);
     let j6 = read_provider_journal(&journal_path);
     assert_eq!(j6.physical_writes, 1);
     assert_eq!(journal_dups(&j6), 0);
@@ -3059,8 +3135,8 @@ fn prove_at_most_once_crash_and_recovery_journey() {
         ],
     );
     assert_eq!(rc_distinct, 0);
-    assert_eq!(v_distinct["status"], "dispatched_unverified");
-    assert_ne!(v_distinct["replayed"], true);
+    assert_eq!(v_distinct["data"]["disposition"], "http_success_validated");
+    assert_eq!(v_distinct["data"]["replayed"], false);
     let j7 = read_provider_journal(&journal_path);
     assert_eq!(j7.physical_writes, 2);
     assert_eq!(j7.entries.len(), 2);
@@ -3072,7 +3148,7 @@ fn prove_at_most_once_crash_and_recovery_journey() {
         journal_dups(&j7),
         format!(
             "{} (exit {rc_distinct})",
-            v_distinct["status"].as_str().unwrap()
+            v_distinct["data"]["disposition"].as_str().unwrap()
         ),
     ));
 
@@ -3161,7 +3237,7 @@ fn group_24_real_stale_db_restore_and_killed_caller_process() {
         ],
     );
     assert_eq!(rc_inflight, 2);
-    assert_eq!(v_inflight["status"], "in_flight");
+    assert_eq!(v_inflight["error"]["code"], "in_flight");
     assert_eq!(v_inflight["next"], "inspect");
     let inflight_ref = v_inflight["data"]["attempt_ref"]
         .as_str()
@@ -3177,7 +3253,7 @@ fn group_24_real_stale_db_restore_and_killed_caller_process() {
     let settle_dl = Instant::now() + Duration::from_secs(5);
     loop {
         let (rc, v) = run_spent_cli_json(&root, &["inspect", "g24-caller-kill"]);
-        if rc == 0 && v["data"]["work"]["disposition"] == "dispatched_unverified" {
+        if rc == 0 && v["data"]["work"]["disposition"] == "http_success_validated" {
             break;
         }
         assert!(
@@ -3201,7 +3277,7 @@ fn group_24_real_stale_db_restore_and_killed_caller_process() {
         ],
     );
     assert_eq!(rc_replay, 0);
-    assert_eq!(v_replay["replayed"], true);
+    assert_eq!(v_replay["data"]["replayed"], true);
     assert_eq!(v_replay["data"]["attempt_ref"], inflight_ref);
     assert_eq!(mock.physical(), 1);
 
@@ -3236,7 +3312,7 @@ fn group_24_real_stale_db_restore_and_killed_caller_process() {
         ],
     );
     assert_eq!(rc_second, 0);
-    assert_eq!(v_second["status"], "dispatched_unverified");
+    assert_eq!(v_second["data"]["disposition"], "http_success_validated");
     assert_eq!(mock.physical(), 2);
 
     let child2 = guard.child.as_mut().unwrap();
@@ -3433,7 +3509,7 @@ fn group_25_approval_creation_crash_and_idempotent_retry() {
             },
         );
         assert_eq!(r.exit_code, 2);
-        assert_eq!(r.status, "approval_pending");
+        assert_eq!(r.error_code(), Some("approval_pending"));
         let aref = r.data.as_ref().unwrap()["approval_ref"]
             .as_str()
             .unwrap()
@@ -3450,7 +3526,7 @@ fn group_25_approval_creation_crash_and_idempotent_retry() {
     guard.child = Some(spawn_child_daemon(&root));
     let (rc_list, v_list) = run_spent_cli_json(&root, &["list", "--pending-approvals"]);
     assert_eq!(rc_list, 0);
-    assert_eq!(v_list["data"]["approvals"][0]["approval_ref"], aref);
+    assert_eq!(v_list["data"]["items"][0]["approval_ref"], aref);
 
     guard.kill_now();
     guard.child = Some(spawn_child_daemon(&root));
@@ -3478,7 +3554,7 @@ fn group_25_approval_creation_crash_and_idempotent_retry() {
             },
         );
         assert_eq!(retry.exit_code, 2);
-        assert_eq!(retry.status, "approval_pending");
+        assert_eq!(retry.error_code(), Some("approval_pending"));
         assert_eq!(retry.data.as_ref().unwrap()["approval_ref"], aref);
         assert_eq!(retry.data.as_ref().unwrap()["expires_at_unix"], exp1);
     }
@@ -3639,11 +3715,11 @@ fn group_27_approval_commit_crash_before_witness_and_double_crash() {
     let (rc_twice, v_twice) =
         run_spent_cli_json(&root, &["approve", &aref, "--confirm", "--wait", "5"]);
     assert_eq!(rc_twice, 3);
-    assert_eq!(v_twice["status"], "approval_consumed");
+    assert_eq!(v_twice["error"]["code"], "approval_consumed");
     let (rc_insp, v_insp) = run_spent_cli_json(&root, &["inspect", "--approval-ref", &aref]);
     assert_eq!(rc_insp, 0);
     assert_eq!(v_insp["data"]["state"], "consumed");
-    assert_eq!(v_insp["data"]["attempt"]["state"], "unknown");
+    assert_eq!(v_insp["data"]["attempt"]["state"], "outcome_unknown");
     assert_eq!(mock.physical(), 1);
     send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
     assert_eq!(
@@ -3783,14 +3859,14 @@ fn group_28_last_allowance_concurrent_approvals_admissions_and_sum() {
         let losers: Vec<_> = results.iter().filter(|(rc, _)| *rc == 3).collect();
         assert_eq!(winners.len(), 1, "expected 1 winner: {results:?}");
         assert_eq!(losers.len(), 1, "expected 1 loser: {results:?}");
-        assert_eq!(losers[0].1["status"], expected_err);
+        assert_eq!(losers[0].1["error"]["code"], expected_err);
         assert!(losers[0].1.get("retry_after").is_none());
         assert_eq!(mock.physical(), 1);
 
         let (rc_list, v_list) = run_spent_cli_json(&root, &["list", "--pending-approvals"]);
         assert_eq!(rc_list, 0);
         assert_eq!(
-            v_list["data"]["approvals"].as_array().unwrap().len(),
+            v_list["data"]["items"].as_array().unwrap().len(),
             1,
             "losing approval row must remain intact pending"
         );
@@ -3839,7 +3915,7 @@ fn group_29_policy_operator_and_credential_drift_between_review_and_approve() {
     guard.child = Some(spawn_child_daemon(&root));
     let (rc_p, v_p) = run_spent_cli_json(&root, &["approve", &aref_policy, "--confirm"]);
     assert_eq!(rc_p, 3);
-    assert_eq!(v_p["status"], "approval_invalidated");
+    assert_eq!(v_p["error"]["code"], "approval_invalidated");
     send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
     assert_eq!(
         wait_child_exit(guard.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
@@ -3915,7 +3991,7 @@ fn group_29_policy_operator_and_credential_drift_between_review_and_approve() {
     guard.child = Some(spawn_child_daemon(&root));
     let (rc_paused, v_paused) = run_spent_cli_json(&root, &["approve", &aref_cred, "--confirm"]);
     assert_eq!(rc_paused, 2);
-    assert_eq!(v_paused["status"], "paused");
+    assert_eq!(v_paused["error"]["code"], "paused");
     let (rc_h, v_h) = run_spent_cli_json(&root, &["health"]);
     assert_eq!(rc_h, 0);
     assert_eq!(v_h["data"]["pause_reason"], "credential_drift_detected");
@@ -4044,7 +4120,7 @@ fn group_30_aborted_local_retry_with_approval_and_idempotency_parity() {
     let (rc_ab, v_ab) =
         run_spent_cli_json(&root2, &["approve", &aref_ab, "--confirm", "--wait", "5"]);
     assert_eq!(rc_ab, 2, "expected aborted_local: {v_ab}");
-    assert_eq!(v_ab["status"], "aborted_local");
+    assert_eq!(v_ab["error"]["code"], "aborted_local");
     let att1 = v_ab["data"]["attempt_ref"].as_str().unwrap().to_owned();
     send_signal_to_child(guard2.child.as_mut().unwrap(), "-TERM");
     assert_eq!(
@@ -4075,7 +4151,7 @@ fn group_30_aborted_local_retry_with_approval_and_idempotency_parity() {
             },
         );
         assert_eq!(r.exit_code, 2);
-        assert_eq!(r.status, "approval_pending");
+        assert_eq!(r.error_code(), Some("approval_pending"));
         r.data.as_ref().unwrap()["approval_ref"]
             .as_str()
             .unwrap()
@@ -4180,7 +4256,7 @@ fn group_31_allowance_limit_bump_restart_preserves_usage_and_approvals() {
 
     let (rc_low, v_low) = run_spent_cli_json(&root, &["approve", &aref, "--confirm"]);
     assert_eq!(rc_low, 3);
-    assert_eq!(v_low["status"], "sum_limit_exceeded");
+    assert_eq!(v_low["error"]["code"], "sum_limit_exceeded");
     assert!(v_low.get("retry_after").is_none());
     send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
     assert_eq!(
@@ -4282,6 +4358,7 @@ fn group_32_operator_gated_replacement_and_clock_rollback_invalidation() {
                 AdminRequest::ResolveNotExecuted {
                     attempt_ref: unk_att.clone(),
                     reason: "verified-500".into(),
+                    close: false,
                     confirm: true,
                 },
             );
@@ -4299,7 +4376,7 @@ fn group_32_operator_gated_replacement_and_clock_rollback_invalidation() {
             },
         );
         assert_eq!(non_op.exit_code, 3);
-        assert_eq!(non_op.status, "replacement_requires_operator");
+        assert_eq!(non_op.error_code(), Some("replacement_requires_operator"));
         (unk_att, live_ref, exp_ref)
     };
 
@@ -4375,7 +4452,7 @@ fn group_32_operator_gated_replacement_and_clock_rollback_invalidation() {
     guard.child = Some(spawn_child_daemon(&root));
     let (rc_clk, v_clk) = run_spent_cli_json(&root, &["approve", &short_ref, "--confirm"]);
     assert_eq!(rc_clk, 3);
-    assert_eq!(v_clk["status"], "clock_discontinuity");
+    assert_eq!(v_clk["error"]["code"], "clock_discontinuity");
 
     let (rc_res, v_res) = run_spent_cli_json(&root, &["resume"]);
     assert_eq!(rc_res, 0, "resume clock reset failed: {v_res}");
@@ -4389,7 +4466,267 @@ fn group_32_operator_gated_replacement_and_clock_rollback_invalidation() {
         );
         let (rc_a, v_a) = run_spent_cli_json(&root, &["approve", &aref, "--confirm"]);
         assert_eq!(rc_a, 3);
-        assert_eq!(v_a["status"], "approval_invalidated");
+        assert_eq!(v_a["error"]["code"], "approval_invalidated");
     }
     assert_eq!(mock.physical(), 2);
+}
+
+#[test]
+fn group_33_phase2_refusal_tombstones_140_denials_closeout_and_needs_action_queue() {
+    let mock = CorpusUpstream::start();
+    let op_uid = euid().max(1);
+    let agent_uid = op_uid.wrapping_add(100).max(1000);
+    let cfg = format!(
+        "[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://{}\"\noperator_uid = {op_uid}\n[target.limits]\nmax_revisions_per_work = 2\nmax_work_keys = 160\n[allowance.admissions]\nlimit = 50\n[allowance.sum]\nfield = \"amount\"\nunit_field = \"currency\"\nunit_value = \"usd\"\nlimit = 50000\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/pay\"\nbody_required = [\"amount\", \"currency\"]\nbody_allowed = [\"amount\", \"currency\"]\nsuccess_statuses = [201]\nresponse = \"json\"\nreceipt_pointer = \"/id\"\n[routes.pay.body_bounds]\namount = {{ min_int = 1, max_int = 10000 }}\ncurrency = {{ enum = [\"usd\"] }}\n[routes.pay.approval]\nabove = {{ field = \"amount\", value = 500 }}\nttl_secs = 600\n",
+        mock.addr
+    );
+    let (base, root, _w, anchor_files) = make_two_uid_child_target(&cfg);
+    let mut guard = ChildDaemonGuard {
+        child: None,
+        base,
+        anchor_files,
+    };
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+
+    let (att0, att1) = {
+        let d = TargetDaemon::open(canon.clone(), None).unwrap();
+        assert_eq!(
+            d.handle_admin_request(op_uid, AdminRequest::Resume)
+                .exit_code,
+            0
+        );
+
+        mock.push(CorpusAction::Respond {
+            status: 500,
+            headers: vec![],
+            body: r#"{"error":"boom0"}"#.into(),
+        });
+        let r0 = d.handle_agent_request(
+            agent_uid,
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some("p2-3-wk".into()),
+                params_json: r#"{"amount":200,"currency":"usd"}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(r0.exit_code, 4);
+        let att0 = r0.data.as_ref().unwrap()["attempt_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let ne0 = d.handle_admin_request(
+            op_uid,
+            AdminRequest::ResolveNotExecuted {
+                attempt_ref: att0.clone(),
+                reason: "p2-0-absent".into(),
+                close: false,
+                confirm: true,
+            },
+        );
+        assert_eq!(ne0.exit_code, 0);
+
+        let h0 = d.handle_admin_request(op_uid, AdminRequest::Health);
+        assert_eq!(h0.data.as_ref().unwrap()["health"], "needs_operator");
+        assert_eq!(
+            h0.data.as_ref().unwrap()["actions"]["replacement_required"],
+            1
+        );
+        let lu = d.handle_admin_request(
+            op_uid,
+            AdminRequest::List {
+                route: None,
+                since_unix: None,
+                limit: Some(50),
+                cursor: None,
+                scope: spent::ipc::AdminListScope::UnresolvedWorks,
+            },
+        );
+        assert_eq!(
+            lu.data.as_ref().unwrap()["items"].as_array().unwrap().len(),
+            0
+        );
+        let lna = d.handle_admin_request(
+            op_uid,
+            AdminRequest::List {
+                route: None,
+                since_unix: None,
+                limit: Some(50),
+                cursor: None,
+                scope: spent::ipc::AdminListScope::NeedsAction,
+            },
+        );
+        assert_eq!(
+            lna.data.as_ref().unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            lna.data.as_ref().unwrap()["items"][0]["work_key"],
+            "p2-3-wk"
+        );
+
+        mock.push(CorpusAction::Respond {
+            status: 500,
+            headers: vec![],
+            body: r#"{"error":"boom1"}"#.into(),
+        });
+        let rep1 = d.handle_admin_request(
+            op_uid,
+            AdminRequest::ResolveReplace {
+                attempt_ref: att0.clone(),
+                params_json: r#"{"amount":300,"currency":"usd"}"#.into(),
+                confirm: true,
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(rep1.exit_code, 4);
+        let att1 = rep1.data.as_ref().unwrap()["attempt_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ne1 = d.handle_admin_request(
+            op_uid,
+            AdminRequest::ResolveNotExecuted {
+                attempt_ref: att1.clone(),
+                reason: "p2-3-absent-rev1".into(),
+                close: false,
+                confirm: true,
+            },
+        );
+        assert_eq!(ne1.exit_code, 0);
+
+        let h_blk = d.handle_admin_request(op_uid, AdminRequest::Health);
+        assert_eq!(
+            h_blk.data.as_ref().unwrap()["allowance"]["sum"]["used"],
+            500
+        );
+        assert_eq!(h_blk.data.as_ref().unwrap()["actions"]["blocked_works"], 1);
+        let insp_blk = d.handle_admin_request(
+            op_uid,
+            AdminRequest::InspectWork {
+                work_key: "p2-3-wk".into(),
+                cursor: None,
+            },
+        );
+        assert_eq!(
+            insp_blk.data.as_ref().unwrap()["work"]["disposition"],
+            "blocked_capacity"
+        );
+
+        for i in 0..140usize {
+            let p = d.handle_agent_request(
+                agent_uid,
+                AgentRequest::Call {
+                    route: "pay".into(),
+                    work_key: Some(format!("p2-2d-den-{i}")),
+                    params_json: r#"{"amount":900,"currency":"usd"}"#.into(),
+                    wait_secs: 5,
+                },
+            );
+            assert_eq!(p.exit_code, 2, "denial {i} enqueue failed: {p:?}");
+            let aref = p.data.as_ref().unwrap()["approval_ref"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let dn = d.handle_admin_request(
+                op_uid,
+                AdminRequest::Deny {
+                    approval_ref: aref,
+                    reason: format!("deny-{i}"),
+                },
+            );
+            assert_eq!(dn.exit_code, 0, "denial {i} failed: {dn:?}");
+        }
+        let h_after_140 = d.handle_admin_request(op_uid, AdminRequest::Health);
+        assert_eq!(
+            h_after_140.data.as_ref().unwrap()["approvals"]["retained"]["count"],
+            0
+        );
+        assert_eq!(
+            h_after_140.data.as_ref().unwrap()["capacity"]["work_keys"],
+            141
+        );
+        (att0, att1)
+    };
+    let _ = att0;
+
+    guard.child = Some(spawn_child_daemon(&root));
+    let (rc_close, v_close) = run_spent_cli_json(
+        &root,
+        &[
+            "resolve",
+            &att1,
+            "--close",
+            "--reason",
+            "p2-3-close-blocked-capacity",
+            "--confirm",
+        ],
+    );
+    assert_eq!(rc_close, 0, "standalone --close failed: {v_close}");
+    assert_eq!(v_close["contract_version"], 1);
+    assert_eq!(v_close["data"]["disposition"], "not_executed_closed");
+
+    let (rc_h, v_h) = run_spent_cli_json(&root, &["health"]);
+    assert_eq!(rc_h, 0);
+    assert_eq!(v_h["contract_version"], 1);
+    assert_eq!(v_h["data"]["health"], "ok");
+    assert_eq!(v_h["data"]["actions"]["blocked_works"], 0);
+
+    let (rc_na, v_na) = run_spent_cli_json(&root, &["list", "--admin", "--needs-action"]);
+    assert_eq!(rc_na, 0);
+    assert_eq!(v_na["data"]["items"].as_array().unwrap().len(), 0);
+    assert_eq!(v_na["data"]["has_more"], false);
+
+    send_signal_to_child(guard.child.as_mut().unwrap(), "-TERM");
+    assert_eq!(
+        wait_child_exit(guard.child.as_mut().unwrap(), Duration::from_secs(5)).code(),
+        Some(0)
+    );
+    guard.child = None;
+
+    let d_reopen = TargetDaemon::open(canon, None).unwrap();
+    let hits_before = mock.physical();
+    let den0_resubmit = d_reopen.handle_agent_request(
+        agent_uid,
+        AgentRequest::Call {
+            route: "pay".into(),
+            work_key: Some("p2-2d-den-0".into()),
+            params_json: r#"{"amount":100,"currency":"usd"}"#.into(),
+            wait_secs: 5,
+        },
+    );
+    assert_eq!(den0_resubmit.exit_code, 3);
+    assert_eq!(den0_resubmit.error_code(), Some("approval_denied"));
+    assert_eq!(den0_resubmit.next, spent::ipc::NextAction::Done);
+    assert_eq!(mock.physical(), hits_before);
+
+    let closed_conflict = d_reopen.handle_agent_request(
+        agent_uid,
+        AgentRequest::Call {
+            route: "pay".into(),
+            work_key: Some("p2-3-wk".into()),
+            params_json: r#"{"amount":200,"currency":"usd"}"#.into(),
+            wait_secs: 5,
+        },
+    );
+    assert_eq!(closed_conflict.exit_code, 3);
+    assert_eq!(closed_conflict.error_code(), Some("work_binding_conflict"));
+
+    let closed_replay = d_reopen.handle_agent_request(
+        agent_uid,
+        AgentRequest::Call {
+            route: "pay".into(),
+            work_key: Some("p2-3-wk".into()),
+            params_json: r#"{"amount":300,"currency":"usd"}"#.into(),
+            wait_secs: 5,
+        },
+    );
+    assert_eq!(closed_replay.exit_code, 3);
+    assert_eq!(closed_replay.error_code(), Some("work_closed"));
+    assert_eq!(closed_replay.next, spent::ipc::NextAction::Done);
+    assert_eq!(mock.physical(), hits_before);
 }

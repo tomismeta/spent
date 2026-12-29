@@ -361,7 +361,7 @@ response = "json"
 path = "/lookup/{{attempt_ref}}"
 correlation_header = "X-Spent-Attempt-Ref"
 match_attempt_ref_pointer = "/attempt_ref"
-acceptance_id_pointer = "/id"
+execution_id_pointer = "/id"
 max_lookups = 1
 
 [routes.fire_strict]
@@ -378,7 +378,7 @@ receipt_pointer = "/receipt"
 path = "/lookup/{{attempt_ref}}"
 correlation_header = "X-Spent-Attempt-Ref"
 match_attempt_ref_pointer = "/attempt_ref"
-acceptance_id_pointer = "/id"
+execution_id_pointer = "/id"
 receipt_pointer = "/receipt"
 max_lookups = 10
 "#
@@ -444,7 +444,7 @@ fn socket_max_connections_oversized_request_and_oversized_response_bounds() {
     )
     .unwrap();
     assert_eq!(third.exit_code, 2);
-    assert_eq!(third.status, "connection_limit");
+    assert_eq!(third.error_code(), Some("connection_limit"));
     drop(c1);
     drop(c2);
     thread::sleep(Duration::from_millis(60));
@@ -466,7 +466,7 @@ fn socket_max_connections_oversized_request_and_oversized_response_bounds() {
     let frame = read_frame(&mut big_req_sock, MAX_IPC_REPLY_BYTES).unwrap();
     let parsed: IpcResponse = serde_json::from_slice(&frame).unwrap();
     assert_eq!(parsed.exit_code, 3);
-    assert_eq!(parsed.status, "frame_too_large");
+    assert_eq!(parsed.error_code(), Some("frame_too_large"));
     drop(big_req_sock);
 
     let big_payload = format!(r#"{{"blob":"{}"}}"#, "A".repeat(6144));
@@ -489,7 +489,7 @@ fn socket_max_connections_oversized_request_and_oversized_response_bounds() {
     )
     .unwrap();
     assert_eq!(large_read_resp.exit_code, 0);
-    assert!(large_read_resp.ok);
+    assert!(large_read_resp.error.is_none());
     assert_eq!(
         large_read_resp.data.unwrap()["body"]["blob"]
             .as_str()
@@ -647,14 +647,17 @@ fn blind_wire_correlation_lookup_positive_negative_and_canonical_acceptance_ids(
         },
     );
     assert_eq!(pos.exit_code, 0);
-    assert_eq!(pos.status, "accepted");
+    assert_eq!(
+        pos.data.as_ref().unwrap()["attempt"]["state"],
+        serde_json::json!("execution_confirmed")
+    );
 
     let op_same_id = d2.handle_admin_request(
         euid(),
-        AdminRequest::ResolveAccepted {
+        AdminRequest::ResolveExecuted {
             attempt_ref: att_ref.clone(),
             reason: "operator confirms same upstream numeric/string id".into(),
-            acceptance_id: Some("101".into()),
+            execution_id: Some("101".into()),
             confirm: true,
         },
     );
@@ -662,7 +665,10 @@ fn blind_wire_correlation_lookup_positive_negative_and_canonical_acceptance_ids(
         op_same_id.exit_code, 0,
         "canonical acceptance_id match must remain accepted, not disputed"
     );
-    assert_eq!(op_same_id.status, "accepted");
+    assert_eq!(
+        op_same_id.data.as_ref().unwrap()["attempt"]["state"],
+        serde_json::json!("execution_confirmed")
+    );
 
     let replayed = d2.handle_agent_request(
         euid(),
@@ -674,20 +680,23 @@ fn blind_wire_correlation_lookup_positive_negative_and_canonical_acceptance_ids(
         },
     );
     assert_eq!(replayed.exit_code, 0);
-    assert_eq!(replayed.replayed, Some(true));
+    assert_eq!(
+        replayed.data.as_ref().unwrap()["replayed"],
+        serde_json::json!(true)
+    );
     assert_eq!(mock.hits.load(Ordering::Acquire), 1);
 
     let op_conflict_id = d2.handle_admin_request(
         euid(),
-        AdminRequest::ResolveAccepted {
+        AdminRequest::ResolveExecuted {
             attempt_ref: att_ref,
             reason: "contradictory id".into(),
-            acceptance_id: Some("999".into()),
+            execution_id: Some("999".into()),
             confirm: true,
         },
     );
     assert_eq!(op_conflict_id.exit_code, 4);
-    assert_eq!(op_conflict_id.status, "disputed");
+    assert_eq!(op_conflict_id.error_code(), Some("disputed"));
 
     drop(d2);
     let _ = std::fs::remove_dir_all(&base);
@@ -747,23 +756,24 @@ fn per_work_reconcile_lock_blocks_concurrent_ops_and_crash_preserves_lookup_budg
         AdminRequest::ResolveNotExecuted {
             attempt_ref: att_ref.clone(),
             reason: "racing not_executed".into(),
+            close: false,
             confirm: true,
         },
     );
     assert_eq!(race_ne.exit_code, 3);
-    assert_eq!(race_ne.status, "reconciliation_in_progress");
+    assert_eq!(race_ne.error_code(), Some("reconciliation_in_progress"));
 
     let race_acc = daemon.handle_admin_request(
         euid(),
-        AdminRequest::ResolveAccepted {
+        AdminRequest::ResolveExecuted {
             attempt_ref: att_ref.clone(),
             reason: "racing accepted".into(),
-            acceptance_id: Some("other".into()),
+            execution_id: Some("other".into()),
             confirm: true,
         },
     );
     assert_eq!(race_acc.exit_code, 3);
-    assert_eq!(race_acc.status, "reconciliation_in_progress");
+    assert_eq!(race_acc.error_code(), Some("reconciliation_in_progress"));
 
     let race_retry = daemon.handle_admin_request(
         euid(),
@@ -775,7 +785,7 @@ fn per_work_reconcile_lock_blocks_concurrent_ops_and_crash_preserves_lookup_budg
         },
     );
     assert_eq!(race_retry.exit_code, 3);
-    assert_eq!(race_retry.status, "reconciliation_in_progress");
+    assert_eq!(race_retry.error_code(), Some("reconciliation_in_progress"));
 
     let race_lk2 = daemon.handle_admin_request(
         euid(),
@@ -784,7 +794,7 @@ fn per_work_reconcile_lock_blocks_concurrent_ops_and_crash_preserves_lookup_budg
         },
     );
     assert_eq!(race_lk2.exit_code, 3);
-    assert_eq!(race_lk2.status, "reconciliation_in_progress");
+    assert_eq!(race_lk2.error_code(), Some("reconciliation_in_progress"));
 
     let unrelated_health = daemon.handle_admin_request(euid(), AdminRequest::Health);
     assert_eq!(unrelated_health.exit_code, 0);
@@ -792,7 +802,10 @@ fn per_work_reconcile_lock_blocks_concurrent_ops_and_crash_preserves_lookup_budg
     let _ = tx_rel.send(());
     let lk_done = lk_handle.join().unwrap();
     assert_eq!(lk_done.exit_code, 0);
-    assert_eq!(lk_done.status, "accepted");
+    assert_eq!(
+        lk_done.data.as_ref().unwrap()["attempt"]["state"],
+        serde_json::json!("execution_confirmed")
+    );
     drop(daemon);
     let _ = std::fs::remove_dir_all(&base);
 
@@ -821,7 +834,7 @@ fn per_work_reconcile_lock_blocks_concurrent_ops_and_crash_preserves_lookup_budg
              path = \"/lookup/{{attempt_ref}}\"\n\
              correlation_header = \"X-Spent-Attempt-Ref\"\n\
              match_attempt_ref_pointer = \"/attempt_ref\"\n\
-             acceptance_id_pointer = \"/id\"\n\
+             execution_id_pointer = \"/id\"\n\
              max_lookups = 1\n",
             mock.addr
         ),
@@ -943,7 +956,7 @@ fn per_work_reconcile_lock_blocks_concurrent_ops_and_crash_preserves_lookup_budg
     )
     .unwrap();
     assert_eq!(after_crash.exit_code, 3);
-    assert_eq!(after_crash.status, "lookup_limit_reached");
+    assert_eq!(after_crash.error_code(), Some("lookup_limit_reached"));
 
     let _ = child2.kill();
     let _ = child2.wait();
@@ -1037,7 +1050,7 @@ fn symlink_subdir_credential_custody_drift_and_secret_echo_controls() {
         },
     );
     assert_eq!(bad_mode.exit_code, 2);
-    assert_eq!(bad_mode.status, "paused");
+    assert_eq!(bad_mode.error_code(), Some("paused"));
 
     std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
@@ -1058,7 +1071,7 @@ fn symlink_subdir_credential_custody_drift_and_secret_echo_controls() {
         },
     );
     assert_eq!(drifted.exit_code, 2);
-    assert_eq!(drifted.status, "paused");
+    assert_eq!(drifted.error_code(), Some("paused"));
     drop(daemon);
 
     let hardlink = cred_root.join("token.hardlink");
@@ -1147,7 +1160,7 @@ fn atomic_lookup_deferral_preserves_budget_and_waiter_attempt_consistency() {
         },
     );
     assert_eq!(exhausted.exit_code, 3);
-    assert_eq!(exhausted.status, "lookup_limit_reached");
+    assert_eq!(exhausted.error_code(), Some("lookup_limit_reached"));
 
     drop(daemon);
     let _ = std::fs::remove_dir_all(&base);
@@ -1285,8 +1298,8 @@ fn waiter_attempt_consistency_does_not_substitute_newer_attempt_on_aborted_local
         .unwrap();
     let dummy_dig = "a".repeat(64);
     db.execute(
-        "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix)
-         VALUES ('w-cons', 'cons-wk', 'fire', ?1, ?2, ?2, 0, ?3, ?4, ?4)",
+        "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, action_basis, attempt_count, local_abort_count, created_at_unix, updated_at_unix)
+         VALUES ('w-cons', 'cons-wk', 'fire', ?1, ?2, ?2, 0, ?3, 'settled', 2, 1, ?4, ?4)",
         rusqlite::params![bfp, dummy_dig, i64::from(euid()), now],
     )
     .unwrap();
@@ -1298,7 +1311,7 @@ fn waiter_attempt_consistency_does_not_substitute_newer_attempt_on_aborted_local
     .unwrap();
     db.execute(
         "INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, policy_digest, sum_debit, receipt_json, created_at_unix, updated_at_unix)
-         VALUES ('att-new-ok', 'w-cons', 0, 2, 'dispatched_unverified', '{}', '{\"x\":1}', '/fire', 'POST', ?1, 0, '{\"id\":999}', ?2, ?2)",
+         VALUES ('att-new-ok', 'w-cons', 0, 2, 'http_success_validated', '{}', '{\"x\":1}', '/fire', 'POST', ?1, 0, '{\"id\":999}', ?2, ?2)",
         rusqlite::params![pd, now],
     )
     .unwrap();
@@ -1314,7 +1327,7 @@ fn waiter_attempt_consistency_does_not_substitute_newer_attempt_on_aborted_local
     );
     assert_eq!(insp.exit_code, 0);
     let data = insp.data.unwrap();
-    assert_eq!(data["work"]["disposition"], "dispatched_unverified");
+    assert_eq!(data["work"]["disposition"], "http_success_validated");
     assert_eq!(data["work"]["attempts"].as_array().unwrap().len(), 2);
 
     drop(daemon);
@@ -1386,19 +1399,21 @@ fn cli_rejects_malformed_json_flag_supports_512k_frame_and_latches_admin_faults(
 
     let missing_att = daemon.handle_admin_request(
         euid(),
-        AdminRequest::ResolveAccepted {
+        AdminRequest::ResolveExecuted {
             attempt_ref: "att-does-not-exist".into(),
             reason: "check".into(),
-            acceptance_id: None,
+            execution_id: None,
             confirm: true,
         },
     );
     assert_eq!(missing_att.exit_code, 3);
-    assert_eq!(missing_att.status, "not_found");
+    assert_eq!(missing_att.error_code(), Some("not_found"));
     assert_eq!(
         daemon
             .handle_admin_request(euid(), AdminRequest::Health)
-            .status,
+            .data
+            .as_ref()
+            .unwrap()["health"],
         "ok"
     );
 
@@ -1417,7 +1432,10 @@ fn cli_rejects_malformed_json_flag_supports_512k_frame_and_latches_admin_faults(
     );
     assert_eq!(pause_fail.exit_code, 4);
     let h_after = daemon.handle_admin_request(euid(), AdminRequest::Health);
-    assert_eq!(h_after.status, "needs_operator");
+    assert_eq!(
+        h_after.data.as_ref().unwrap()["health"],
+        serde_json::json!("needs_operator")
+    );
     assert!(h_after.data.unwrap()["storage_fault"].as_str().is_some());
 
     daemon.request_shutdown();
@@ -1623,7 +1641,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
         );
         let j: Value = serde_json::from_str(stdout.trim()).unwrap();
         assert_eq!(j["exit_code"], 1);
-        assert_eq!(j["ok"], false);
+        assert_eq!(j["contract_version"], 1);
         assert_eq!(j["next"], "fix_input");
     }
 
@@ -1648,7 +1666,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
     let stdin_out = stdin_child.wait_with_output().unwrap();
     assert_eq!(stdin_out.status.code(), Some(1));
     let j_stdin: Value = serde_json::from_slice(&stdin_out.stdout).unwrap();
-    assert_eq!(j_stdin["status"], "invalid_input");
+    assert_eq!(j_stdin["error"]["code"], "invalid_input");
     assert_eq!(j_stdin["next"], "fix_input");
 
     // Daemon-unavailable on both agent.sock and admin.sock returns exit 2 compact JSON.
@@ -1660,7 +1678,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
         assert_eq!(out.status.code(), Some(2), "cmd {cmd_args:?}");
         let j: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(j["exit_code"], 2);
-        assert_eq!(j["status"], "daemon_unavailable");
+        assert_eq!(j["error"]["code"], "daemon_unavailable");
         assert_eq!(j["next"], "retry_same_request");
     }
 
@@ -1791,7 +1809,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
         },
     );
     assert_eq!(hidden.exit_code, 3);
-    assert_eq!(hidden.status, "not_found");
+    assert_eq!(hidden.error_code(), Some("not_found"));
 
     // Agent inspect & admin inspect emit narrow views without raw internal storage fields.
     let agent_insp = daemon.handle_agent_request(
@@ -1859,11 +1877,12 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
             route: None,
             since_unix: None,
             limit: Some(201),
+            cursor: None,
             scope: spent::ipc::AgentListScope::Works,
         },
     );
     assert_eq!(bad_list.exit_code, 3);
-    assert_eq!(bad_list.status, "invalid_request");
+    assert_eq!(bad_list.error_code(), Some("invalid_request"));
 
     // Fill agent.sock to max_connections (1): agent.sock returns connection_limit,
     // while admin.sock STILL serves operator health and list --admin immediately (zero starvation).
@@ -1877,6 +1896,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
             route: None,
             since_unix: None,
             limit: Some(50),
+            cursor: None,
             scope: spent::ipc::AgentListScope::Works,
         },
         4096,
@@ -1885,7 +1905,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
     )
     .unwrap();
     assert_eq!(agent_full.exit_code, 2);
-    assert_eq!(agent_full.status, "connection_limit");
+    assert_eq!(agent_full.error_code(), Some("connection_limit"));
 
     let admin_ok = send_ipc_request(
         &canon.admin_socket,
@@ -1896,7 +1916,10 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
     )
     .unwrap();
     assert_eq!(admin_ok.exit_code, 0);
-    assert_eq!(admin_ok.status, "ok");
+    assert_eq!(
+        admin_ok.data.as_ref().unwrap()["health"],
+        serde_json::json!("ok")
+    );
 
     let admin_list = send_ipc_request(
         &canon.admin_socket,
@@ -1904,6 +1927,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
             route: None,
             since_unix: None,
             limit: Some(50),
+            cursor: None,
             scope: spent::ipc::AdminListScope::Works,
         },
         4096,
@@ -1913,7 +1937,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
     .unwrap();
     assert_eq!(admin_list.exit_code, 0);
     assert!(
-        !admin_list.data.unwrap()["works"]
+        !admin_list.data.unwrap()["items"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -1926,12 +1950,13 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
             route: None,
             since_unix: None,
             limit: Some(50),
+            cursor: None,
             scope: spent::ipc::AgentListScope::Works,
         },
     );
     assert_eq!(other_agent_list.exit_code, 0);
     assert!(
-        other_agent_list.data.unwrap()["works"]
+        other_agent_list.data.unwrap()["items"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -1971,7 +1996,7 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
         },
     );
     assert_eq!(sender_capped.exit_code, 2);
-    assert_eq!(sender_capped.status, "sender_limit");
+    assert_eq!(sender_capped.error_code(), Some("sender_limit"));
     assert_eq!(sender_capped.next, spent::ipc::NextAction::RetrySameRequest);
 
     let settled_replay = daemon.handle_agent_request(
@@ -1984,7 +2009,10 @@ fn cli_contract_capabilities_projections_isolation_and_non_starvation() {
         },
     );
     assert_eq!(settled_replay.exit_code, 0);
-    assert_eq!(settled_replay.replayed, Some(true));
+    assert_eq!(
+        settled_replay.data.as_ref().unwrap()["replayed"],
+        serde_json::json!(true)
+    );
 
     let _ = tx_rel.send(());
     assert_eq!(inflight.join().unwrap().exit_code, 0);
@@ -2143,15 +2171,18 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
         .to_owned();
     let op_acc = daemon.handle_admin_request(
         euid(),
-        AdminRequest::ResolveAccepted {
+        AdminRequest::ResolveExecuted {
             attempt_ref: att_05.clone(),
             reason: "confirmed manually".into(),
-            acceptance_id: None,
+            execution_id: None,
             confirm: true,
         },
     );
     assert_eq!(op_acc.exit_code, 0);
-    assert_eq!(op_acc.status, "accepted");
+    assert_eq!(
+        op_acc.data.as_ref().unwrap()["attempt"]["state"],
+        serde_json::json!("execution_confirmed")
+    );
 
     mock.push(SecAction::BlindLookup);
     let strengthened = daemon.handle_admin_request(
@@ -2161,9 +2192,12 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
         },
     );
     assert_eq!(strengthened.exit_code, 0);
-    assert_eq!(strengthened.status, "accepted");
     assert_eq!(
-        strengthened.data.unwrap()["attempt"]["acceptance_id"],
+        strengthened.data.as_ref().unwrap()["attempt"]["state"],
+        serde_json::json!("execution_confirmed")
+    );
+    assert_eq!(
+        strengthened.data.unwrap()["attempt"]["execution_id"],
         "real-upstream-id-55"
     );
 
@@ -2187,6 +2221,7 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
         euid(),
         AdminRequest::InspectWork {
             work_key: "r1-17-wk".into(),
+            cursor: None,
         },
     );
     let evs = adm_17.data.unwrap()["work"]["evidence"]
@@ -2223,8 +2258,8 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
             )
             .unwrap();
         db.execute(
-            "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix)
-             VALUES ('w-r103', 'r1-03-wk', 'fire_strict', ?1, ?2, ?3, 0, ?4, ?5, ?5)",
+            "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, action_basis, attempt_count, local_abort_count, created_at_unix, updated_at_unix)
+             VALUES ('w-r103', 'r1-03-wk', 'fire_strict', ?1, ?2, ?3, 0, ?4, 'after_local_abort', 1, 1, ?5, ?5)",
             rusqlite::params![bfp, idig, pdig, i64::from(euid()), now],
         )
         .unwrap();
@@ -2261,7 +2296,10 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
         },
     );
     assert_eq!(blocked_call.exit_code, 2);
-    assert_eq!(blocked_call.status, "reconciliation_in_progress");
+    assert_eq!(
+        blocked_call.error_code(),
+        Some("reconciliation_in_progress")
+    );
     assert_eq!(blocked_call.next, spent::ipc::NextAction::Inspect);
     let _ = tx_rel.send(());
     let _ = h_lk.join().unwrap();
@@ -2311,7 +2349,7 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
         repeat_429.exit_code, 4,
         "unknown work repeated during restricted restart must return exit 4, got {repeat_429:?}"
     );
-    assert_eq!(repeat_429.status, "unknown");
+    assert_eq!(repeat_429.error_code(), Some("outcome_unknown"));
 
     // Changing a mutation route to a read route and attempting resolve --replace must refuse.
     assert_eq!(
@@ -2320,6 +2358,7 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
             AdminRequest::ResolveNotExecuted {
                 attempt_ref: att_04.clone(),
                 reason: "proven not executed".into(),
+                close: false,
                 confirm: true,
             },
         )
@@ -2356,7 +2395,7 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
         },
     );
     assert_eq!(bad_replace.exit_code, 3);
-    assert_eq!(bad_replace.status, "invalid_route_kind");
+    assert_eq!(bad_replace.error_code(), Some("invalid_route_kind"));
     assert_eq!(mock.hits.load(Ordering::Acquire), hits_before_r101);
     drop(d3);
 
@@ -2418,29 +2457,37 @@ fn security_regressions_replace_kind_reconcile_race_unknown_reboot_unattested_st
     );
     assert_eq!(insp7.exit_code, 0);
     assert_eq!(insp7.next, spent::ipc::NextAction::OperatorRequired);
-    assert_eq!(insp7.data.unwrap()["work"]["disposition"], "unknown");
+    assert_eq!(
+        insp7.data.unwrap()["work"]["disposition"],
+        "outcome_unknown"
+    );
     let list7 = d7.handle_agent_request(
         euid(),
         AgentRequest::List {
             route: None,
             since_unix: None,
             limit: Some(10),
+            cursor: None,
             scope: spent::ipc::AgentListScope::Works,
         },
     );
-    assert_eq!(list7.data.unwrap()["works"][0]["disposition"], "unknown");
+    assert_eq!(
+        list7.data.unwrap()["items"][0]["disposition"],
+        "outcome_unknown"
+    );
     let list7_unres = d7.handle_agent_request(
         euid(),
         AgentRequest::List {
             route: None,
             since_unix: None,
             limit: Some(10),
+            cursor: None,
             scope: spent::ipc::AgentListScope::UnresolvedWorks,
         },
     );
     assert_eq!(
-        list7_unres.data.unwrap()["works"][0]["disposition"],
-        "unknown"
+        list7_unres.data.unwrap()["items"][0]["disposition"],
+        "outcome_unknown"
     );
     drop(d7);
 
@@ -2551,7 +2598,7 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
         },
     );
     assert_eq!(r_unb.exit_code, 2);
-    assert_eq!(r_unb.status, "unbound");
+    assert_eq!(r_unb.error_code(), Some("unbound"));
     assert_eq!(r_unb.next, spent::ipc::NextAction::OperatorRequired);
     assert!(r_unb.retry_after.is_none());
     assert_eq!(mock.read_hits.load(Ordering::Acquire), 0);
@@ -2572,7 +2619,9 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
     assert_eq!(
         daemon
             .handle_admin_request(euid(), AdminRequest::Health)
-            .status,
+            .data
+            .as_ref()
+            .unwrap()["health"],
         "ok"
     );
 
@@ -2600,7 +2649,7 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
         },
     );
     assert_eq!(r_paused.exit_code, 2);
-    assert_eq!(r_paused.status, "paused");
+    assert_eq!(r_paused.error_code(), Some("paused"));
     assert_eq!(r_paused.next, spent::ipc::NextAction::OperatorRequired);
     assert!(r_paused.retry_after.is_none());
     assert_eq!(mock.read_hits.load(Ordering::Acquire), 0);
@@ -2623,7 +2672,7 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
         },
     );
     assert_eq!(r_drop.exit_code, 2);
-    assert_eq!(r_drop.status, "connection_lost");
+    assert_eq!(r_drop.error_code(), Some("connection_lost"));
     assert_eq!(r_drop.next, spent::ipc::NextAction::RetrySameRequest);
     assert_eq!(r_drop.retry_after, Some(1));
 
@@ -2643,7 +2692,7 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
         },
     );
     assert_eq!(r_bad_assert.exit_code, 3);
-    assert_eq!(r_bad_assert.status, "read_contract_violation");
+    assert_eq!(r_bad_assert.error_code(), Some("read_contract_violation"));
     assert_eq!(r_bad_assert.next, spent::ipc::NextAction::OperatorRequired);
     let read_usable = |h: &IpcResponse| -> u64 {
         h.data.as_ref().unwrap()["request_activity"]["categories"]
@@ -2695,11 +2744,14 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
             },
         );
         assert_eq!(r_big.exit_code, 3);
-        assert_eq!(r_big.status, "response_too_large");
+        assert_eq!(r_big.error_code(), Some("response_too_large"));
         assert_eq!(r_big.next, spent::ipc::NextAction::FixInput);
     }
     let h_after_huge = daemon.handle_admin_request(euid(), AdminRequest::Health);
-    assert_eq!(h_after_huge.status, "ok");
+    assert_eq!(
+        h_after_huge.data.as_ref().unwrap()["health"],
+        serde_json::json!("ok")
+    );
 
     // Oversized 429 preserves Retry-After restriction across restart without tripping outage breaker!
     mock.push(SecAction::Respond {
@@ -2717,7 +2769,7 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
         },
     );
     assert_eq!(r_big_429.exit_code, 3);
-    assert_eq!(r_big_429.status, "response_too_large");
+    assert_eq!(r_big_429.error_code(), Some("response_too_large"));
     assert_eq!(r_big_429.data.as_ref().unwrap()["http_status"], 429);
     drop(daemon);
 
@@ -2730,7 +2782,10 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
         false
     );
     let h_wait = daemon2.handle_admin_request(euid(), AdminRequest::Health);
-    assert_eq!(h_wait.status, "waiting");
+    assert_eq!(
+        h_wait.data.as_ref().unwrap()["health"],
+        serde_json::json!("waiting")
+    );
     assert_eq!(
         h_wait.data.as_ref().unwrap()["binding_verified_this_boot"],
         false
@@ -2745,7 +2800,7 @@ fn read_lifecycle_error_semantics_and_oversized_breaker_separation() {
         },
     );
     assert_eq!(r_restr.exit_code, 2);
-    assert_eq!(r_restr.status, "traffic_restricted");
+    assert_eq!(r_restr.error_code(), Some("traffic_restricted"));
     drop(daemon2);
 
     let _ = std::fs::remove_dir_all(&base);
@@ -2873,7 +2928,7 @@ fn oversubscribed_cli_and_ipc_zero_false_exit4_and_zero_broken_pipe() {
         match resp.exit_code {
             0 => ok_count += 1,
             2 => {
-                assert_eq!(resp.status, "connection_limit");
+                assert_eq!(resp.error_code(), Some("connection_limit"));
                 assert_eq!(resp.next, spent::ipc::NextAction::RetrySameRequest);
                 limit_count += 1;
             }
@@ -2956,7 +3011,7 @@ fn oversubscribed_cli_and_ipc_zero_false_exit4_and_zero_broken_pipe() {
         match code {
             0 => cli_ok += 1,
             2 => {
-                assert_eq!(j["status"], "connection_limit");
+                assert_eq!(j["error"]["code"], "connection_limit");
                 assert_eq!(j["next"], "retry_same_request");
                 cli_lim += 1;
             }
@@ -3141,8 +3196,8 @@ response = "json"
 
     let (c755, j755) = run_cli(&["check"]);
     assert_eq!(c755, 1);
-    assert_eq!(j755["ok"], json!(false));
-    assert_eq!(j755["status"], json!("invalid_root"));
+    assert_eq!(j755["contract_version"], json!(1));
+    assert_eq!(j755["error"]["code"], json!("invalid_root"));
     assert_eq!(j755["next"], json!("fix_input"));
     assert_eq!(j755["data"]["guarantees"]["duplicate_fence"], json!(false));
     assert_eq!(j755["data"]["origin"], json!("https://api.axox.example"));
@@ -3152,24 +3207,24 @@ response = "json"
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (c700, j700) = run_cli(&["check"]);
     assert_eq!(c700, 0);
-    assert_eq!(j700["ok"], json!(true));
-    assert_eq!(j700["status"], json!("ok"));
+    assert_eq!(j700["contract_version"], json!(1));
+    assert!(j700.get("error").is_none());
     assert_eq!(j700["data"]["guarantees"]["duplicate_fence"], json!(true));
 
     let (ci1, ji1) = run_cli(&["init"]);
     assert_eq!(ci1, 0);
-    assert_eq!(ji1["status"], json!("unbound"));
+    assert_eq!(ji1["data"]["lifecycle"], json!("unbound"));
     assert_eq!(ji1["next"], json!("operator_required"));
 
     let (ci2, ji2) = run_cli(&["init"]);
     assert_eq!(ci2, 1);
-    let err_i2 = ji2["error"].as_str().unwrap();
+    let err_i2 = ji2["error"]["message"].as_str().unwrap();
     assert!(err_i2.contains("spent health") && err_i2.contains("spent run"));
 
     let (cadm_down, jadm_down) = run_cli(&["pause", "--reason", "offline"]);
     assert_eq!(cadm_down, 2);
     assert!(
-        jadm_down["directive"]
+        jadm_down["error"]["message"]
             .as_str()
             .unwrap()
             .contains("no operator command was sent")
@@ -3191,10 +3246,10 @@ response = "json"
 
     let (ch_unb, jh_unb) = run_cli(&["health"]);
     assert_eq!(ch_unb, 0);
-    assert_eq!(jh_unb["status"], json!("needs_operator"));
+    assert_eq!(jh_unb["data"]["health"], json!("needs_operator"));
     assert_eq!(jh_unb["next"], json!("operator_required"));
     assert!(
-        jh_unb["directive"]
+        jh_unb["data"]["note"]
             .as_str()
             .unwrap()
             .contains("spent resume")
@@ -3216,7 +3271,7 @@ response = "json"
         r#"{"x":1}"#,
     ]);
     assert_eq!(cm_unb, 2);
-    assert_eq!(jm_unb["status"], json!("unbound"));
+    assert_eq!(jm_unb["error"]["code"], json!("unbound"));
     assert_eq!(jm_unb["next"], json!("operator_required"));
     assert!(jm_unb.get("retry_after").is_none());
 
@@ -3227,9 +3282,9 @@ response = "json"
 
     let (ch_ok, jh_ok) = run_cli(&["health"]);
     assert_eq!(ch_ok, 0);
-    assert_eq!(jh_ok["status"], json!("ok"));
+    assert_eq!(jh_ok["data"]["health"], json!("ok"));
     assert_eq!(jh_ok["next"], json!("done"));
-    assert!(jh_ok.get("directive").is_none());
+    assert!(jh_ok["data"].get("note").is_none());
 
     let (cp, _) = run_cli(&["pause", "--reason", "PRIVATE_PAUSE_REASON_8841"]);
     assert_eq!(cp, 0);
@@ -3243,15 +3298,15 @@ response = "json"
         r#"{"x":1}"#,
     ]);
     assert_eq!(cm_paused, 2);
-    assert_eq!(jm_paused["status"], json!("paused"));
+    assert_eq!(jm_paused["error"]["code"], json!("paused"));
     assert_eq!(jm_paused["next"], json!("operator_required"));
     assert!(jm_paused.get("retry_after").is_none());
 
     let (ch_paused, jh_paused) = run_cli(&["health"]);
     assert_eq!(ch_paused, 0);
-    assert_eq!(jh_paused["status"], json!("needs_operator"));
+    assert_eq!(jh_paused["data"]["health"], json!("needs_operator"));
     assert!(
-        jh_paused["directive"]
+        jh_paused["data"]["note"]
             .as_str()
             .unwrap()
             .contains("pause_reason")
@@ -3262,14 +3317,14 @@ response = "json"
 
     let (ch_flag, jh_flag) = run_cli(&["call", "fire", "--work-key", "-h", "--json", r#"{"x":1}"#]);
     assert_eq!(ch_flag, 1);
-    assert_eq!(jh_flag["status"], json!("invalid_arguments"));
+    assert_eq!(jh_flag["error"]["code"], json!("invalid_arguments"));
     assert_eq!(jh_flag["next"], json!("fix_input"));
     assert_eq!(post_hits.load(Ordering::SeqCst), 0);
 
     let (c_bad_route, j_bad_route) = run_cli(&["call", "nope"]);
     assert_eq!(c_bad_route, 3);
     assert!(
-        j_bad_route["error"]
+        j_bad_route["error"]["message"]
             .as_str()
             .unwrap()
             .contains("spent capabilities")
@@ -3285,7 +3340,7 @@ response = "json"
     ]);
     assert_eq!(c_bad_param, 3);
     assert!(
-        j_bad_param["error"]
+        j_bad_param["error"]["message"]
             .as_str()
             .unwrap()
             .contains("spent capabilities")
@@ -3300,22 +3355,27 @@ response = "json"
         r#"{"x":1}"#,
     ]);
     assert_eq!(c_unk, 4);
-    assert_eq!(j_unk["status"], json!("unknown"));
-    assert_eq!(j_unk["directive"], json!(spent::ipc::UNCERTAIN_DIRECTIVE));
+    assert_eq!(j_unk["error"]["code"], json!("outcome_unknown"));
+    assert!(
+        j_unk["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(spent::ipc::UNCERTAIN_DIRECTIVE)
+    );
     let att_ref = j_unk["data"]["attempt_ref"].as_str().unwrap().to_owned();
 
     let (ch_unk, jh_unk) = run_cli(&["health"]);
     assert_eq!(ch_unk, 0);
-    assert_eq!(jh_unk["status"], json!("needs_operator"));
+    assert_eq!(jh_unk["data"]["health"], json!("needs_operator"));
     assert!(
-        jh_unk["directive"]
+        jh_unk["data"]["note"]
             .as_str()
             .unwrap()
             .contains("1 unresolved attempt; run `spent list --admin --unresolved`.")
     );
     let (cl_unk, jl_unk) = run_cli(&["list", "--admin", "--unresolved"]);
     assert_eq!(cl_unk, 0);
-    assert_eq!(jl_unk["data"]["works"][0]["work_key"], json!("wk-unk-500"));
+    assert_eq!(jl_unk["data"]["items"][0]["work_key"], json!("wk-unk-500"));
 
     let (c_ne, j_ne) = run_cli(&[
         "resolve",
@@ -3340,9 +3400,9 @@ response = "json"
         r#"{"x":1}"#,
     ]);
     assert_eq!(c_rep_req, 3);
-    assert_eq!(j_rep_req["status"], json!("replacement_required"));
+    assert_eq!(j_rep_req["error"]["code"], json!("replacement_required"));
     assert!(
-        j_rep_req["error"]
+        j_rep_req["error"]["message"]
             .as_str()
             .unwrap()
             .contains("spent resolve --replace")
@@ -3351,9 +3411,9 @@ response = "json"
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (ch_755, jh_755) = run_cli(&["health"]);
     assert_eq!(ch_755, 0);
-    assert_eq!(jh_755["status"], json!("needs_operator"));
+    assert_eq!(jh_755["data"]["health"], json!("needs_operator"));
     assert!(
-        jh_755["directive"]
+        jh_755["data"]["note"]
             .as_str()
             .unwrap()
             .contains("fails custody checks")
@@ -3416,11 +3476,11 @@ response = "json"
     let anchor_dir = home.join(".spent-targets");
     let prefix = sha256_hex(canon.path.to_string_lossy().as_bytes())[..32].to_owned();
     let witness_raw = std::fs::read(anchor_dir.join(format!("{prefix}.witness"))).unwrap();
-    let witness_json_str = std::str::from_utf8(&witness_raw[b"SPENT-WITNESS-2\n".len()..])
+    let witness_json_str = std::str::from_utf8(&witness_raw[b"SPENT-WITNESS-3\n".len()..])
         .unwrap()
         .trim_end();
     let prev_witness_digest =
-        spent::json_strict::sha256_hex_parts(&[b"spent.witness.v1\0", witness_json_str.as_bytes()]);
+        spent::json_strict::sha256_hex_parts(&[b"spent.witness.v2\0", witness_json_str.as_bytes()]);
 
     let db = rusqlite::Connection::open(root.join("effects.sqlite3")).unwrap();
     let now_u = spent::os::now_unix_secs();
@@ -3433,8 +3493,8 @@ response = "json"
         .unwrap();
     let dummy_dig = "a".repeat(64);
     db.execute(
-        "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix)
-         VALUES ('w-orph', 'wk-orph-rec', 'fire', ?1, ?2, ?2, 0, ?3, ?4, ?4)",
+        "INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, action_basis, attempt_count, local_abort_count, created_at_unix, updated_at_unix)
+         VALUES ('w-orph', 'wk-orph-rec', 'fire', ?1, ?2, ?2, 0, ?3, 'admitted', 1, 0, ?4, ?4)",
         rusqlite::params![bfp, dummy_dig, i64::from(spent::os::euid()), now_u],
     )
     .unwrap();
@@ -3650,7 +3710,7 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
 
     let (rc_unk, v_unk) = run_prev(&gh_root, &["missing_route"], None);
     assert_eq!(
-        (rc_unk, v_unk["status"].as_str()),
+        (rc_unk, v_unk["error"]["code"].as_str()),
         (1, Some("unknown_route"))
     );
     let (rc_badp, v_badp) = run_prev(
@@ -3659,10 +3719,10 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
         None,
     );
     assert_eq!(
-        (rc_badp, v_badp["status"].as_str()),
+        (rc_badp, v_badp["error"]["code"].as_str()),
         (1, Some("invalid_request"))
     );
-    let err_txt = v_badp["error"].as_str().unwrap();
+    let err_txt = v_badp["error"]["message"].as_str().unwrap();
     assert!(err_txt.contains("target.toml") && !err_txt.contains("spent capabilities"));
     assert_eq!(
         run_prev(&gh_root, &["post_comment", "--work-key", "k1"], None).0,
@@ -3710,7 +3770,7 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
             &["list_payment_intents", "--stdin"],
             Some(&too_big)
         )
-        .1["status"],
+        .1["error"]["code"],
         "invalid_input"
     );
     assert_eq!(
@@ -3719,13 +3779,13 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
             &["list_payment_intents", "--stdin"],
             Some(&[0xff, 0xfe])
         )
-        .1["status"],
+        .1["error"]["code"],
         "invalid_input"
     );
 
     let qp_root = write_root(
         "qp",
-        "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\nsystemd_credential = \"tok\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.del]\nkind = \"mutation\"\nmethod = \"DELETE\"\npath = \"/items/{id}\"\npath_params = { id = \"positive_integer\" }\nbody_encoding = \"none\"\nsuccess_statuses = [204]\nresponse = \"empty\"\n[routes.del.query_params]\nforce = \"boolean\"\n[routes.del.lookup]\npath = \"/events\"\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nacceptance_id_pointer = \"/id\"\n",
+        "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\nsystemd_credential = \"tok\"\nquery_param_name = \"api_key\"\nallow_query_secret = true\n[routes.del]\nkind = \"mutation\"\nmethod = \"DELETE\"\npath = \"/items/{id}\"\npath_params = { id = \"positive_integer\" }\nbody_encoding = \"none\"\nsuccess_statuses = [204]\nresponse = \"empty\"\n[routes.del.query_params]\nforce = \"boolean\"\n[routes.del.lookup]\npath = \"/events\"\ncorrelation_header = \"X-Corr\"\nmatch_attempt_ref_pointer = \"/ref\"\nexecution_id_pointer = \"/id\"\n",
     );
     let (rc_qp1, v_qp1) = run_prev(&qp_root, &["del", "--json", r#"{"id":5}"#], None);
     assert_eq!(rc_qp1, 0);
@@ -3779,7 +3839,7 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
     std::fs::create_dir_all(&sym_root).unwrap();
     symlink(hdr_root.join("target.toml"), sym_root.join("target.toml")).unwrap();
     assert_eq!(
-        run_prev(&sym_root, &["ping"], None).1["status"],
+        run_prev(&sym_root, &["ping"], None).1["error"]["code"],
         "config_error"
     );
 
@@ -3793,7 +3853,7 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
             .success()
     );
     assert_eq!(
-        run_prev(&fifo_root, &["ping"], None).1["status"],
+        run_prev(&fifo_root, &["ping"], None).1["error"]["code"],
         "config_error"
     );
 
@@ -3801,7 +3861,7 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
     std::fs::create_dir_all(&big_root).unwrap();
     std::fs::write(big_root.join("target.toml"), vec![b'#'; 1024 * 1024 + 10]).unwrap();
     assert_eq!(
-        run_prev(&big_root, &["ping"], None).1["status"],
+        run_prev(&big_root, &["ping"], None).1["error"]["code"],
         "config_error"
     );
 
@@ -3813,7 +3873,7 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
                 .unwrap();
             assert_eq!(out.status.code(), Some(1), "{sub} on {bad_root:?}");
             let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(v["status"], "config_error", "{sub} on {bad_root:?}");
+            assert_eq!(v["error"]["code"], "config_error", "{sub} on {bad_root:?}");
         }
         let canon = canonicalize_root_and_check_sockets(bad_root).unwrap();
         assert!(
@@ -3825,7 +3885,7 @@ fn preview_offline_parity_config_guards_and_error_contracts() {
     let empty_root = base.join("empty");
     std::fs::create_dir_all(&empty_root).unwrap();
     assert_eq!(
-        run_prev(&empty_root, &["ping"], None).1["status"],
+        run_prev(&empty_root, &["ping"], None).1["error"]["code"],
         "config_error"
     );
     let _ = std::fs::set_permissions(
@@ -3908,7 +3968,7 @@ fn linux_notify_socket_readiness_stopping_and_failure_cleanup() {
             return false;
         }
         let hv: Value = serde_json::from_slice(&stdout).unwrap();
-        hv["status"] == "needs_operator" && hv["data"]["lifecycle"] == "unbound"
+        hv["data"]["health"] == "needs_operator" && hv["data"]["lifecycle"] == "unbound"
     };
 
     let check_notify_cycle = |sock: &UnixDatagram, notify_val: &str| {
@@ -4094,7 +4154,7 @@ ttl_secs = 600
         .unwrap();
     assert_eq!(out_chk_0700.status.code(), Some(1));
     let v_chk: Value = serde_json::from_slice(&out_chk_0700.stdout).unwrap();
-    assert_eq!(v_chk["status"], "config_error");
+    assert_eq!(v_chk["error"]["code"], "config_error");
     assert_eq!(
         v_chk["data"]["reason"],
         "approval_requires_distinct_agent_uid"
@@ -4145,7 +4205,7 @@ ttl_secs = 600
         .unwrap();
     assert_eq!(out_prev_bad.status.code(), Some(1));
     let v_prev_bad: Value = serde_json::from_slice(&out_prev_bad.stdout).unwrap();
-    assert_eq!(v_prev_bad["status"], "work_key_mismatch");
+    assert_eq!(v_prev_bad["error"]["code"], "work_key_mismatch");
 
     lchown_gid(&root, alt_gid).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o710)).unwrap();
@@ -4158,7 +4218,11 @@ ttl_secs = 600
             "https://api.example.com",
             "unbound",
             &pd,
-            Some(("amount", "currency", "usd")),
+            Some(spent::storage::SumDomainSpec::BodyField {
+                field: "amount",
+                unit_field: "currency",
+                unit_value: "usd",
+            }),
             Some(&anchor),
         )
         .unwrap(),
@@ -4204,7 +4268,10 @@ ttl_secs = 600
         );
     }
     let h_sat = d.handle_admin_request(op_uid, AdminRequest::Health);
-    assert_eq!(h_sat.status, "needs_operator");
+    assert_eq!(
+        h_sat.data.as_ref().unwrap()["health"],
+        serde_json::json!("needs_operator")
+    );
     assert_eq!(
         h_sat.data.as_ref().unwrap()["approvals"]["pending"]["count"],
         64
@@ -4220,7 +4287,7 @@ ttl_secs = 600
         },
     );
     assert_eq!(over.exit_code, 3);
-    assert_eq!(over.status, "approval_capacity_exceeded");
+    assert_eq!(over.error_code(), Some("approval_capacity_exceeded"));
 
     let denied_ref = refs.pop().unwrap();
     let d_resp = d.handle_admin_request(
@@ -4242,7 +4309,7 @@ ttl_secs = 600
         },
     );
     assert_eq!(after_deny.exit_code, 2);
-    assert_eq!(after_deny.status, "approval_pending");
+    assert_eq!(after_deny.error_code(), Some("approval_pending"));
 
     let list_p = d.handle_admin_request(
         op_uid,
@@ -4250,12 +4317,13 @@ ttl_secs = 600
             route: Some("pay".into()),
             since_unix: None,
             limit: Some(200),
+            cursor: None,
             scope: AdminListScope::PendingApprovals,
         },
     );
     assert_eq!(list_p.exit_code, 0);
     assert_eq!(
-        list_p.data.as_ref().unwrap()["approvals"]
+        list_p.data.as_ref().unwrap()["items"]
             .as_array()
             .unwrap()
             .len(),
@@ -4289,15 +4357,15 @@ fn clean_break_negative_matrix_and_tamper_defenses() {
         .unwrap();
     assert_eq!(leg_chk.status.code(), Some(1));
     let leg_v: Value = serde_json::from_slice(&leg_chk.stdout).unwrap();
-    assert_eq!(leg_v["status"], "config_error");
+    assert_eq!(leg_v["error"]["code"], "config_error");
 
-    let mut v2_preface = encode_server_preface(AdmissionCode::Ready, 4096);
-    v2_preface[4] = 2;
+    let mut v3_preface = encode_server_preface(AdmissionCode::Ready, 4096);
+    v3_preface[4] = 3;
     assert!(matches!(
-        decode_server_preface(v2_preface),
+        decode_server_preface(v3_preface),
         Err(FrameError::UnsupportedProtocolVersion {
-            found: 2,
-            expected: 3
+            found: 3,
+            expected: 4
         })
     ));
 
@@ -4327,7 +4395,8 @@ fn clean_break_negative_matrix_and_tamper_defenses() {
     for bad_witness in [
         b"{\"authority_uuid\":\"old\"}\n".as_slice(),
         b"SPENT-WITNESS-1\n{}\n".as_slice(),
-        b"SPENT-WITNESS-2".as_slice(),
+        b"SPENT-WITNESS-2\n{}\n".as_slice(),
+        b"SPENT-WITNESS-3".as_slice(),
     ] {
         std::fs::write(&witness_path, bad_witness).unwrap();
         let err = AuthorityStore::open_existing(&canon.path, Some(&anchor))
@@ -4569,7 +4638,7 @@ ttl_secs = 600
         String::from_utf8_lossy(&agent_out.stderr)
     );
     let av: Value = serde_json::from_slice(&agent_out.stdout).unwrap();
-    assert_eq!(av["status"], "approval_pending");
+    assert_eq!(av["error"]["code"], "approval_pending");
     let aref = av["data"]["approval_ref"].as_str().unwrap().to_owned();
 
     let nobody_admin = Command::new("sudo")
@@ -4633,5 +4702,237 @@ ttl_secs = 600
         home.join(".spent-targets")
             .join(format!("{prefix}.witness")),
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn hostile_wire_refusal_strictness_and_witness_fault() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut_hits = Arc::new(AtomicUsize::new(0));
+    let raw_replies: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+    let stop_c = Arc::clone(&stop);
+    let hits_c = Arc::clone(&mut_hits);
+    let replies_c = Arc::clone(&raw_replies);
+    listener.set_nonblocking(true).unwrap();
+    let srv = thread::spawn(move || {
+        while !stop_c.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let hits_t = Arc::clone(&hits_c);
+                    let replies_t = Arc::clone(&replies_c);
+                    thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                        let Some((first_line, _)) = read_req(&mut sock) else {
+                            return;
+                        };
+                        if first_line.starts_with("GET /user ") {
+                            let body = r#"{"id":"acct-w4"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes());
+                            return;
+                        }
+                        hits_t.fetch_add(1, Ordering::AcqRel);
+                        if let Some(raw) = replies_t.lock().unwrap().pop_front() {
+                            let _ = sock.write_all(&raw);
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let id = random_uuid_v4().unwrap();
+    let base = PathBuf::from(format!("/tmp/spent-hostile-wire-{}", &id[..8]));
+    let root = base.join("r");
+    let anchor = base.join("a");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg_str = format!(
+        r#"[target]
+origin = "https://api.example.test"
+identity_path = "/user"
+identity_pointer = "/id"
+loopback_relay = "http://{addr}"
+
+[target.limits]
+max_unresolved_attempts = 32
+
+[routes.pay]
+kind = "mutation"
+method = "POST"
+path = "/v1/pay"
+body_allowed = ["amount"]
+body_required = ["amount"]
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+
+[routes.pay.refusal]
+statuses = [402]
+[routes.pay.refusal.assert_json]
+"/error/type" = "card_error"
+"/error/payment_intent/status" = "requires_payment_method"
+"/error/payment_intent/amount_received" = 0
+"#
+    );
+    std::fs::write(root.join("target.toml"), &cfg_str).unwrap();
+    std::fs::set_permissions(
+        root.join("target.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let pd = "0".repeat(64);
+    let canon = canonicalize_root_and_check_sockets(&root).unwrap();
+    drop(
+        AuthorityStore::init(
+            &canon.path,
+            "https://api.example.test",
+            "none",
+            &pd,
+            None,
+            Some(&anchor),
+        )
+        .unwrap(),
+    );
+
+    let daemon = TargetDaemon::open(canon.clone(), Some(&anchor)).unwrap();
+    let resume = daemon.handle_admin_request(euid(), AdminRequest::Resume);
+    assert_eq!(resume.exit_code, 0, "resume failed: {resume:?}");
+
+    let hostile_cases: [(&str, Vec<u8>); 6] = [
+        (
+            "wk-307",
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://evil.example.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ),
+        (
+            "wk-308",
+            b"HTTP/1.1 308 Permanent Redirect\r\nLocation: https://evil.example.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ),
+        (
+            "wk-gzip",
+            b"HTTP/1.1 201 Created\r\nContent-Encoding: gzip\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"id\":\"x\"}".to_vec(),
+        ),
+        (
+            "wk-402-partial",
+            b"HTTP/1.1 402 Payment Required\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\":{\"type\":\"card_error\"}}".to_vec(),
+        ),
+        (
+            "wk-402-dupkey",
+            {
+                let b = br#"{"error":{"type":"card_error","payment_intent":{"status":"requires_payment_method","amount_received":50,"amount_received":0}}}"#;
+                format!(
+                    "HTTP/1.1 402 Payment Required\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    b.len()
+                )
+                .into_bytes()
+                .into_iter()
+                .chain(b.iter().copied())
+                .collect()
+            },
+        ),
+        (
+            "wk-402-trunc-rst",
+            b"HTTP/1.1 402 Payment Required\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"error\":{\"type\":\"card_error\"".to_vec(),
+        ),
+    ];
+    for (wk, raw) in hostile_cases {
+        raw_replies.lock().unwrap().push_back(raw);
+        let r = daemon.handle_agent_request(
+            euid(),
+            AgentRequest::Call {
+                route: "pay".into(),
+                work_key: Some(wk.into()),
+                params_json: r#"{"amount":100}"#.into(),
+                wait_secs: 5,
+            },
+        );
+        assert_eq!(
+            r.exit_code, 4,
+            "hostile wire case '{wk}' must settle outcome_unknown (exit 4): {r:?}"
+        );
+    }
+
+    let valid_402 = br#"{"error":{"type":"card_error","payment_intent":{"status":"requires_payment_method","amount_received":0}}}"#;
+    raw_replies.lock().unwrap().push_back(
+        format!(
+            "HTTP/1.1 402 Payment Required\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            valid_402.len()
+        )
+        .into_bytes()
+        .into_iter()
+        .chain(valid_402.iter().copied())
+        .collect(),
+    );
+    let hits_before_402 = mut_hits.load(Ordering::Acquire);
+    let ref_first = daemon.handle_agent_request(
+        euid(),
+        AgentRequest::Call {
+            route: "pay".into(),
+            work_key: Some("wk-402-valid".into()),
+            params_json: r#"{"amount":100}"#.into(),
+            wait_secs: 5,
+        },
+    );
+    assert_eq!(ref_first.exit_code, 3);
+    assert_eq!(ref_first.error_code(), Some("upstream_refused"));
+    assert_eq!(
+        ref_first.data.as_ref().unwrap()["replayed"],
+        serde_json::json!(false)
+    );
+    let ref_replay = daemon.handle_agent_request(
+        euid(),
+        AgentRequest::Call {
+            route: "pay".into(),
+            work_key: Some("wk-402-valid".into()),
+            params_json: r#"{"amount":100}"#.into(),
+            wait_secs: 5,
+        },
+    );
+    assert_eq!(ref_replay.exit_code, 3);
+    assert_eq!(ref_replay.error_code(), Some("upstream_refused"));
+    assert_eq!(
+        ref_replay.data.as_ref().unwrap()["replayed"],
+        serde_json::json!(true)
+    );
+    assert_eq!(mut_hits.load(Ordering::Acquire), hits_before_402 + 1);
+
+    std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let hits_before_ro = mut_hits.load(Ordering::Acquire);
+    let ro_resp = daemon.handle_agent_request(
+        euid(),
+        AgentRequest::Call {
+            route: "pay".into(),
+            work_key: Some("wk-witness-ro".into()),
+            params_json: r#"{"amount":100}"#.into(),
+            wait_secs: 2,
+        },
+    );
+    assert_eq!(
+        ro_resp.exit_code, 4,
+        "witness publication failure must fail closed with exit 4: {ro_resp:?}"
+    );
+    assert_eq!(mut_hits.load(Ordering::Acquire), hits_before_ro);
+    let h_fault = daemon.handle_admin_request(euid(), AdminRequest::Health);
+    assert_eq!(
+        h_fault.data.as_ref().unwrap()["health"],
+        serde_json::json!("needs_operator")
+    );
+    std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    drop(daemon);
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
     let _ = std::fs::remove_dir_all(&base);
 }

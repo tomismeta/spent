@@ -2,20 +2,22 @@
 
 use crate::os::{available_bytes, now_unix_secs, random_uuid_v4};
 use crate::policy_core::{
-    AllowanceCheckCore, check_allowance_debit_core, is_approval_expired_core,
+    AllowanceCheckCore, can_acquire_key_slot_core, can_admit_risk_slot_core,
+    check_allowance_debit_core, is_approval_expired_core, occupied_keys_core,
 };
 use crate::route::{
     IdempotencyKeyInput, PreparedRequest, RouteConfig, TargetLimits, derive_idempotency_key,
 };
 use crate::storage::approval::{
     ApprovalRow, FrozenRequest, consumed_approval_metadata_json, decode_and_verify_frozen_request,
-    load_approval_by_ref, load_approval_by_work_key, lookup_consumed_approval,
+    load_approval_by_ref, load_approval_by_work_key, load_tombstone_by_ref,
+    load_tombstone_by_work_key, lookup_consumed_approval,
 };
 use crate::storage::query::{load_attempts_tx, summarize_work};
 use crate::storage::{
     AdmissionDecision, AdmissionError, AttemptRecord, AuthorityRow, AuthorityStore,
     ClockWaterUpdate, LifecycleState, ReplacementError, WitnessedAction, WitnessedError,
-    apply_failed_evidence_overlay,
+    apply_failed_evidence_overlay, recompute_and_update_work_projection_tx,
 };
 use crate::work::{
     ApprovalActionCore, ApprovalLifecycleCore, ApprovalTransitionInputCore, AttemptStateKind,
@@ -71,6 +73,7 @@ pub(crate) struct ReplacementAdmissionRequest<'a> {
     pub prior_attempt_ref: &'a str,
     pub operator_uid: u32,
     pub configured_operator_uid: Option<u32>,
+    pub confirmed: bool,
     pub binding_fp: &'a str,
     pub policy_digest: &'a str,
     pub allowance: AllowanceLimits,
@@ -81,6 +84,7 @@ pub(crate) struct ReplacementAdmissionRequest<'a> {
     pub limits: &'a TargetLimits,
     pub traffic_deferral: Option<(u64, String)>,
     pub active_senders_at_limit: bool,
+    pub reconciling_works: &'a HashSet<String>,
 }
 
 pub(crate) struct ApprovedAdmissionRequest<'a> {
@@ -133,13 +137,42 @@ fn map_witnessed_admission_error(err: WitnessedError<String>) -> AdmissionError 
     }
 }
 
+pub(super) fn count_risk_slots_used_tx(tx: &Transaction<'_>) -> Result<u32, String> {
+    let used: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM attempts WHERE state IN ('admitted', 'outcome_unknown', 'disputed')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("count risk slots: {e}"))?;
+    u32::try_from(used).map_err(|_| format!("invalid risk slots count: {used}"))
+}
+
+pub(super) fn count_disjoint_live_pending_tx(
+    tx: &Transaction<'_>,
+    effective_now: i64,
+) -> Result<u64, String> {
+    let cnt: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM approvals a
+             WHERE a.state = 'pending'
+               AND a.expires_at_unix > ?1
+               AND NOT EXISTS (SELECT 1 FROM works w WHERE w.work_key = a.work_key)",
+            params![effective_now],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("count disjoint live pending approvals: {e}"))?;
+    u64::try_from(cnt).map_err(|_| format!("invalid pending reservation count: {cnt}"))
+}
+
 struct AdmissionGateContext<'a> {
     auth: &'a AuthorityRow,
     binding_fp: &'a str,
     limits: &'a TargetLimits,
     traffic_deferral: Option<(u64, String)>,
     free_bytes: u64,
-    check_new_work_capacity: bool,
+    key_already_counted: bool,
+    occupied_keys: u64,
     active_senders_at_limit: bool,
 }
 
@@ -163,27 +196,16 @@ fn check_target_admission_gates(
     if let Some((retry_after, reason)) = ctx.traffic_deferral {
         return Ok(Some((reason, None, retry_after)));
     }
-    let unresolved: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM attempts WHERE state IN ('unknown', 'disputed')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| format!("count unresolved: {e}"))?;
-    let unresolved = u32::try_from(unresolved)
-        .map_err(|_| format!("invalid unresolved attempt count: {unresolved}"))?;
-    if unresolved >= ctx.limits.max_unresolved_attempts {
+    let risk_slots = count_risk_slots_used_tx(tx)?;
+    if !can_admit_risk_slot_core(risk_slots, 0, ctx.limits.max_unresolved_attempts) {
         return Ok(Some(("max_unresolved_attempts_reached".into(), None, 30)));
     }
-    if ctx.check_new_work_capacity {
-        let total_works: i64 = tx
-            .query_row("SELECT COUNT(*) FROM works", [], |r| r.get(0))
-            .map_err(|e| format!("count works: {e}"))?;
-        let total_works =
-            u64::try_from(total_works).map_err(|_| format!("invalid work count: {total_works}"))?;
-        if total_works >= ctx.limits.max_work_keys {
-            return Ok(Some(("max_work_keys_reached".into(), None, 60)));
-        }
+    if !can_acquire_key_slot_core(
+        ctx.key_already_counted,
+        ctx.occupied_keys,
+        ctx.limits.max_work_keys,
+    ) {
+        return Ok(Some(("max_work_keys_reached".into(), None, 60)));
     }
     if ctx.free_bytes < ctx.limits.min_free_disk_bytes {
         return Ok(Some(("insufficient_free_disk_reserve".into(), None, 60)));
@@ -254,9 +276,9 @@ fn insert_admitted_attempt_tx(
             attempt_ref, work_id, revision, admission_seq, state,
             route_snapshot_json, request_canonical_json, resolved_path, method,
             idempotency_key, policy_digest, sum_debit, approval_ref, approved_by_uid,
-            receipt_fp, receipt_json, acceptance_id, nonexec_id,
+            receipt_fp, receipt_json, execution_id, execution_source, nonexec_id,
             lookup_count, created_at_unix, updated_at_unix
-         ) VALUES (?1, ?2, ?3, ?4, 'admitted', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, NULL, NULL, NULL, 0, ?14, ?14)",
+         ) VALUES (?1, ?2, ?3, ?4, 'admitted', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, NULL, NULL, NULL, NULL, 0, ?14, ?14)",
         params![
             ins.attempt_ref,
             ins.work_id,
@@ -275,6 +297,8 @@ fn insert_admitted_attempt_tx(
         ],
     )
     .map_err(|e| format!("attempt insert: {e}"))?;
+
+    recompute_and_update_work_projection_tx(tx, ins.work_id, ins.now)?;
 
     Ok(AttemptRecord {
         attempt_ref: ins.attempt_ref.to_owned(),
@@ -295,7 +319,8 @@ fn insert_admitted_attempt_tx(
         approved_by_uid: ins.approved_by_uid,
         receipt_fp: None,
         receipt_json: None,
-        acceptance_id: None,
+        execution_id: None,
+        execution_source: None,
         nonexec_id: None,
         lookup_count: 0,
         created_at_unix: ins.now,
@@ -309,6 +334,9 @@ impl AuthorityStore {
         req: OrdinaryAdmissionRequest<'_>,
     ) -> Result<AdmissionDecision, AdmissionError> {
         let root_path = self.root_path.clone();
+        let (committed_works, committed_disjoint_tombstones) = self
+            .committed_works_and_disjoint_tombstones()
+            .map_err(AdmissionError::PreCommit)?;
         enum Outcome {
             Admitted {
                 attempt: AttemptRecord,
@@ -319,9 +347,10 @@ impl AuthorityStore {
         }
 
         let res = self.run_witnessed_tx::<Outcome, String, _>(|tx, auth| {
-            let existing: Option<(String, String, String, String, String, u32, u32)> = tx
+            type ExistingWorkRow = (String, String, String, String, String, u32, u32, Option<i64>);
+            let existing: Option<ExistingWorkRow> = tx
                 .query_row(
-                    "SELECT work_id, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid
+                    "SELECT work_id, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, close_seal_seq
                      FROM works WHERE work_key = ?1",
                     params![req.work_key],
                     |r| {
@@ -333,6 +362,7 @@ impl AuthorityStore {
                             r.get(4)?,
                             r.get(5)?,
                             r.get(6)?,
+                            r.get(7)?,
                         ))
                     },
                 )
@@ -347,6 +377,7 @@ impl AuthorityStore {
                 ref pdig,
                 cur_rev,
                 stored_uid,
+                close_seq,
             )) = existing
             {
                 if stored_uid != req.caller_uid {
@@ -363,7 +394,7 @@ impl AuthorityStore {
                     )));
                 }
                 let atts = load_attempts_tx(tx, &wid, req.work_key, rname)?;
-                let sum = summarize_work(true, cur_rev, &atts, req.limits)?;
+                let sum = summarize_work(true, close_seq.is_some(), cur_rev, &atts, req.limits)?;
                 (
                     sum,
                     Some((wid, cur_rev)),
@@ -371,7 +402,7 @@ impl AuthorityStore {
                     Some((bfp.clone(), idig.clone())),
                 )
             } else {
-                let sum = summarize_work(false, 0, &[], req.limits)?;
+                let sum = summarize_work(false, false, 0, &[], req.limits)?;
                 (sum, None, Vec::new(), None)
             };
 
@@ -379,15 +410,15 @@ impl AuthorityStore {
 
             if matches!(
                 disposition,
-                WorkDisposition::Accepted | WorkDisposition::DispatchedUnverified
+                WorkDisposition::ExecutionConfirmed | WorkDisposition::HttpSuccessValidated
             ) {
                 let winning = attempts_for_work
                     .into_iter()
                     .rev()
                     .find(|a| {
-                        a.state == "accepted"
-                            || (disposition == WorkDisposition::DispatchedUnverified
-                                && a.state == "dispatched_unverified")
+                        a.state == "execution_confirmed"
+                            || (disposition == WorkDisposition::HttpSuccessValidated
+                                && a.state == "http_success_validated")
                     })
                     .ok_or_else(|| "missing positive attempt for settled work".to_owned())?;
                 return Ok(WitnessedAction::NoChange(Outcome::Other(
@@ -395,6 +426,17 @@ impl AuthorityStore {
                         disposition,
                         attempt: winning,
                     },
+                )));
+            }
+
+            if disposition == WorkDisposition::HttpRefusalValidated {
+                let refusing = attempts_for_work
+                    .into_iter()
+                    .rev()
+                    .find(|a| a.state == "http_refusal_validated")
+                    .ok_or_else(|| "missing refusal attempt for refused work".to_owned())?;
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::ReplayedRefusal { attempt: refusing },
                 )));
             }
 
@@ -418,37 +460,36 @@ impl AuthorityStore {
                 )));
             }
 
+            if let Some(tomb) = load_tombstone_by_work_key(tx, req.work_key)? {
+                if tomb.caller_uid != req.caller_uid {
+                    return Ok(WitnessedAction::NoChange(Outcome::Other(
+                        AdmissionDecision::Unauthorized,
+                    )));
+                }
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::Tombstoned {
+                        state: tomb.state,
+                        approval_ref: tomb.approval_ref,
+                    },
+                )));
+            }
+
+            let tx_now = req.effective_now.max(auth.clock_high_water_unix);
+
             if let Some(existing_app) = load_approval_by_work_key(tx, req.work_key)? {
-                let expired =
-                    is_approval_expired_core(req.effective_now, existing_app.expires_at_unix);
-                match existing_app.state.as_str() {
-                    "pending" if !expired => {
-                        if existing_app.caller_uid != req.caller_uid {
-                            return Ok(WitnessedAction::NoChange(Outcome::Other(
-                                AdmissionDecision::Unauthorized,
-                            )));
-                        }
+                let expired = is_approval_expired_core(tx_now, existing_app.expires_at_unix);
+                if existing_app.state == "pending" && !expired {
+                    if existing_app.caller_uid != req.caller_uid {
                         return Ok(WitnessedAction::NoChange(Outcome::Other(
-                            AdmissionDecision::WorkBindingConflict(format!(
-                                "work_key '{}' already has a pending approval for route '{}' with different parameters",
-                                req.work_key, existing_app.route
-                            )),
+                            AdmissionDecision::Unauthorized,
                         )));
                     }
-                    "denied" if !expired => {
-                        if existing_app.caller_uid != req.caller_uid {
-                            return Ok(WitnessedAction::NoChange(Outcome::Other(
-                                AdmissionDecision::Unauthorized,
-                            )));
-                        }
-                        return Ok(WitnessedAction::NoChange(Outcome::Other(
-                            AdmissionDecision::ApprovalDenied {
-                                approval_ref: existing_app.approval_ref,
-                                expires_at_unix: existing_app.expires_at_unix,
-                            },
-                        )));
-                    }
-                    _ => {}
+                    return Ok(WitnessedAction::NoChange(Outcome::Other(
+                        AdmissionDecision::WorkBindingConflict(format!(
+                            "work_key '{}' already has a pending approval for route '{}' with different parameters",
+                            req.work_key, existing_app.route
+                        )),
+                    )));
                 }
             }
 
@@ -482,6 +523,12 @@ impl AuthorityStore {
 
             let free_bytes = available_bytes(&root_path)
                 .map_err(|e| format!("statvfs free disk check failed: {e}"))?;
+            let disjoint_pending = count_disjoint_live_pending_tx(tx, tx_now)?;
+            let occupied_keys = occupied_keys_core(
+                committed_works,
+                committed_disjoint_tombstones,
+                disjoint_pending,
+            );
 
             if let Some((status, detail, retry_after_secs)) = check_target_admission_gates(
                 tx,
@@ -491,7 +538,8 @@ impl AuthorityStore {
                     limits: req.limits,
                     traffic_deferral: req.traffic_deferral,
                     free_bytes,
-                    check_new_work_capacity: work_id_opt.is_none(),
+                    key_already_counted: work_id_opt.is_some(),
+                    occupied_keys,
                     active_senders_at_limit: req.active_senders_at_limit,
                 },
             )? {
@@ -504,7 +552,7 @@ impl AuthorityStore {
                 )));
             }
 
-            let now = req.effective_now;
+            let now = tx_now;
             let next_seq = auth
                 .admission_seq
                 .checked_add(1)
@@ -532,8 +580,11 @@ impl AuthorityStore {
                     tx.execute(
                         "INSERT INTO works (
                             work_id, work_key, route, binding_fp, intent_digest, params_digest,
-                            current_revision, caller_uid, created_at_unix, updated_at_unix
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?8)",
+                            current_revision, caller_uid,
+                            close_seal_seq, closed_at_unix, closed_by_uid, close_reason, close_attempt_ref,
+                            action_basis, attempt_count, local_abort_count,
+                            created_at_unix, updated_at_unix
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, NULL, NULL, NULL, NULL, NULL, 'admitted', 0, 0, ?8, ?8)",
                         params![
                             wid,
                             req.work_key,
@@ -620,8 +671,11 @@ impl AuthorityStore {
         req: ReplacementAdmissionRequest<'_>,
     ) -> Result<AdmissionDecision, ReplacementError> {
         let free_bytes = available_bytes(&self.root_path).map_err(|e| {
-            ReplacementError::Refused(format!("statvfs free disk check failed: {e}"))
+            ReplacementError::StorageFault(format!("statvfs free disk check failed: {e}"))
         })?;
+        let (committed_works, committed_disjoint_tombstones) = self
+            .committed_works_and_disjoint_tombstones()
+            .map_err(ReplacementError::StorageFault)?;
 
         enum Outcome {
             Admitted {
@@ -632,17 +686,18 @@ impl AuthorityStore {
         }
 
         let res = self.run_witnessed_tx::<Outcome, ReplacementError, _>(|tx, auth| {
-            let (work_id, work_key, route_name, cur_rev, work_caller_uid, prior_state, prior_rev): (
+            let (work_id, work_key, route_name, cur_rev, work_caller_uid, close_seq, prior_state, prior_rev): (
                 String,
                 String,
                 String,
                 u32,
                 u32,
+                Option<i64>,
                 String,
                 u32,
             ) = tx
                 .query_row(
-                    "SELECT w.work_id, w.work_key, w.route, w.current_revision, w.caller_uid, a.state, a.revision
+                    "SELECT w.work_id, w.work_key, w.route, w.current_revision, w.caller_uid, w.close_seal_seq, a.state, a.revision
                      FROM attempts a JOIN works w ON a.work_id = w.work_id
                      WHERE a.attempt_ref = ?1",
                     params![req.prior_attempt_ref],
@@ -655,11 +710,14 @@ impl AuthorityStore {
                             r.get(4)?,
                             r.get(5)?,
                             r.get(6)?,
+                            r.get(7)?,
                         ))
                     },
                 )
                 .optional()
-                .map_err(|e| ReplacementError::Refused(format!("lookup attempt for replace: {e}")))?
+                .map_err(|e| {
+                    ReplacementError::StorageFault(format!("lookup attempt for replace: {e}"))
+                })?
                 .ok_or_else(|| {
                     ReplacementError::Refused(format!(
                         "attempt '{}' not found",
@@ -701,15 +759,53 @@ impl AuthorityStore {
                 )));
             }
 
-            let parsed_prior = AttemptStateKind::parse(&prior_state).map_err(|message| {
-                ReplacementError::PostCommitUncertain {
-                    attempt_ref: None,
-                    message,
-                }
-            })?;
-            if prior_rev != cur_rev || parsed_prior != AttemptStateKind::NotExecuted {
+            if !req.confirmed {
+                return Err(ReplacementError::Refused(
+                    "replacement admission requires explicit operator confirmation".into(),
+                ));
+            }
+            if req.reconciling_works.contains(&work_id) {
                 return Err(ReplacementError::Refused(format!(
-                    "stale_attempt_for_replace: attempt '{}' (rev {prior_rev}, state '{prior_state}') is not the current revision ({cur_rev}) not_executed attempt",
+                    "reconciliation_in_progress: cannot admit replacement while work '{work_key}' is being reconciled"
+                )));
+            }
+
+            if load_tombstone_by_work_key(tx, &work_key)
+                .map_err(ReplacementError::StorageFault)?
+                .is_some()
+            {
+                return Err(ReplacementError::Refused(
+                    "replacement not permitted on a permanently tombstoned work".into(),
+                ));
+            }
+
+            let parsed_prior =
+                AttemptStateKind::parse(&prior_state).map_err(ReplacementError::StorageFault)?;
+            if prior_rev != cur_rev {
+                return Err(ReplacementError::Refused(format!(
+                    "stale_attempt_for_replace: attempt '{}' (rev {prior_rev}) is not the current revision ({cur_rev})",
+                    req.prior_attempt_ref
+                )));
+            }
+
+            let atts = load_attempts_tx(tx, &work_id, &work_key, &route_name)
+                .map_err(ReplacementError::StorageFault)?;
+            let summary = summarize_work(true, close_seq.is_some(), cur_rev, &atts, req.limits)
+                .map_err(ReplacementError::StorageFault)?;
+            let disposition = evaluate_work_disposition(summary);
+
+            if !crate::work::permits_replacement_admission(disposition, req.confirmed) {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    AdmissionDecision::BlockedDisposition {
+                        disposition,
+                        latest_attempt: atts.into_iter().last(),
+                    },
+                )));
+            }
+
+            if parsed_prior != AttemptStateKind::NotExecuted {
+                return Err(ReplacementError::Refused(format!(
+                    "attempt '{}' (rev {prior_rev}, state '{prior_state}') is not in state 'not_executed'",
                     req.prior_attempt_ref
                 )));
             }
@@ -721,39 +817,25 @@ impl AuthorityStore {
                 )));
             }
 
-            let atts = load_attempts_tx(tx, &work_id, &work_key, &route_name).map_err(
-                |message| ReplacementError::PostCommitUncertain {
-                    attempt_ref: None,
-                    message,
-                },
-            )?;
-            let summary = summarize_work(true, cur_rev, &atts, req.limits).map_err(|message| {
-                ReplacementError::PostCommitUncertain {
-                    attempt_ref: None,
-                    message,
-                }
-            })?;
-            let disposition = evaluate_work_disposition(summary);
-
-            if !crate::work::permits_replacement_admission(disposition, true) {
-                return Ok(WitnessedAction::NoChange(Outcome::Other(
-                    AdmissionDecision::BlockedDisposition {
-                        disposition,
-                        latest_attempt: atts.into_iter().last(),
-                    },
-                )));
-            }
-
             if auth.lifecycle == LifecycleState::Running
                 && auth.binding_fp.as_deref() == Some(req.binding_fp)
                 && let Some((status, detail)) =
                     check_allowance_gate_tx(tx, auth, req.allowance, req.sum_debit)
-                        .map_err(ReplacementError::Refused)?
+                        .map_err(ReplacementError::StorageFault)?
             {
                 return Ok(WitnessedAction::NoChange(Outcome::Other(
                     AdmissionDecision::AllowanceExceeded { status, detail },
                 )));
             }
+
+            let now = now_unix_secs().max(auth.clock_high_water_unix);
+            let disjoint_pending =
+                count_disjoint_live_pending_tx(tx, now).map_err(ReplacementError::StorageFault)?;
+            let occupied_keys = occupied_keys_core(
+                committed_works,
+                committed_disjoint_tombstones,
+                disjoint_pending,
+            );
 
             if let Some((status, detail, retry_after_secs)) = check_target_admission_gates(
                 tx,
@@ -763,11 +845,12 @@ impl AuthorityStore {
                     limits: req.limits,
                     traffic_deferral: req.traffic_deferral,
                     free_bytes,
-                    check_new_work_capacity: false,
+                    key_already_counted: true,
+                    occupied_keys,
                     active_senders_at_limit: req.active_senders_at_limit,
                 },
             )
-            .map_err(ReplacementError::Refused)?
+            .map_err(ReplacementError::StorageFault)?
             {
                 return Ok(WitnessedAction::NoChange(Outcome::Other(
                     AdmissionDecision::TargetGated {
@@ -778,18 +861,17 @@ impl AuthorityStore {
                 )));
             }
 
-            let now = now_unix_secs();
             let next_seq = auth
                 .admission_seq
                 .checked_add(1)
-                .ok_or_else(|| ReplacementError::Refused("admission_seq overflow".to_owned()))?;
+                .ok_or_else(|| ReplacementError::StorageFault("admission_seq overflow".to_owned()))?;
             let next_rev = cur_rev
                 .checked_add(1)
-                .ok_or_else(|| ReplacementError::Refused("revision overflow".to_owned()))?;
+                .ok_or_else(|| ReplacementError::StorageFault("revision overflow".to_owned()))?;
             let attempt_ref = format!(
                 "att-{}",
                 random_uuid_v4()
-                    .map_err(|e| ReplacementError::Refused(format!("entropy: {e}")))?
+                    .map_err(|e| ReplacementError::StorageFault(format!("entropy: {e}")))?
             );
 
             let idempotency_key = req.route.idempotency_key_header.as_ref().map(|_| {
@@ -814,7 +896,7 @@ impl AuthorityStore {
                     work_id
                 ],
             )
-            .map_err(|e| ReplacementError::Refused(format!("work replacement update: {e}")))?;
+            .map_err(|e| ReplacementError::StorageFault(format!("work replacement update: {e}")))?;
 
             let attempt = insert_admitted_attempt_tx(
                 tx,
@@ -837,14 +919,16 @@ impl AuthorityStore {
                     now,
                 },
             )
-            .map_err(ReplacementError::Refused)?;
+            .map_err(ReplacementError::StorageFault)?;
 
             tx.execute(
-                "INSERT INTO evidence (attempt_ref, kind, value_id, source, provenance, operator_uid, reason, observed_at_unix, metadata_json)
-                 VALUES (?1, 'replacement_admitted', ?2, 'operator_replace', 'operator_attestation', ?3, 'operator_confirmed_replacement', ?4, '{}')",
-                params![req.prior_attempt_ref, attempt_ref, req.operator_uid, now],
+                "INSERT INTO evidence (work_id, attempt_ref, kind, value_id, source, provenance, operator_uid, reason, observed_at_unix, metadata_json)
+                 VALUES (?1, ?2, 'replacement_admitted', ?3, 'operator_replace', 'operator_attestation', ?4, 'operator_confirmed_replacement', ?5, '{}')",
+                params![work_id, req.prior_attempt_ref, attempt_ref, req.operator_uid, now],
             )
-            .map_err(|e| ReplacementError::Refused(format!("replacement audit insert: {e}")))?;
+            .map_err(|e| {
+                ReplacementError::StorageFault(format!("replacement audit insert: {e}"))
+            })?;
 
             Ok(WitnessedAction::Commit {
                 value: Outcome::Admitted { attempt, work_id },
@@ -861,10 +945,7 @@ impl AuthorityStore {
             Ok(Outcome::Other(dec)) => Ok(dec),
             Err(WitnessedError::PreCommit(e)) => Err(e),
             Err(WitnessedError::Continuity(message)) => {
-                Err(ReplacementError::PostCommitUncertain {
-                    attempt_ref: None,
-                    message,
-                })
+                Err(ReplacementError::StorageFault(message))
             }
             Err(WitnessedError::PostCommit {
                 detail,
@@ -888,6 +969,9 @@ impl AuthorityStore {
         ) -> Result<Option<(PreparedRequest, Arc<RouteConfig>)>, String>,
     {
         let root_path = self.root_path.clone();
+        let (committed_works, committed_disjoint_tombstones) = self
+            .committed_works_and_disjoint_tombstones()
+            .map_err(AdmissionError::PreCommit)?;
         let mut reverify_opt = Some(reverify);
 
         enum Outcome {
@@ -905,6 +989,20 @@ impl AuthorityStore {
             if req.operator_uid == 0 || req.configured_operator_uid != Some(req.operator_uid) {
                 return Ok(WitnessedAction::NoChange(Outcome::Other(
                     ApprovalConsumeOutcome::Unauthorized,
+                )));
+            }
+
+            if let Some(tomb) = load_tombstone_by_ref(tx, req.approval_ref)? {
+                return Ok(WitnessedAction::NoChange(Outcome::Other(
+                    if tomb.state == "denied" {
+                        ApprovalConsumeOutcome::Denied {
+                            work_key: tomb.work_key,
+                        }
+                    } else {
+                        ApprovalConsumeOutcome::Withdrawn {
+                            work_key: tomb.work_key,
+                        }
+                    },
                 )));
             }
 
@@ -941,18 +1039,9 @@ impl AuthorityStore {
                         },
                     )));
                 }
-                "denied" => {
-                    if is_approval_expired_core(req.effective_now, row.expires_at_unix) {
-                        return Ok(WitnessedAction::Commit {
-                            value: Outcome::Other(ApprovalConsumeOutcome::Expired {
-                                work_key: row.work_key,
-                            }),
-                            clock: ClockWaterUpdate::Max(req.effective_now),
-                            attempt_ref: None,
-                        });
-                    }
+                "expired" => {
                     return Ok(WitnessedAction::NoChange(Outcome::Other(
-                        ApprovalConsumeOutcome::Denied {
+                        ApprovalConsumeOutcome::Expired {
                             work_key: row.work_key,
                         },
                     )));
@@ -961,12 +1050,25 @@ impl AuthorityStore {
                 other => return Err(format!("invalid approval state '{other}'")),
             }
 
-            if is_approval_expired_core(req.effective_now, row.expires_at_unix) {
+            let tx_now = req.effective_now.max(auth.clock_high_water_unix);
+
+            if is_approval_expired_core(tx_now, row.expires_at_unix) {
+                tx.execute(
+                    "UPDATE approvals
+                     SET state = 'expired',
+                         frozen_request_digest = NULL,
+                         frozen_request_json = NULL,
+                         decided_at_unix = ?1,
+                         invalidation_reason = NULL
+                     WHERE approval_ref = ?2 AND state = 'pending'",
+                    params![tx_now, req.approval_ref],
+                )
+                .map_err(|e| format!("materialize expired approval on approve: {e}"))?;
                 return Ok(WitnessedAction::Commit {
                     value: Outcome::Other(ApprovalConsumeOutcome::Expired {
                         work_key: row.work_key,
                     }),
-                    clock: ClockWaterUpdate::Max(req.effective_now),
+                    clock: ClockWaterUpdate::Max(tx_now),
                     attempt_ref: None,
                 });
             }
@@ -994,66 +1096,85 @@ impl AuthorityStore {
                 )));
             }
 
-            let frozen =
-                decode_and_verify_frozen_request(&row.frozen_request_json, &row.frozen_request_digest)?;
+            let (Some(raw_frozen), Some(dig_frozen)) = (
+                row.frozen_request_json.as_deref(),
+                row.frozen_request_digest.as_deref(),
+            ) else {
+                return Err(format!(
+                    "pending approval '{}' missing frozen payload",
+                    req.approval_ref
+                ));
+            };
+            let frozen = decode_and_verify_frozen_request(raw_frozen, dig_frozen)?;
 
-            let mut drift = row.policy_digest != req.loaded_policy_digest
+            let mut invalidation_reason: Option<&'static str> = None;
+            if frozen.credential_fp != req.live_credential_fp {
+                invalidation_reason = Some("credential_drift");
+            } else if row.policy_digest != req.loaded_policy_digest
                 || frozen.binding_fp != req.live_binding_fp
-                || frozen.credential_fp != req.live_credential_fp;
+            {
+                invalidation_reason = Some("policy_drift");
+            }
 
             let mut verified_prep: Option<(PreparedRequest, Arc<RouteConfig>)> = None;
-            if !drift {
+            if invalidation_reason.is_none() {
                 let f = reverify_opt
                     .take()
                     .ok_or_else(|| "reverify callback exhausted".to_owned())?;
                 match f(&row, &frozen)? {
                     Some(pair) => verified_prep = Some(pair),
-                    None => drift = true,
+                    None => invalidation_reason = Some("policy_drift"),
                 }
             }
 
-            let existing_work: Option<(String, String, u32, u32)> = tx
+            let existing_work: Option<(String, String, u32, u32, Option<i64>)> = tx
                 .query_row(
-                    "SELECT work_id, route, current_revision, caller_uid FROM works WHERE work_key = ?1",
+                    "SELECT work_id, route, current_revision, caller_uid, close_seal_seq FROM works WHERE work_key = ?1",
                     params![row.work_key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()
                 .map_err(|e| format!("approve work check: {e}"))?;
 
-            if !drift {
+            if invalidation_reason.is_none() {
                 match (&frozen.prior_attempt_ref, &existing_work) {
                     (None, None) => {}
-                    (Some(prior_att), Some((wid, rname, cur_rev, w_uid))) => {
+                    (Some(prior_att), Some((wid, rname, cur_rev, w_uid, close_seq))) => {
                         if wid != &frozen.work_id
                             || rname != &row.route
                             || *w_uid != row.caller_uid
                             || i64::from(*cur_rev) != frozen.revision
+                            || close_seq.is_some()
                         {
-                            drift = true;
+                            invalidation_reason = Some("work_state_drift");
                         } else {
                             let mut atts = load_attempts_tx(tx, wid, &row.work_key, rname)?;
                             apply_failed_evidence_overlay(&mut atts, req.failed_evidence_attempts);
-                            let sum = summarize_work(true, *cur_rev, &atts, req.limits)?;
+                            let sum = summarize_work(true, false, *cur_rev, &atts, req.limits)?;
                             let disp = evaluate_work_disposition(sum);
                             let latest_ok =
                                 atts.last().is_some_and(|a| a.attempt_ref == *prior_att);
                             if disp != WorkDisposition::Eligible || !latest_ok {
-                                drift = true;
+                                invalidation_reason = Some("work_state_drift");
                             }
                         }
                     }
-                    _ => drift = true,
+                    _ => invalidation_reason = Some("work_state_drift"),
                 }
             }
 
-            if drift {
+            if let Some(inv_reason) = invalidation_reason {
                 let tr = apply_approval_transition_core(ApprovalTransitionInputCore {
                     state: ApprovalLifecycleCore::Pending,
+                    work_exists: existing_work.is_some(),
+                    approval_ref_matches: true,
+                    caller_matches: false,
                     expired: false,
                     operator_distinct: row.caller_uid != req.operator_uid,
                     policy_and_digest_match: false,
+                    credential_matches: false,
                     allowance_ok: true,
+                    risk_headroom_ok: true,
                     lifecycle_running: auth.lifecycle == LifecycleState::Running,
                     clock_discontinuity: auth.clock_discontinuity.is_some(),
                     action: ApprovalActionCore::InvalidateDrift,
@@ -1063,16 +1184,20 @@ impl AuthorityStore {
                 }
                 tx.execute(
                     "UPDATE approvals
-                     SET state = 'invalidated', decided_at_unix = ?1, operator_uid = NULL, reason = 'drift_invalidated'
-                     WHERE approval_ref = ?2 AND state = 'pending'",
-                    params![req.effective_now, req.approval_ref],
+                     SET state = 'invalidated',
+                         frozen_request_digest = NULL,
+                         frozen_request_json = NULL,
+                         decided_at_unix = ?1,
+                         invalidation_reason = ?2
+                     WHERE approval_ref = ?3 AND state = 'pending'",
+                    params![tx_now, inv_reason, req.approval_ref],
                 )
                 .map_err(|e| format!("invalidate drifted approval: {e}"))?;
                 return Ok(WitnessedAction::Commit {
                     value: Outcome::Other(ApprovalConsumeOutcome::Invalidated {
                         work_key: row.work_key,
                     }),
-                    clock: ClockWaterUpdate::Max(req.effective_now),
+                    clock: ClockWaterUpdate::Max(tx_now),
                     attempt_ref: None,
                 });
             }
@@ -1105,6 +1230,12 @@ impl AuthorityStore {
 
             let free_bytes = available_bytes(&root_path)
                 .map_err(|e| format!("statvfs free disk check failed: {e}"))?;
+            let disjoint_pending = count_disjoint_live_pending_tx(tx, tx_now)?;
+            let occupied_keys = occupied_keys_core(
+                committed_works,
+                committed_disjoint_tombstones,
+                disjoint_pending,
+            );
             if let Some((status, detail, retry_after_secs)) = check_target_admission_gates(
                 tx,
                 AdmissionGateContext {
@@ -1113,7 +1244,8 @@ impl AuthorityStore {
                     limits: req.limits,
                     traffic_deferral: req.traffic_deferral,
                     free_bytes,
-                    check_new_work_capacity: existing_work.is_none(),
+                    key_already_counted: true,
+                    occupied_keys,
                     active_senders_at_limit: req.active_senders_at_limit,
                 },
             )? {
@@ -1129,10 +1261,15 @@ impl AuthorityStore {
 
             let transition = apply_approval_transition_core(ApprovalTransitionInputCore {
                 state: ApprovalLifecycleCore::Pending,
-                expired: is_approval_expired_core(req.effective_now, row.expires_at_unix),
+                work_exists: existing_work.is_some(),
+                approval_ref_matches: true,
+                caller_matches: false,
+                expired: is_approval_expired_core(tx_now, row.expires_at_unix),
                 operator_distinct: row.caller_uid != req.operator_uid,
-                policy_and_digest_match: !drift,
+                policy_and_digest_match: true,
+                credential_matches: true,
                 allowance_ok: true,
+                risk_headroom_ok: true,
                 lifecycle_running: auth.lifecycle == LifecycleState::Running,
                 clock_discontinuity: auth.clock_discontinuity.is_some(),
                 action: ApprovalActionCore::Approve,
@@ -1153,9 +1290,9 @@ impl AuthorityStore {
                     params![
                         req.approval_ref,
                         req.loaded_policy_digest,
-                        row.frozen_request_digest,
+                        dig_frozen,
                         req.operator_uid,
-                        req.effective_now
+                        tx_now
                     ],
                 )
                 .map_err(|e| format!("guarded approval consumption delete: {e}"))?;
@@ -1179,15 +1316,18 @@ impl AuthorityStore {
             if existing_work.is_some() {
                 tx.execute(
                     "UPDATE works SET updated_at_unix = ?1 WHERE work_id = ?2",
-                    params![req.effective_now, work_id],
+                    params![tx_now, work_id],
                 )
                 .map_err(|e| format!("approved work touch: {e}"))?;
             } else {
                 tx.execute(
                     "INSERT INTO works (
                         work_id, work_key, route, binding_fp, intent_digest, params_digest,
-                        current_revision, caller_uid, created_at_unix, updated_at_unix
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                        current_revision, caller_uid,
+                        close_seal_seq, closed_at_unix, closed_by_uid, close_reason, close_attempt_ref,
+                        action_basis, attempt_count, local_abort_count,
+                        created_at_unix, updated_at_unix
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL, NULL, NULL, 'admitted', 0, 0, ?9, ?9)",
                     params![
                         work_id,
                         row.work_key,
@@ -1197,7 +1337,7 @@ impl AuthorityStore {
                         prepared.params_digest,
                         revision,
                         row.caller_uid,
-                        req.effective_now
+                        tx_now
                     ],
                 )
                 .map_err(|e| format!("approved work insert: {e}"))?;
@@ -1223,20 +1363,21 @@ impl AuthorityStore {
                     sum_debit: frozen.sum_debit,
                     approval_ref: Some(req.approval_ref),
                     approved_by_uid: Some(req.operator_uid),
-                    now: req.effective_now,
+                    now: tx_now,
                 },
             )?;
 
             tx.execute(
                 "INSERT INTO evidence (
-                    attempt_ref, kind, value_id, source, provenance, operator_uid,
+                    work_id, attempt_ref, kind, value_id, source, provenance, operator_uid,
                     reason, observed_at_unix, metadata_json
-                 ) VALUES (?1, 'approval_consumed', ?2, 'operator_approve', 'operator_attestation', ?3, NULL, ?4, ?5)",
+                 ) VALUES (?1, ?2, 'approval_consumed', ?3, 'operator_approve', 'operator_attestation', ?4, NULL, ?5, ?6)",
                 params![
+                    work_id,
                     attempt_ref,
                     req.approval_ref,
                     req.operator_uid,
-                    req.effective_now,
+                    tx_now,
                     meta_json
                 ],
             )
@@ -1250,7 +1391,7 @@ impl AuthorityStore {
                     wire_body: prepared.wire_body,
                     inserted_new_work,
                 },
-                clock: ClockWaterUpdate::Max(req.effective_now),
+                clock: ClockWaterUpdate::Max(tx_now),
                 attempt_ref: Some(attempt_ref),
             })
         });
@@ -1301,6 +1442,9 @@ pub(crate) enum ApprovalConsumeOutcome {
         attempt_ref: String,
     },
     Denied {
+        work_key: String,
+    },
+    Withdrawn {
         work_key: String,
     },
     Invalidated {
